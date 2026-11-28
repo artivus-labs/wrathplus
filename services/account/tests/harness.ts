@@ -14,7 +14,9 @@ import { addIdentity, ALICE_DID, depsFor, fakeNet, FakeRealm, TEST_KEY } from ".
 export const ORIGIN = "https://wrathplus.artivus.com.au";
 export const APP_PASSWORD = "aaaa-bbbb-cccc-dddd";
 
-export function harness(opts: { perIp?: number; perDid?: number } = {}) {
+export function harness(opts: { perIp?: number; perDid?: number; origin?: string } = {}) {
+  // The browser test serves the app on a local http origin; everything else uses the public one.
+  const origin = opts.origin ?? ORIGIN;
   const net = fakeNet();
   addIdentity(net, { did: ALICE_DID, handle: "alice.bsky.social" });
   const realm = new FakeRealm();
@@ -42,7 +44,7 @@ export function harness(opts: { perIp?: number; perDid?: number } = {}) {
   };
   const handle = createApp({
     store,
-    publicUrl: ORIGIN,
+    publicUrl: origin,
     accounts,
     identity: depsFor(net),
     oauth,
@@ -55,19 +57,19 @@ export function harness(opts: { perIp?: number; perDid?: number } = {}) {
     log: () => {},
   });
 
-  const get = (path: string, cookie?: string) => handle(new Request(`${ORIGIN}${path}`, { headers: cookie ? { cookie } : {} }), "127.0.0.1");
-  const post = (path: string, fields: Record<string, string>, cookie?: string, origin: string | null = ORIGIN) =>
+  const get = (path: string, cookie?: string) => handle(new Request(`${origin}${path}`, { headers: cookie ? { cookie } : {} }), "127.0.0.1");
+  const post = (path: string, fields: Record<string, string>, cookie?: string, originHeader: string | null = origin) =>
     handle(
-      new Request(`${ORIGIN}${path}`, {
+      new Request(`${origin}${path}`, {
         method: "POST",
-        headers: { ...(cookie ? { cookie } : {}), ...(origin ? { origin } : {}) },
+        headers: { ...(cookie ? { cookie } : {}), ...(originHeader ? { origin: originHeader } : {}) },
         body: new URLSearchParams(fields),
       }),
       "127.0.0.1",
     );
   const postJson = (path: string, body: unknown, ip = "198.51.100.7") =>
     handle(
-      new Request(`${ORIGIN}${path}`, {
+      new Request(`${origin}${path}`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-forwarded-for": ip },
         body: JSON.stringify(body),
