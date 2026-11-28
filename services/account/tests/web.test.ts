@@ -184,8 +184,11 @@ describe("copy buttons", () => {
 });
 
 describe("page headers", () => {
-  // Under `no-referrer` browsers post our own forms with `Origin: null`, and the same-origin check
-  // refuses that: every web sign-in failed with "Request from another site refused."
+  // Under `no-referrer` browsers post our own forms with `Origin: null`, which the same-origin
+  // check refuses: from #180, which added the check to `/oauth/login`, browser sign-in failed with
+  // "Request from another site refused." tests/browser.test.ts drives a real browser through it.
+  // A cross-site post carries its own origin or `null`, depending on its page's policy; both stay
+  // refused.
   test("the referrer policy keeps our own form posts' Origin", () => {
     expect(PAGE_HEADERS["referrer-policy"]).toBe("same-origin");
   });
