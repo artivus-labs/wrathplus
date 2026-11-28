@@ -3,6 +3,7 @@ import { Store } from "../src/db.ts";
 import { SESSION_COOKIE, WebSessions } from "../src/sessions.ts";
 import { ALICE_DID, TEST_KEY } from "./fakes.ts";
 import { harness } from "./harness.ts";
+import { PAGE_HEADERS } from "../src/html.ts";
 
 describe("web session cookie", () => {
   test("set after OAuth: signed, HttpOnly, Secure, SameSite=Lax, __Host- prefixed", async () => {
@@ -179,5 +180,21 @@ describe("copy buttons", () => {
     const js = await res.text();
     expect(js).toContain("navigator.clipboard.writeText");
     expect(js).toContain("data-copy");
+  });
+});
+
+describe("page headers", () => {
+  // Under `no-referrer` browsers post our own forms with `Origin: null`, which the same-origin
+  // check refuses: from #180, which added the check to `/oauth/login`, browser sign-in failed with
+  // "Request from another site refused." tests/browser.test.ts drives a real browser through it.
+  // A cross-site post carries its own origin or `null`, depending on its page's policy; both stay
+  // refused.
+  test("the referrer policy keeps our own form posts' Origin", () => {
+    expect(PAGE_HEADERS["referrer-policy"]).toBe("same-origin");
+  });
+
+  test("a form post carrying Origin: null is still refused", async () => {
+    const h = harness();
+    expect((await h.post("/oauth/login", { handle: "alice.bsky.social" }, undefined, "null")).status).toBe(403);
   });
 });

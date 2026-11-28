@@ -115,10 +115,14 @@ Needs Bun 1.4 or newer (1.2 cannot load the OAuth library's undici dependency).
 
 ```sh
 bun install --frozen-lockfile
+./node_modules/.bin/playwright-core install --only-shell chromium   # for tests/browser.test.ts
 bun test
 bun run typecheck
 SOAP_CREDENTIALS_FILE=/etc/wrathplus/soap-account bun run src/index.ts
 ```
+
+`tests/browser.test.ts` signs in through headless Chromium; without the browser it is skipped
+locally and fails in CI.
 
 Configuration is environment only (`account.env.example`); the SOAP account comes from a file
 holding `USER:PASSWORD`, which must be mode 0600 (the service refuses a readable one). State in

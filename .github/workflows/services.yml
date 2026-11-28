@@ -34,6 +34,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - name: Install
         run: bun install --frozen-lockfile
+      # tests/browser.test.ts signs in through headless Chromium; the build matches the locked
+      # playwright-core. The test fails in CI if the browser is missing (it only skips locally).
+      - name: Install Chromium for the browser test
+        run: ./node_modules/.bin/playwright-core install --with-deps --only-shell chromium
       - name: Typecheck
         run: bun run typecheck
       - name: Test

@@ -9,7 +9,11 @@ export function escapeHtml(s: string): string {
 export const PAGE_HEADERS = {
   "content-type": "text/html; charset=utf-8",
   "cache-control": "no-store",
-  "referrer-policy": "no-referrer",
+  // same-origin, not no-referrer: under no-referrer Fetch's "append a request `Origin` header"
+  // sends `Origin: null` with our own form posts, which the same-origin check refuses. Once #180
+  // added that check to the sign-in form, no one could sign in in a browser (PR #228). Other sites
+  // still get no referrer.
+  "referrer-policy": "same-origin",
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
   // form-action allows https: because the sign-in form's redirect goes to the person's own
