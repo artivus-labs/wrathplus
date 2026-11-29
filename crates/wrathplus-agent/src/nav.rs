@@ -27,6 +27,11 @@
 //! `cinematic = true`. A walk already under way, or a realm route that arrives meanwhile, waits:
 //! the walker takes no step until the cinematic ends, then carries on.
 //!
+//! In contract mode (`contract`) routes come from local mmaps alone (the realm is never probed or
+//! asked), `AgentPath` answers `nil, why`, and a walk's corners are not shown: `AgentMoveTo`
+//! returns `{complete}` without `points` or `length`, and `AgentWalk()` has no `route` and its
+//! `goal` is the point asked for, never the route's end.
+//!
 //! A corner click-to-move falls short of is tried again after a push (forward held with a jump),
 //! then the walk is routed round the spot, twice at most, before it ends as `stuck` (`walker`).
 
@@ -55,6 +60,9 @@ use wrathplus_nav::{NavMesh, Route};
 pub(crate) struct Walk {
     queue: VecDeque<[f32; 3]>,
     goal: Option<[f32; 3]>,
+    /// Where the walk was asked to go, as asked: `goal` becomes the route's end, which in contract
+    /// mode is the navmesh's and not shown (`AgentWalk().goal` is this instead).
+    asked: Option<[f32; 3]>,
     status: &'static str,
     note: Option<String>,
     stop: bool,
@@ -107,6 +115,8 @@ pub(crate) struct Mesh {
     path: Option<PathAnswer>,
     /// `AgentServices`: the question out and the last answer.
     services: services::State,
+    /// The observation contract kept to (`contract`): no realm routes, services or path queries.
+    contract: Option<crate::contract::AgentContract>,
 }
 
 /// Everything the Lua functions, the walker and the realm pump share.
@@ -145,6 +155,7 @@ pub(crate) fn link(
             remote: Remote::new(),
             path: None,
             services: services::State::default(),
+            contract: None,
         })),
         tickets: Arc::new(AtomicU32::new(0)),
         ahead: Arc::new(AtomicU32::new(0)),
@@ -156,6 +167,17 @@ pub(crate) fn link(
 }
 
 impl Handles {
+    /// Keep to `contract` (`--agent-contract`), before the Lua functions are installed.
+    pub(crate) fn set_contract(&self, contract: Option<crate::contract::AgentContract>) {
+        if let Ok(mut mesh) = self.mesh.lock() {
+            mesh.contract = contract;
+        }
+    }
+
+    fn contract(&self) -> Option<crate::contract::AgentContract> {
+        self.mesh.lock().ok().and_then(|m| m.contract)
+    }
+
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
             + f64::from(self.ahead.load(Ordering::Relaxed)) / 1000.0
@@ -273,6 +295,9 @@ fn route_in(
         }
         Err(why) => why,
     };
+    if let Some(contract) = mesh.contract {
+        return Err(contract_no_navmesh(contract, why.as_deref()));
+    }
     if realm::choose(false, &mesh.remote.realm) != Source::Realm {
         return Err(mesh.remote.no_navmesh(why.as_deref()));
     }
@@ -299,6 +324,18 @@ fn route_in(
         now,
     );
     Ok(Plan::Asked)
+}
+
+/// Why there is no route under a contract: the realm is never asked, and the local mmaps are
+/// missing (`None`: no folder set) or do not cover the map.
+fn contract_no_navmesh(contract: crate::contract::AgentContract, local: Option<&str>) -> String {
+    let local = match local {
+        None => "no local navmesh is set (start the client with WOW_NAV_MMAPS=<server data>/mmaps)"
+            .to_string(),
+        Some(e) => format!("the local navmesh failed ({e}; check WOW_NAV_MMAPS)"),
+    };
+    let off = crate::contract::off(contract, crate::contract::REALM_ROUTES);
+    format!("{off}; {local}")
 }
 
 /// The route to `to` for a new walk or `AgentPath`; `any_height` as [`route_in`]'s.
@@ -344,8 +381,15 @@ fn renew(lua: &mlua::Lua, walk: &mut Walk, then_interact: Option<u64>, ticket: u
     (walk.leg, walk.leg_from, walk.rerouting) = (false, None, false);
 }
 
-/// Start walking a route, and interact with `then_interact` on arrival.
-fn start(lua: &mlua::Lua, nav: &Handles, route: &Route, then_interact: Option<u64>, ticket: u32) {
+/// Start walking a route asked for `asked`, and interact with `then_interact` on arrival.
+fn start(
+    lua: &mlua::Lua,
+    nav: &Handles,
+    route: &Route,
+    asked: [f32; 3],
+    then_interact: Option<u64>,
+    ticket: u32,
+) {
     let Ok(mut walk) = nav.walk.lock() else {
         return;
     };
@@ -353,6 +397,7 @@ fn start(lua: &mlua::Lua, nav: &Handles, route: &Route, then_interact: Option<u6
     // The first corner is where we stand.
     walk.queue = route.points.iter().skip(1).copied().collect();
     walk.goal = route.points.last().copied();
+    walk.asked = Some(asked);
     walk.any_height = false;
     walk.status = "walking";
     walk.note = note_for(route, false);
@@ -373,6 +418,7 @@ fn begin_routing(
     renew(lua, &mut walk, then_interact, ticket);
     walk.queue.clear();
     walk.goal = Some(goal);
+    walk.asked = Some(goal);
     walk.any_height = any_height;
     walk.status = "routing";
     walk.note = None;
@@ -450,6 +496,9 @@ fn apply(nav: &Handles, outcome: Outcome) {
     }
 }
 
+#[cfg(test)]
+#[path = "nav_contract_tests.rs"]
+mod contract_tests;
 #[cfg(test)]
 #[path = "nav_rig_tests.rs"]
 mod rig;

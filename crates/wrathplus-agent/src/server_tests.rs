@@ -38,6 +38,13 @@ const TOKEN: &str = "test-token-0123456789";
 
 /// A port with a stand-in game loop that answers Lua with the code it was sent.
 fn port() -> (std::net::SocketAddr, Arc<EventLog>) {
+    port_keeping(None)
+}
+
+/// [`port`], keeping to `contract`.
+fn port_keeping(
+    contract: Option<crate::contract::AgentContract>,
+) -> (std::net::SocketAddr, Arc<EventLog>) {
     let (jobs, queue) = crossbeam_channel::unbounded::<Job>();
     let events = Arc::new(EventLog::new());
     let address = start(
@@ -48,6 +55,7 @@ fn port() -> (std::net::SocketAddr, Arc<EventLog>) {
             events: events.clone(),
             scripts: std::env::temp_dir()
                 .join(format!("wp-agent-port-test-{}", std::process::id())),
+            contract,
         },
     )
     .unwrap();
@@ -335,6 +343,7 @@ fn globals_failures_are_not_successful_empty_searches_or_missing_docs() {
         jobs,
         events: Arc::new(EventLog::new()),
         scripts: std::env::temp_dir().join("wp-no-such-discovery-folder"),
+        contract: None,
     };
     // Keep the game queue open without responding; exercise the actual timeout logic cheaply.
     assert_eq!(
@@ -373,6 +382,7 @@ fn dropped_and_malformed_globals_replies_are_distinct_errors() {
             jobs,
             events: Arc::new(EventLog::new()),
             scripts: std::env::temp_dir(),
+            contract: None,
         };
         let worker = std::thread::spawn(move || {
             if let Job::Globals { reply } = queue.recv().unwrap() {
@@ -384,4 +394,43 @@ fn dropped_and_malformed_globals_replies_are_distinct_errors() {
         assert_eq!(globals(&shared).unwrap_err().status_code().0, status);
         worker.join().unwrap();
     }
+}
+
+/// `X-Agent-Contract`: a caller expecting a contract is served only by a client keeping it;
+/// `/status` always answers, and a caller naming none is served as ever.
+#[test]
+fn a_caller_expecting_a_contract_is_refused_by_a_client_not_keeping_it() {
+    let expecting = |address, method: &str, path: &str| {
+        call(
+            address,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\
+                 X-Agent-Contract: wrathbench\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    };
+    let (plain, _) = port();
+    for (method, path) in [
+        ("POST", "/lua"),
+        ("PUT", "/files/grind.loop"),
+        ("DELETE", "/files/grind.loop"),
+        ("GET", "/files"),
+        ("GET", "/screenshot?scale=0.5"),
+        ("GET", "/point?u=1&v=2&frame=3"),
+        ("GET", "/events"),
+    ] {
+        let (status, body) = expecting(plain, method, path);
+        assert_eq!(status, 409, "{method} {path}: {body}");
+        assert!(
+            body.contains("this client keeps no contract")
+                && body.contains("--agent-contract wrathbench"),
+            "{body}"
+        );
+    }
+    assert_eq!(expecting(plain, "GET", "/status").0, 200);
+    assert_eq!(get(plain, "/status", TOKEN).0, 200);
+    let (kept, _) = port_keeping(Some(crate::contract::AgentContract::WrathBench));
+    let (status, body) = expecting(kept, "POST", "/lua");
+    assert_ne!(status, 409, "{body}");
+    assert_eq!(expecting(kept, "GET", "/point?u=1&v=2&frame=3").0, 200);
 }

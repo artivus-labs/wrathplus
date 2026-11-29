@@ -13,7 +13,7 @@ its tool surface added on top: see [wrath-mcp tool parity](../../docs/WRATH-MCP-
 | `screenshot(scale?)` | `GET /screenshot?scale=S` | PNG image content, scale 0.5 by default, and its frame as text (the `X-Agent-Frame` header): `{frame, width, height, camera, player}` |
 | `point(u, v, frame?)` | `GET /point?u=…&v=…&frame=N` | the world point at pixel (u, v) of that screenshot: `{x, y, z, hit, distance, range, bearing, turn, pitch, frame}`, or `{why, bearing, turn, pitch, frame}` when the ray meets nothing loaded |
 | `events(since?, names?, exclude?, wait_ms?, limit?)` | `GET /events` | `{events, next, missed}`; pass `next` as the next `since` |
-| `status()` | `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav}` (`nav`: where walking routes come from) |
+| `status()` | `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav, contract}` (`nav`: where walking routes come from; `contract`: the contract the client keeps to) |
 | `lua_search(query, kinds?, limit?)` | `GET /lua/search?q=…&kind=…&limit=…` | what exists to call, by kind: `builtin` helpers (signature, doc, file:line), your modules' matching lines (`own`), the stock API's functions with the note above each binding (`api`: what it returns, where it is bound), and lines of the stock UI's own Lua and XML from your install with the lines around them (`framexml`); all four by default, framexml hits last |
 | `lua_doc(name)` | `GET /lua/doc?name=…` | one built-in's signature, doc and source; a module's source; a stock API function's binding note, place and Rust source; or from the stock UI a function's source, a file's functions, or `File.lua:line` with the lines around it |
 | `modules(name?)` | `GET /files[/<name>]` | the saved module list, or one module's source |
@@ -151,8 +151,28 @@ proposal, window and verdict is a line in `<judge dir>/ledger.jsonl`, read with 
 | `WRATHPLUS_AGENT_TOKEN_FILE` | instead of `WRATHPLUS_AGENT_TOKEN`: a file holding the token, for hosts that put a server's environment on a command line (the Claude Agent SDK does), where `ps` shows it to every local user |
 | `WRATHPLUS_SCORECARD_SECONDS` | how often the scorecard samples (default 30; `0` turns the scorecard and judge off) |
 | `WRATHPLUS_JUDGE_DIR` | the judge's folder (default `judge` beside the client's modules folder: `<client home>/Agent/judge`) |
+| `WOW_AGENT_CONTRACT` | `wrathbench`: [contract mode](#contract-mode), the same setting as the client's (unset: every assist on) |
 
-The server exits at startup if the URL or the token is missing. It never prints the token.
+The server exits at startup if the URL or the token is missing, or the contract is unknown. It
+never prints the token.
+
+## Contract mode
+
+With `WOW_AGENT_CONTRACT=wrathbench` the run keeps to WrathBench's observation contract: start
+the client with the same setting (`--agent-contract wrathbench`), which turns off its assists that
+know more than a 3.3.5a client could. The decision for each assist, with the contract's reason,
+is the table in [docs/BETA.md, "Contract mode"](../../docs/BETA.md#contract-mode). Here:
+
+- The `lua` tool's description leaves out `AgentServices` and `AgentPath`, and says what contract
+  mode turns off; the client answers each with `nil, "off in contract mode (wrathbench): <why>"`.
+- Every request the server makes to the client, from the tools, the scorecard and the judge
+  alike (trials, rollback, recovery), carries `X-Agent-Contract: wrathbench`, and the client
+  refuses it (409) unless it keeps the same contract. Before sending, the server also checks that
+  `/status` reports the contract (again every 30 s, at once after a refusal, an unreachable client
+  or a client restart), so a client too old to know the header is not driven either.
+- `status` adds `mcp_contract`, this server's setting, beside the client's `contract`.
+- No tool is hidden. `point` and `screenshot` are the client's own rendering and mouse pick over
+  its own files, inside the contract; the scorecard and judge are harness-side.
 
 ## Start the client with the port open
 

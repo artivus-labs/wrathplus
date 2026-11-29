@@ -49,6 +49,9 @@
 //! (their `distance` says how far). An answer is given back, without asking again, for
 //! [`FRESH`] seconds while the character stays within [`NEAR`] yards of where it asked and on the
 //! same map; the order is kept nearest first from where it stands at each call.
+//!
+//! In contract mode (`contract`) it answers `nil, why` for every kind: where the realm's NPCs,
+//! mailboxes and portals stand, its game events and its far trainers are server knowledge.
 
 use super::realm::{Ask, Purpose, Realm, NO_SERVICES};
 use super::{level, Handles};
@@ -118,6 +121,9 @@ fn ask(
 ) -> Result<Option<Vec<Place>>, String> {
     let now = nav.now();
     let mut mesh = nav.mesh.lock().map_err(|_| "navmesh lock".to_string())?;
+    if let Some(contract) = mesh.contract {
+        return Err(crate::contract::off(contract, crate::contract::SERVICES));
+    }
     match mesh.remote.realm {
         Realm::Available(_) | Realm::Probing { .. } => {}
         Realm::Unknown => return Err("the realm is only asked once in the world".into()),

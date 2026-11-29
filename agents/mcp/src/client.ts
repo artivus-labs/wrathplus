@@ -1,6 +1,9 @@
 // The HTTP client for the WrathPlus agent control port (crates/wrathplus-agent): a bearer token on
 // every request, JSON answers, PNG screenshots.
 
+
+import { type Contract, ContractGuard } from "./contract.ts";
+
 /** A failed control-port call, with text fit to show an agent. */
 export class AgentError extends Error {
   constructor(
@@ -39,16 +42,26 @@ const REQUEST_TIMEOUT_MS = 90_000;
 
 export class AgentClient {
   readonly baseUrl: string;
+  /** The contract every request expects (`contract.ts`): sent as `X-Agent-Contract`, which the
+   *  client refuses unless it keeps the same one, and checked against `/status` first, for a
+   *  client too old to know the header. Everything holding this client (the tools, the scorecard,
+   *  the judge) is held to it. */
+  readonly contract: Contract | undefined;
   readonly #token: string;
+  readonly #guard: ContractGuard | undefined;
 
-  constructor(baseUrl: string, token: string) {
+  constructor(baseUrl: string, token: string, contract?: Contract) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.#token = token;
+    this.contract = contract;
+    this.#guard = contract ? new ContractGuard(contract, { status: () => this.#json("GET", "/status") }) : undefined;
   }
 
   /** `GET /status`: client state and, in world, the player. */
-  status(): Promise<unknown> {
-    return this.#json("GET", "/status");
+  async status(): Promise<unknown> {
+    const status = await this.#json("GET", "/status");
+    this.#guard?.observe(status);
+    return status;
   }
 
   /** `POST /lua[?budget=N]`: run a chunk in the UI's Lua VM. */
@@ -152,12 +165,15 @@ export class AgentClient {
     for (const [key, value] of Object.entries(query)) {
       if (value !== undefined) url.searchParams.set(key, String(value));
     }
+    // Under a contract nothing but /status reaches a client before it has said it keeps it.
+    if (this.#guard && !(method === "GET" && path === "/status")) await this.#guard.check();
     let response: Response;
     try {
       response = await fetch(url, {
         method,
         headers: {
           Authorization: `Bearer ${this.#token}`,
+          ...(this.contract ? { "X-Agent-Contract": this.contract } : {}),
           ...(body === undefined ? {} : { "Content-Type": "text/plain; charset=utf-8" }),
         },
         body,
@@ -165,12 +181,17 @@ export class AgentClient {
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      this.#guard?.forget();
       throw new AgentError(
         `could not reach the WrathPlus client at ${this.baseUrl} (${reason}). ` +
           "It may not be running, or was started without --agent-port.",
       );
     }
-    if (!response.ok) throw await httpError(method, path, response);
+    if (!response.ok) {
+      // A refusal, a wrong token or a failing client: read its contract again before the next call.
+      if (response.status === 401 || response.status === 409 || response.status >= 500) this.#guard?.forget();
+      throw await httpError(method, path, response);
+    }
     return response;
   }
 }

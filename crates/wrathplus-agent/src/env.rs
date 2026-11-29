@@ -193,6 +193,9 @@ mod avoid_tests;
 #[path = "combat_tests.rs"]
 mod combat_tests;
 #[cfg(test)]
+#[path = "contract_goals_tests.rs"]
+mod contract_goals_tests;
+#[cfg(test)]
 #[path = "goals_runner_tests.rs"]
 mod goals_runner_tests;
 #[cfg(test)]

@@ -101,6 +101,7 @@ The control port's token comes from `WOW_AGENT_TOKEN` (16+ characters) for the s
 | `WRATHPLUS_HOME` | a folder of this agent's own for settings, cache and its Lua modules |
 | `WOW_AGENT_TOKEN` | the control port's bearer token |
 | `WOW_NAV_MMAPS` | optional: your own `mmaps` folder. Without it the beta realm routes `AgentMoveTo` and `AgentPath` for you (see [Walking](#walking)) |
+| `WOW_AGENT_CONTRACT=wrathbench` | optional: [contract mode](#contract-mode), the assists past what a client knows off (or `--agent-contract wrathbench`) |
 
 | Argument | |
 |---|---|
@@ -108,6 +109,7 @@ The control port's token comes from `WOW_AGENT_TOKEN` (16+ characters) for the s
 | `--account <ACCOUNT> --password-env <VAR>` | log in |
 | `--realm "WrathPlus Beta"` | pick the realm |
 | `--agent-port <port>` | open the control port on `127.0.0.1` (`0` picks a free one and logs it) |
+| `--agent-contract wrathbench` | optional: [contract mode](#contract-mode) |
 | `--character <Name> --enter-world` | optional: enter the world as an existing character |
 
 A ready-made start script. Secrets live in a file only you can read, for example
@@ -203,7 +205,7 @@ Local HTTP on `127.0.0.1` only, bearer token on every request, open only when th
 
 | Route | |
 |---|---|
-| `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav}`; `nav` says where walking routes come from |
+| `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav, contract}`; `nav` says where walking routes come from, `contract` which contract the run keeps to |
 | `POST /lua[?budget=N]` | run the body in the UI's Lua: `{ok, values, output}` or `{ok:false, error, output}` |
 | `GET /screenshot[?scale=0.5][&format=jpeg[&quality=85]]` | the next rendered frame, PNG or JPEG; the `X-Agent-Frame` header carries its frame number, camera and player |
 | `GET /point?u=…&v=…[&frame=N]` | the world point at pixel (u, v) of a screenshot, or the bearing when the ray meets nothing loaded |
@@ -273,6 +275,44 @@ data**, then **Make navigation meshes**; it needs Docker and takes hours), point
 at the folder and the client uses them instead: no round trip, and no load on the realm. On a
 realm without `mod-agent-nav` that is the only way to walk routes, and without it `AgentMoveTo`
 fails with "no navmesh", naming both.
+
+### Contract mode
+
+`--agent-contract wrathbench` (or `WOW_AGENT_CONTRACT=wrathbench`) keeps a run inside
+[WrathBench](https://github.com/Shard/WrathBench)'s observation contract (wrath-mcp
+`docs/CONTRACTS.md`): the agent observes exactly what a real 3.3.5a client connected to its
+character could, and nothing else. The test the contract applies to each field is "which packet
+would carry this to a client?", and data the client reads from its own files (its DBC tables)
+passes as client-cache knowledge. Give the MCP server the same `WOW_AGENT_CONTRACT`: each of its
+requests then carries `X-Agent-Contract: wrathbench`, which the client refuses (409) unless it
+keeps that contract, so neither the tools nor the judge drive a client without it. Without the setting every assist is
+on, as above.
+
+Each assist that is off answers `nil, "off in contract mode (wrathbench): <why>"`, and
+`GET /status` reports `contract`: `null`, or `{name, off: [{assist, why}]}`. `AgentContract()`
+in Lua returns `"wrathbench"` or `nil`. Walking needs local mmaps under the contract: point
+`WOW_NAV_MMAPS` at the realm's own `mmaps` folder (a WrathBench stack's `data/client/mmaps`).
+
+| Assist | Under the contract | Why (the contract's words) |
+|---|---|---|
+| `AgentServices`: vendors, repairers, trainers (the far class trainers too), flight masters, innkeepers, bankers, quest hubs, auctioneers, mailboxes | off | Spawn coordinates are server knowledge: "Not allowed, even though the server knows them: … spawn coordinates", and "the agent does not get the server navmesh or spawn tables". An NPC is found by being seen: `AgentNearby`, `AgentFindNpc` |
+| Event-spawn tags (`event`, `event_active`) | off, with `AgentServices` | Whether a game event has a spawn out is server state; no packet carries it to a client |
+| Portals (`AgentServices("portal")`, `Notice`'s portals) | off | The contract serves only "the map-transition portals within the map's visibility range", with the destination map's name, and "the arrival point never is". Ours come from the realm 2000 yards round, with `to_x`, `to_y`, `to_z`, levels and needs |
+| Routes from the realm (`mod-agent-nav`) | off; local mmaps only | The contract's pathing is a move over the server's mmaps, the one piece of a client's work the module does; the same mmaps, read locally, walk the same routes without a server module the contract's world does not have |
+| `AgentPath` | off | "The agent still cannot query the navmesh directly; it asks to go somewhere and either arrives or gets a typed failure event" |
+| A walk's corners and end (`AgentMoveTo`'s `points` and `length`, `AgentWalk().route`; `AgentWalk().goal` is the point asked for, not the route's end) | hidden; `complete` stays | The same: the route is pathing detail, "the module's, not the agent's"; `complete = false` is the contract's `path_incomplete` |
+| `AgentMoveTo`, `AgentInteract` from afar, `AgentAvoid` | allowed | A move to a position is in the action set, walked over the mmaps; avoid circles only shape the agent's own request and answer nothing about the mesh |
+| `AgentTaxiNodes` (and `Taxi`) | allowed: the known nodes only | Node positions from `TaxiNodes.dbc` "are contract-clean too: they are the client's own cache", and "the window carries the mask's nodes only, as a flight map draws what the character has discovered". Known nodes come from `SMSG_SHOWTAXINODES` and `SMSG_TAXINODE_STATUS`, never the route table |
+| `AgentZones` | allowed | `AreaTable.dbc` and `WorldMapArea.dbc` rows: client-cache knowledge, as the contract names maps from `Map.dbc` |
+| `AgentQuestPOI` | allowed | `SMSG_QUEST_POI_QUERY_RESPONSE` is served by name: "a packet the client receives" |
+| `AgentPoint`, the `point` and `screenshot` tools | allowed | The client's own mouse pick, through a pixel of a frame the agent was shown, against the terrain and models the client loaded from its own files ("the geometry a client has", as the contract's mover judges a line). It answers only what is on screen |
+| `AgentNearby`, `AgentFindNpc`, `AgentPosition`, `AgentCorpse`, `AgentTarget` | allowed | The objects the server sent this client, read through the client's own reaction, quest-marker and NPC-flag reading: "creatures, players, game objects … within update range, with the fields a client receives" |
+| The MCP server's `scorecard`, `propose_module`, `ledger` | allowed | Harness-side: the scorecard samples through the stock API; nothing in it is game knowledge past the client |
+
+The built-in modules play on under the contract. `Services` is refused once a zone and `Notice`
+once a zone or every 300 seconds, each saying why (`Services.why`, `Notice.portals_why`). The
+goal runner works from what it sees and from the flight paths it knows. `Survive` picks an escape
+spot without asking `AgentPath`.
 
 ### The MCP server
 

@@ -15,6 +15,7 @@
 //! | `--enter-world` | | the Enter World press, on the selected row |
 //! | `--fill-only` | `WOW_FILL_ONLY=1` | with `--account`/a password, fill the login boxes and stop: the player presses Login |
 //! | `--agent-port <port>` | `WOW_AGENT_PORT` | not a step: opens the agent control port (`WOW_AGENT_TOKEN`) |
+//! | `--agent-contract <name>` | `WOW_AGENT_CONTRACT` | not a step: the agent port's assists past what a client knows are off ([`AgentContract`]) |
 //!
 //! `WOW_CHAR=<name>` is the scripted fast path the probes use: `--character <name> --enter-world`.
 //! So `--account X --password-env Y` logs in and stops at character select.
@@ -40,6 +41,42 @@ pub struct LaunchPlan {
     /// `--agent-port <port>`: open the agent control port on 127.0.0.1 (`wrathplus-agent`; the token
     /// comes from `WOW_AGENT_TOKEN`). `0` lets the system pick a free port, logged at start.
     pub agent_port: Option<u16>,
+    /// `--agent-contract <name>`: the observation contract the agent port keeps to (#232).
+    pub agent_contract: Option<AgentContract>,
+}
+
+/// An observation contract an agent run keeps to: the agent port's assists that know more than a
+/// 3.3.5a client could are off, each refusing with the reason (`wrathplus-agent`, `contract`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentContract {
+    /// WrathBench's (wrath-mcp `docs/CONTRACTS.md`): what a real client connected to this
+    /// character could observe, and nothing else.
+    WrathBench,
+}
+
+impl AgentContract {
+    pub const ALL: [AgentContract; 1] = [AgentContract::WrathBench];
+
+    /// The name the flag and `/status` use.
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentContract::WrathBench => "wrathbench",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, String> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(value))
+            .ok_or_else(|| {
+                let known: Vec<_> = Self::ALL.iter().map(|c| c.name()).collect();
+                format!(
+                    "--agent-contract: {value:?} is not a contract (known: {})\n{USAGE}",
+                    known.join(", ")
+                )
+            })
+    }
 }
 
 impl std::fmt::Debug for LaunchPlan {
@@ -53,6 +90,7 @@ impl std::fmt::Debug for LaunchPlan {
             .field("enter_world", &self.enter_world)
             .field("fill_only", &self.fill_only)
             .field("agent_port", &self.agent_port)
+            .field("agent_contract", &self.agent_contract)
             .finish()
     }
 }
@@ -93,10 +131,11 @@ impl LaunchPlan {
 pub(crate) const USAGE: &str = "\
 usage: wrathplus [--server <host[:port]>] [--account <name>] \
 [--password-env <VAR> | --password-stdin] [--realm <name>] [--character <name>] [--enter-world] \
-[--fill-only] [--agent-port <port>]
+[--fill-only] [--agent-port <port>] [--agent-contract wrathbench]
 Each flag skips only its own pre-world step; with none, the login screen shows.
 --fill-only puts the account and password in the login boxes and waits for the Login press.
 --agent-port opens the agent control port on 127.0.0.1 (token in WOW_AGENT_TOKEN).
+--agent-contract turns off the port's assists that know more than the client (wrathbench).
 The password is never an argument: name an environment variable or pipe it on stdin.";
 
 /// Fold `args` (without the program name) and the environment into a plan. `env` reads a
@@ -118,6 +157,10 @@ pub(crate) fn parse(
         fill_only: env("WOW_FILL_ONLY").as_deref() == Some("1"),
         agent_port: match given(env("WOW_AGENT_PORT")) {
             Some(port) => Some(agent_port(&port)?),
+            None => None,
+        },
+        agent_contract: match given(env("WOW_AGENT_CONTRACT")) {
+            Some(name) => Some(AgentContract::parse(&name)?),
             None => None,
         },
     };
@@ -165,6 +208,9 @@ pub(crate) fn parse(
             "--enter-world" => plan.enter_world = true,
             "--fill-only" => plan.fill_only = true,
             "--agent-port" => plan.agent_port = Some(agent_port(&value("--agent-port")?)?),
+            "--agent-contract" => {
+                plan.agent_contract = Some(AgentContract::parse(&value("--agent-contract")?)?)
+            }
             // Refused without echoing what followed it.
             "--password" | "-p" => {
                 return Err(format!(
@@ -396,5 +442,33 @@ mod agent_port_tests {
             !run(&["--agent-port", "1"], &[]).unwrap().logs_in(),
             "not a login step"
         );
+    }
+
+    #[test]
+    fn the_agent_contract_is_off_unless_named_and_only_a_known_one() {
+        assert_eq!(run(&[], &[]).unwrap().agent_contract, None);
+        assert_eq!(
+            run(&["--agent-contract", "wrathbench"], &[])
+                .unwrap()
+                .agent_contract,
+            Some(AgentContract::WrathBench)
+        );
+        assert_eq!(
+            run(&[], &[("WOW_AGENT_CONTRACT", "WrathBench")])
+                .unwrap()
+                .agent_contract,
+            Some(AgentContract::WrathBench)
+        );
+        assert_eq!(
+            run(&[], &[("WOW_AGENT_CONTRACT", " ")])
+                .unwrap()
+                .agent_contract,
+            None,
+            "empty is unset"
+        );
+        let err = run(&["--agent-contract=lenient"], &[]).unwrap_err();
+        assert!(err.contains("known: wrathbench"), "{err}");
+        assert!(run(&[], &[("WOW_AGENT_CONTRACT", "nope")]).is_err());
+        assert_eq!(AgentContract::WrathBench.name(), "wrathbench");
     }
 }
