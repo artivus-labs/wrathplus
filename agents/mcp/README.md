@@ -4,6 +4,9 @@ A small [MCP](https://modelcontextprotocol.io) server (stdio) that lets an LLM a
 through the client's agent control port (`crates/wrathplus-agent`). It adds no game logic: each
 tool is one HTTP call to the port.
 
+These tools are being renamed to [wrath-mcp](https://github.com/Shard/wrath-mcp)'s names, with
+its tool surface added on top: see [wrath-mcp tool parity](../../docs/WRATH-MCP-PARITY.md).
+
 | Tool | Port route | Returns |
 |---|---|---|
 | `lua(code, budget?)` | `POST /lua[?budget=N]` | `{ok, values, output}` or `{ok:false, error, output}` (a tool error) |
