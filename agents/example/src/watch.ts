@@ -55,7 +55,7 @@ export function askLine(a: unknown[]): string {
   const [id, question, context, digest] = a;
   const ctx = context === null || context === undefined ? "" : ` Context: ${JSON.stringify(context).slice(0, 400)}.`;
   const lately = Array.isArray(digest) && digest.length ? ` Lately: ${digest.slice(-10).join("; ")}.` : "";
-  return `Your Lua asks you (ask ${id}): ${question}${ctx}${lately} Answer with Agent.answer(${id}, value) in lua; it is waiting on you.`;
+  return `Your Lua asks you (ask ${id}): ${question}${ctx}${lately} Answer with Agent.answer(${id}, value) in run_snippet; it is waiting on you.`;
 }
 
 /** What wakes the planner: things only it should handle. The rest (combat, loot, quest windows,

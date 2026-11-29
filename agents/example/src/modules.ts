@@ -1,6 +1,6 @@
 // Versions of the agent's own Lua modules, kept in its notes folder so a change that makes things
-// worse can be rolled back. Every save_module the planner makes is recorded (the module as the
-// client then holds it), with a changelog of why each change was made and what to watch.
+// worse can be rolled back. Every write_file and edit_file the planner makes is recorded (the module
+// as the client then holds it), with a changelog of why each change was made and what to watch.
 //
 //   <home>/modules/<name>/v0001.lua   one file per version, in order
 //   <home>/modules/changelog.jsonl    { at, module, version, kind, why?, watch?, lines }
@@ -9,6 +9,7 @@ import { createSdkMcpServer, tool, type HookCallback } from "@anthropic-ai/claud
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { resolveLuaPath } from "../../mcp/src/files.ts";
 import type { Lua } from "./goals.ts";
 
 export type ChangeKind = "baseline" | "save" | "rollback" | "note";
@@ -76,7 +77,7 @@ export class ModuleVersions {
   /** Why the latest version was made, and what should show whether it worked. */
   note(name: string, why: string, watch?: string): string {
     const latest = this.latest(name);
-    if (!latest) return `No versions of ${name} are kept yet: save it with save_module first.`;
+    if (!latest) return `No versions of ${name} are kept yet: write it with write_file first.`;
     this.#log({ module: name, version: latest.version, kind: "note", why, lines: latest.source.split("\n").length, ...(watch ? { watch } : {}) });
     return `Noted against ${name} v${latest.version}.`;
   }
@@ -115,7 +116,7 @@ export function line(c: Change): string {
   return `${c.at.slice(0, 16).replace("T", " ")} ${c.module} v${c.version} (${what})${c.why ? `: ${c.why}` : ""}${c.watch ? ` [watch: ${c.watch}]` : ""}`;
 }
 
-/** The control port's module files (the same ones save_module writes). */
+/** The control port's module files (the same ones write_file writes). */
 export interface ModuleFiles {
   read(name: string): Promise<string | undefined>;
   write(name: string, source: string): Promise<void>;
@@ -135,18 +136,22 @@ export function controlFiles(url: string, token: string): ModuleFiles {
   };
 }
 
-export const SAVE_MODULE_TOOL = "mcp__wrathplus__save_module";
+/** The tools that change a module's file: the hooks keep a version around each. */
+export const FILE_WRITE_TOOLS = ["mcp__wrathplus__write_file", "mcp__wrathplus__edit_file"];
 
-/** Hooks around save_module: before the first save of a module this harness sees, keep what the
- *  client already has (the baseline); after every save, keep what the client now holds. */
+/** Hooks around write_file and edit_file: before the first change to a module this harness sees,
+ *  keep what the client already has (the baseline); after every change, keep what the client now
+ *  holds. The path is the tool's (or an alias the server takes for it): grind/loop.lua is grind.loop. */
 export function versionHooks(versions: ModuleVersions, files: ModuleFiles): { pre: HookCallback; post: HookCallback } {
   const nameOf = (input: unknown): string | undefined => {
-    const name = (input as { name?: unknown } | null)?.name;
-    return typeof name === "string" && MODULE_NAME.test(name) ? name : undefined;
+    const args = (input ?? {}) as Record<string, unknown>;
+    const path = args.path ?? args.file ?? args.file_path ?? args.filePath;
+    const resolved = typeof path === "string" ? resolveLuaPath(path) : undefined;
+    return resolved?.ok ? resolved.module : undefined;
   };
   return {
     pre: async (input) => {
-      if (input.hook_event_name !== "PreToolUse" || input.tool_name !== SAVE_MODULE_TOOL) return {};
+      if (input.hook_event_name !== "PreToolUse" || !FILE_WRITE_TOOLS.includes(input.tool_name)) return {};
       const name = nameOf(input.tool_input);
       if (name && !versions.latest(name)) {
         const current = await files.read(name).catch(() => undefined);
@@ -155,7 +160,7 @@ export function versionHooks(versions: ModuleVersions, files: ModuleFiles): { pr
       return {};
     },
     post: async (input) => {
-      if (input.hook_event_name !== "PostToolUse" || input.tool_name !== SAVE_MODULE_TOOL) return {};
+      if (input.hook_event_name !== "PostToolUse" || !FILE_WRITE_TOOLS.includes(input.tool_name)) return {};
       const name = nameOf(input.tool_input);
       if (!name) return {};
       const saved = await files.read(name).catch(() => undefined);
@@ -198,13 +203,13 @@ export function harnessServer(versions: ModuleVersions, files: ModuleFiles, lua:
     tools: [
       tool(
         "module_versions",
-        "Your Lua modules' history: every save_module is kept as a version, with the changelog of why. With a name, that module's versions and changes; without, the latest changes to all of them. Read it before reworking a module and when judging whether a change helped.",
+        "Your Lua modules' history: every write_file and edit_file is kept as a version, with the changelog of why. With a name, that module's versions and changes; without, the latest changes to all of them. Read it before reworking a module and when judging whether a change helped.",
         { name: z.string().regex(MODULE_NAME).optional(), limit: z.number().int().min(1).max(200).optional() },
         async ({ name, limit }) => text(versions.describe(name, limit)),
       ),
       tool(
         "note_change",
-        "Say why you made the latest save of a module and what should show whether it worked (a metric from the reflection scoreboard, a kind of failure that should stop). Call it right after save_module; your next reflection checks it.",
+        "Say why you made the latest save of a module and what should show whether it worked (a metric from the reflection scoreboard, a kind of failure that should stop). Call it right after write_file or edit_file; your next reflection checks it.",
         { name: z.string().regex(MODULE_NAME), why: z.string(), watch: z.string().optional() },
         async ({ name, why, watch }) => text(versions.note(name, why, watch)),
       ),

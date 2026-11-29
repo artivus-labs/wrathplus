@@ -579,7 +579,7 @@ export class Judge {
     this.#trial = undefined;
   }
 
-  /** The running trial and the queue, for the ledger tool. */
+  /** The running trial and the queue, for judge_ledger. */
   status(): { running: Record<string, unknown> | null; queued: number[] } {
     const t = this.#trial;
     return {

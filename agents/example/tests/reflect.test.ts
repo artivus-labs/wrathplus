@@ -190,7 +190,7 @@ test("a built-in that keeps doing nothing is named with the agent's own loaded m
     [
       "Built-ins that keep doing nothing:",
       "- pick_up_quests ×2, last: Smith Argus offered nothing we took; skipping them for 4 min",
-      "Your own modules loaded in the client: autoexec, decline_elmore, pickup_filter. Does one of them cause this: a handler that declines, closes or skips what the built-in does, or a wrapper that replaces it? Read them (modules) before you blame the built-in or the game, and fix or roll back the one that does, rather than adding another.",
+      "Your own modules loaded in the client: autoexec, decline_elmore, pickup_filter. Does one of them cause this: a handler that declines, closes or skips what the built-in does, or a wrapper that replaces it? Read them (read_file) before you blame the built-in or the game, and fix or roll back the one that does, rather than adding another.",
     ].join("\n"),
   );
 });

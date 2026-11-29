@@ -1,16 +1,16 @@
 ---
 name: write-a-controller-module
-description: Write, load, test and keep a Lua controller module in the WrathPlus client (save_module, require, AgentReload, propose_module). Use before writing or changing any of your own Lua.
+description: Write, load, test and keep a Lua controller module in the WrathPlus client (write_file, edit_file, require, propose_file). Use before writing or changing any of your own Lua.
 ---
 
 # Write a controller module
 
-1. **Search first.** `lua_search` the behaviour you want (e.g. "drink", "rotation", "flee",
+1. **Search first.** `search_lua` the behaviour you want (e.g. "drink", "rotation", "flee",
    "vendor"). If a built-in does it, tune its fields instead of writing your own. Read what you
-   will call with `lua_doc` (signature and source), never guess an argument order.
+   will call with `read_lua_doc` (signature and source), never guess an argument order.
 2. **Shape.** One module, one job. It returns a table with `start()` and `stop()`; `stop()` must
    undo everything `start()` did (unregister events, `SetScript("OnUpdate", nil)`, stop walks or
-   fights it began), so the judge can swap it and `AgentReload` can replace it.
+   fights it began), so the judge can swap it and a write can reload it.
 
    ```lua
    -- mage.drink: drink to <threshold> mana out of combat before the next pull.
@@ -33,14 +33,15 @@ description: Write, load, test and keep a Lua controller module in the WrathPlus
 3. **Thresholds are named numbers** on the module table, documented in the header. No hidden
    judgment: when a moment needs judgment (someone talking, an odd mechanic), call
    `Agent.ask(question, context, on, {timeout = 60, default = ...})` and let the planner answer.
-4. **Load and test.** `save_module`, then `lua: return require("name")` (first time) or
-   `AgentReload("name")`. Read `next` from `events`, let it run, then read
-   `events {since: next, names: ["AGENT_", "UI_ERROR_MESSAGE"]}` and the module's own state.
-   A Lua error in a frame script shows up when you call into the module; check with a small `lua`
-   read.
-5. **Wire it in.** Add `require("name")` to `autoexec` so it comes back after a reconnect.
+4. **Load and test.** `write_file` (`mage/drink.lua` is module `mage.drink`), then
+   `run_snippet: return require("mage.drink")` the first time; later writes and edits reload it.
+   Read `next` from `read_events`, let it run, then read
+   `read_events {since: next, names: ["AGENT_", "UI_ERROR_MESSAGE"]}` and the module's own state.
+   A Lua error in a frame script shows up when you call into the module; check with a small
+   `run_snippet` read.
+5. **Wire it in.** Add `require("mage.drink")` to `autoexec.lua` so it comes back after a reconnect.
 6. **Keep or judge.** A new module or a bug fix: keep it. A change in how you play (pull rules,
-   rest bands, routes, rotation order): `propose_module(name, source, claim)` with a claim the
-   scorecard can bear out, then leave the module alone until `ledger` shows the verdict.
+   rest bands, routes, rotation order): `propose_file(path, content, claim)` with a claim the
+   scorecard can bear out, then leave the module alone until `judge_ledger` shows the verdict.
 7. **Write it down.** Update the header's "Measured" line from the ledger and add a line to
    `notes/journal.md`.

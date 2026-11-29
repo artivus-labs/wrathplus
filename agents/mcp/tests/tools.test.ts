@@ -4,6 +4,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { AgentClient } from "../src/client.ts";
 import { configFromEnv } from "../src/index.ts";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Judge } from "../src/judge.ts";
 import { SampleStore, Sampler } from "../src/scorecard.ts";
@@ -55,8 +56,8 @@ afterEach(() => {
   reply = () => Response.json({});
 });
 
-async function connect(baseUrl = port.url.href, token = TOKEN, longPoll = true): Promise<Client> {
-  const server = createServer(new AgentClient(baseUrl, token), { longPoll });
+async function connect(baseUrl = port.url.href, token = TOKEN, longPoll = true, stateDir = scratch()): Promise<Client> {
+  const server = createServer(new AgentClient(baseUrl, token), { longPoll, stateDir });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
   const client = new Client({ name: "test", version: "0" });
@@ -78,35 +79,42 @@ function textOf(result: CallToolResult): string {
 describe("tools", () => {
   test("lists the tools", async () => {
     const { tools } = await (await connect()).listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual([
-      "events",
-      "lua",
-      "lua_doc",
-      "lua_search",
-      "modules",
-      "point",
-      "save_module",
-      "screenshot",
-      "status",
+    // wrath-mcp's tools first (their order), then ours.
+    expect(tools.map((t) => t.name)).toEqual([
+      "run_snippet",
+      "state_summary",
+      "write_scratchpad",
+      "edit_scratchpad",
+      "read_file",
+      "write_file",
+      "edit_file",
+      "delete_file",
+      "list_files",
+      "read_events",
+      "client_status",
+      "take_screenshot",
+      "world_point",
+      "search_lua",
+      "read_lua_doc",
     ]);
-    expect(tools.find((t) => t.name === "lua")?.description).toContain("wp.engine");
-    expect(tools.find((t) => t.name === "lua")?.description).toContain("3.3.5");
-    expect(tools.find((t) => t.name === "events")?.description).toContain("next");
+    expect(tools.find((t) => t.name === "run_snippet")?.description).toContain("wp.engine");
+    expect(tools.find((t) => t.name === "run_snippet")?.description).toContain("3.3.5");
+    expect(tools.find((t) => t.name === "read_events")?.description).toContain("next");
   });
 
-  test("without long-polling, events offers no wait_ms and never waits", async () => {
+  test("without long-polling, read_events offers no wait_ms and never waits", async () => {
     const client = await connect(port.url.href, TOKEN, false);
-    const events = (await client.listTools()).tools.find((t) => t.name === "events");
+    const events = (await client.listTools()).tools.find((t) => t.name === "read_events");
     expect(Object.keys(events?.inputSchema.properties ?? {})).not.toContain("wait_ms");
     expect(events?.description).not.toContain("wait_ms");
     reply = () => Response.json({ events: [], next: 0, missed: 0 });
-    await call("events", { since: 3, wait_ms: 30_000 }, client);
+    await call("read_events", { since: 3, wait_ms: 30_000 }, client);
     expect(seen[0]?.query.wait_ms).toBeUndefined();
   });
 
-  test("lua posts the chunk as the raw body with its budget and the bearer token", async () => {
+  test("run_snippet posts the chunk as the raw body with its budget and the bearer token", async () => {
     reply = (req) => Response.json({ ok: true, values: [req.body], output: ["hi"] });
-    const result = await call("lua", { code: 'print("hi") return UnitName("player")', budget: 5000 });
+    const result = await call("run_snippet", { code: 'print("hi") return UnitName("player")', budget: 5000 });
     expect(seen).toHaveLength(1);
     expect(seen[0]).toEqual({
       method: "POST",
@@ -116,24 +124,38 @@ describe("tools", () => {
       body: 'print("hi") return UnitName("player")',
     });
     expect(result.isError).toBeFalsy();
-    expect(JSON.parse(textOf(result))).toEqual({
-      ok: true,
-      values: ['print("hi") return UnitName("player")'],
-      output: ["hi"],
-    });
+    // wrath-mcp's snippet layout: verdict and time, the values, then the console.
+    expect(textOf(result)).toMatch(/^ok \(\d+ms\)\n=> "print\(\\"hi\\"\) return UnitName\(\\"player\\"\)"\n--- console ---\n\[log\] hi$/);
   });
 
-  test("lua without a budget sends no query, and a Lua error is a tool error", async () => {
+  test("run_snippet takes language lua (the default) and nothing else, and their aliases for code", async () => {
+    reply = () => Response.json({ ok: true, values: [3, "x", null], output: [] });
+    expect(textOf(await call("run_snippet", { code: "return 3", language: "lua" }))).toMatch(/^ok \(\d+ms\)\n=> 3, "x", null$/);
+    const ts = await call("run_snippet", { code: "1", language: "typescript" });
+    expect(ts.isError).toBe(true);
+    expect(textOf(ts)).toContain("invalid arguments for run_snippet");
+    expect(textOf(ts)).toContain('run_snippet expects { code: string, language?: "lua"');
+    for (const alias of ["cmd", "snippet", "source", "script", "ts"]) {
+      expect((await call("run_snippet", { [alias]: "return 1" })).isError, alias).toBeFalsy();
+    }
+    expect(seen.map((s) => s.body)).toEqual(["return 3", ...Array(5).fill("return 1")]);
+    // Strict: an unknown key is refused, not dropped.
+    expect((await call("run_snippet", { code: "return 1", nope: 1 })).isError).toBe(true);
+    reply = () => Response.json({ ok: true, values: [], output: [] });
+    expect(textOf(await call("run_snippet", { code: "x = 1" }))).toMatch(/^ok \(\d+ms\)$/);
+  });
+
+  test("run_snippet without a budget sends no query, and a Lua error is a tool error", async () => {
     reply = () => Response.json({ ok: false, error: "attempt to call a nil value", output: [] });
-    const result = await call("lua", { code: "nope()" });
+    const result = await call("run_snippet", { code: "nope()" });
     expect(seen[0]?.query).toEqual({});
     expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain("attempt to call a nil value");
+    expect(textOf(result)).toMatch(/^error \(\d+ms\)\nattempt to call a nil value$/);
   });
 
-  test("screenshot returns PNG image content, default scale 0.5", async () => {
+  test("take_screenshot returns PNG image content, default scale 0.5", async () => {
     reply = () => new Response(PNG, { headers: { "Content-Type": "image/png" } });
-    const result = await call("screenshot");
+    const result = await call("take_screenshot");
     expect(seen[0]).toMatchObject({ method: "GET", path: "/screenshot", query: { scale: "0.5" } });
     expect(seen[0]?.auth).toBe(`Bearer ${TOKEN}`);
     expect(result.isError).toBeFalsy();
@@ -142,40 +164,40 @@ describe("tools", () => {
     ]);
   });
 
-  test("screenshot adds its frame as text beside the image", async () => {
+  test("take_screenshot adds its frame as text beside the image", async () => {
     const frame = { frame: 7, width: 640, height: 360, camera: { x: 1, yaw: 0.5 }, player: null };
     reply = () =>
       new Response(PNG, { headers: { "Content-Type": "image/png", "X-Agent-Frame": JSON.stringify(frame) } });
-    const result = await call("screenshot");
+    const result = await call("take_screenshot");
     expect(result.content).toEqual([
       { type: "image", mimeType: "image/png", data: Buffer.from(PNG).toString("base64") },
       { type: "text", text: JSON.stringify(frame) },
     ]);
   });
 
-  test("point asks for the pixel of a frame and passes a refusal on", async () => {
+  test("world_point asks for the pixel of a frame and passes a refusal on", async () => {
     reply = () => Response.json({ frame: 7, x: 1, y: 2, z: 3, hit: "wmo", distance: 12.5 });
-    const result = await call("point", { u: 100.5, v: 40, frame: 7 });
+    const result = await call("world_point", { u: 100.5, v: 40, frame: 7 });
     expect(seen[0]).toMatchObject({ method: "GET", path: "/point", query: { u: "100.5", v: "40", frame: "7" } });
     expect(JSON.parse(textOf(result))).toMatchObject({ hit: "wmo", x: 1 });
     reply = () => Response.json({ error: "no frame 2: only the last 16 screenshots are kept" }, { status: 404 });
-    const gone = await call("point", { u: 1, v: 1, frame: 2 });
+    const gone = await call("world_point", { u: 1, v: 1, frame: 2 });
     expect(gone.isError).toBe(true);
     expect(textOf(gone)).toContain("no frame 2");
   });
 
-  test("screenshot passes an explicit scale and maps a JSON error", async () => {
+  test("take_screenshot passes an explicit scale and maps a JSON error", async () => {
     reply = () => Response.json({ error: "frame conversion: bad" }, { status: 500 });
-    const result = await call("screenshot", { scale: 1 });
+    const result = await call("take_screenshot", { scale: 1 });
     expect(seen[0]?.query).toEqual({ scale: "1" });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("HTTP 500: frame conversion: bad");
   });
 
-  test("events sends since/wait_ms/limit and returns the JSON", async () => {
+  test("read_events sends since/wait_ms/limit and returns the JSON", async () => {
     const body = { events: [{ seq: 4, time: 1.5, event: "PLAYER_LOGIN", args: [] }], next: 5, missed: 0 };
     reply = () => Response.json(body);
-    const result = await call("events", { since: 3, wait_ms: 2000, limit: 10 });
+    const result = await call("read_events", { since: 3, wait_ms: 2000, limit: 10 });
     expect(seen[0]).toMatchObject({
       method: "GET",
       path: "/events",
@@ -185,19 +207,19 @@ describe("tools", () => {
     expect(JSON.parse(textOf(result))).toEqual(body);
   });
 
-  test("events without since sends none: the port reads from now", async () => {
+  test("read_events without since sends none: the port reads from now", async () => {
     reply = () => Response.json({ events: [], next: 7801, missed: 0 });
-    const result = await call("events");
+    const result = await call("read_events");
     expect(seen[0]?.query).toEqual({});
     expect(JSON.parse(textOf(result))).toEqual({ events: [], next: 7801, missed: 0 });
     // The whole buffer is asked for by name: since 0.
-    await call("events", { since: 0 });
+    await call("read_events", { since: 0 });
     expect(seen[1]?.query).toEqual({ since: "0" });
   });
 
-  test("events passes names and exclude as comma-separated lists", async () => {
+  test("read_events passes names and exclude as comma-separated lists", async () => {
     reply = () => Response.json({ events: [], next: 9, missed: 0 });
-    await call("events", { since: 4, names: ["AGENT_", "CHAT_MSG_", "PLAYER_DEAD"], exclude: ["AGENT_LUA"], limit: 20 });
+    await call("read_events", { since: 4, names: ["AGENT_", "CHAT_MSG_", "PLAYER_DEAD"], exclude: ["AGENT_LUA"], limit: 20 });
     expect(seen[0]?.query).toEqual({
       since: "4",
       names: "AGENT_,CHAT_MSG_,PLAYER_DEAD",
@@ -205,21 +227,21 @@ describe("tools", () => {
       limit: "20",
     });
     // On the wire the commas are escaped, which the port undoes.
-    await call("events", { names: [], exclude: [] });
+    await call("read_events", { names: [], exclude: [] });
     expect(seen[1]?.query).toEqual({});
-    const refused = await call("events", { names: [""] });
+    const refused = await call("read_events", { names: [""] });
     expect(refused.isError).toBe(true);
     expect(seen).toHaveLength(2);
   });
 
-  test("events caps wait_ms under a host's 30 s tool timeout, and says so", async () => {
+  test("read_events caps wait_ms under a host's 30 s tool timeout, and says so", async () => {
     expect(MAX_WAIT_MS).toBe(25_000);
     reply = () => Response.json({ events: [], next: 3, missed: 0 });
-    await call("events", { since: 3, wait_ms: 30_000, names: ["AGENT_"] });
+    await call("read_events", { since: 3, wait_ms: 30_000, names: ["AGENT_"] });
     expect(seen[0]?.query).toEqual({ since: "3", wait_ms: "25000", names: "AGENT_" });
-    await call("events", { since: 3, wait_ms: 1_000 });
+    await call("read_events", { since: 3, wait_ms: 1_000 });
     expect(seen[1]?.query.wait_ms).toBe("1000");
-    const events = (await (await connect()).listTools()).tools.find((t) => t.name === "events");
+    const events = (await (await connect()).listTools()).tools.find((t) => t.name === "read_events");
     expect(events?.description).toContain("at most 25000 ms");
     expect(events?.description).toContain("default 100");
     expect(events?.description).toContain("since=0");
@@ -227,7 +249,7 @@ describe("tools", () => {
 
   test("every description opens with a sentence that stands alone inside 100 characters", async () => {
     const { tools } = await (await connect()).listTools();
-    expect(tools).toHaveLength(9);
+    expect(tools).toHaveLength(15);
     for (const tool of tools) {
       const opening = (tool.description ?? "").split(/(?<=\.)\s/)[0] ?? "";
       expect(opening.length, `${tool.name}: ${opening}`).toBeGreaterThan(30);
@@ -236,8 +258,8 @@ describe("tools", () => {
     }
   });
 
-  test("the lua tool carries the helper reference, compact", async () => {
-    const lua = (await (await connect()).listTools()).tools.find((t) => t.name === "lua");
+  test("run_snippet carries the helper reference, compact", async () => {
+    const lua = (await (await connect()).listTools()).tools.find((t) => t.name === "run_snippet");
     expect(lua?.description).toContain(HELPERS);
     expect(HELPERS.length).toBeLessThanOrEqual(1500);
     for (const helper of [
@@ -272,17 +294,17 @@ describe("tools", () => {
     expect(HELPERS).toContain("killed|lost|stopped|died|fled|no_progress");
   });
 
-  test("status says what a null player and cinematic mean", async () => {
-    const status = (await (await connect()).listTools()).tools.find((t) => t.name === "status");
+  test("client_status says what a null player and cinematic mean", async () => {
+    const status = (await (await connect()).listTools()).tools.find((t) => t.name === "client_status");
     expect(status?.description).toContain("player is null");
     expect(status?.description).toContain("cinematic is true");
     expect(status?.description).toContain("StopCinematic()");
   });
 
-  test("status gets /status", async () => {
+  test("client_status gets /status", async () => {
     const body = { state: "InWorld", in_world: true, ui_ready: true, cinematic: false, time: 12.5, player: { name: "Jev" } };
     reply = () => Response.json(body);
-    const result = await call("status");
+    const result = await call("client_status");
     expect(seen[0]).toMatchObject({ method: "GET", path: "/status", query: {}, auth: `Bearer ${TOKEN}`, body: "" });
     expect(JSON.parse(textOf(result))).toEqual(body);
   });
@@ -290,7 +312,7 @@ describe("tools", () => {
 
 describe("errors", () => {
   test("401 is a tool error with the server's text", async () => {
-    const result = await call("status", {}, await connect(port.url.href, "wrong-token-0123456789"));
+    const result = await call("client_status", {}, await connect(port.url.href, "wrong-token-0123456789"));
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("HTTP 401: missing or wrong bearer token");
     expect(textOf(result)).not.toContain("wrong-token-0123456789");
@@ -298,7 +320,7 @@ describe("errors", () => {
 
   test("504 is a tool error with the server's text", async () => {
     reply = () => Response.json({ error: "the game did not answer in time" }, { status: 504 });
-    const result = await call("lua", { code: "return 1" });
+    const result = await call("run_snippet", { code: "return 1" });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("HTTP 504: the game did not answer in time");
   });
@@ -307,7 +329,7 @@ describe("errors", () => {
     const closed = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
     const url = closed.url.href;
     await closed.stop(true);
-    const result = await call("status", {}, await connect(url));
+    const result = await call("client_status", {}, await connect(url));
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("could not reach the WrathPlus client");
     expect(textOf(result)).toContain("may not be running");
@@ -354,70 +376,285 @@ describe("configFromEnv", () => {
   });
 });
 
-describe("modules", () => {
-  test("save_module puts the source and modules lists or reads", async () => {
-    reply = (req) =>
-      req.method === "GET" && req.path === "/files/grind.loop"
-        ? new Response("return {}", { headers: { "content-type": "text/plain" } })
-        : Response.json(req.path === "/files" ? { modules: ["grind.loop"] } : { saved: "grind.loop" });
-    const client = await connect();
-    const saved = await call("save_module", { name: "grind.loop", source: "return {}" }, client);
-    expect(saved.isError).toBeUndefined();
-    expect(seen[0]).toMatchObject({ method: "PUT", path: "/files/grind.loop", body: "return {}" });
-    expect(textOf(await call("modules", {}, client))).toContain("grind.loop");
-    expect(textOf(await call("modules", { name: "grind.loop" }, client))).toBe("return {}");
-    expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual([
-      "PUT /files/grind.loop",
-      "GET /files",
-      "GET /files/grind.loop",
-    ]);
+/** A control port holding modules in memory, `loaded` being those the Lua VM has required. */
+function modulesPort(files: Map<string, string>, loaded = new Set<string>(), failReload = false) {
+  return (req: Seen): Response => {
+    if (req.path === "/files") return Response.json({ modules: [...files.keys()].sort(), folder: "/home/wp/Agent/scripts" });
+    if (req.path === "/lua") {
+      const name = /__wp_loaded\["([^"]+)"\]/.exec(req.body)?.[1] ?? "";
+      if (!loaded.has(name)) return Response.json({ ok: true, values: ["not loaded"], output: [] });
+      return Response.json(failReload ? { ok: false, error: `[string "@agent/${name}.lua"]:1: unexpected symbol`, output: [] } : { ok: true, values: ["reloaded"], output: [] });
+    }
+    const name = decodeURIComponent(req.path.slice("/files/".length));
+    if (req.method === "PUT") {
+      files.set(name, req.body);
+      return Response.json({ saved: name, bytes: req.body.length });
+    }
+    if (!files.has(name)) return Response.json({ error: `no module ${name}` }, { status: 404 });
+    if (req.method === "DELETE") {
+      files.delete(name);
+      return Response.json({ deleted: name });
+    }
+    return new Response(files.get(name), { headers: { "content-type": "text/plain" } });
+  };
+}
+
+describe("file tools over Lua modules", () => {
+  test("the parity tools' extended schemas: their properties, required fields and strictness", async () => {
+    const { tools } = await (await connect()).listTools();
+    const schema = (name: string) => tools.find((t) => t.name === name)?.inputSchema as Record<string, unknown>;
+    const shape = (name: string) => {
+      const s = schema(name) as { properties: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
+      return { properties: Object.keys(s.properties), required: s.required ?? [], additionalProperties: s.additionalProperties };
+    };
+    expect(shape("run_snippet")).toEqual({ properties: ["code", "language", "budget"], required: ["code"], additionalProperties: false });
+    expect((schema("run_snippet").properties as Record<string, { enum?: string[] }>).language?.enum).toEqual(["lua"]);
+    expect(shape("state_summary")).toEqual({ properties: [], required: [], additionalProperties: false });
+    expect(shape("write_scratchpad")).toEqual({ properties: ["content"], required: ["content"], additionalProperties: false });
+    expect(shape("edit_scratchpad")).toEqual({ properties: ["old", "new", "replaceAll"], required: ["old", "new"], additionalProperties: false });
+    expect(shape("read_file")).toEqual({ properties: ["path", "offset", "limit"], required: ["path"], additionalProperties: false });
+    expect(shape("write_file")).toEqual({ properties: ["path", "content"], required: ["path", "content"], additionalProperties: false });
+    expect(shape("edit_file")).toEqual({ properties: ["path", "old", "new", "replaceAll"], required: ["path", "old", "new"], additionalProperties: false });
+    expect(shape("delete_file")).toEqual({ properties: ["path"], required: ["path"], additionalProperties: false });
   });
 
-  test("save_module refuses names that are not dotted words", async () => {
-    const result = await call("save_module", { name: "../etc", source: "x" });
-    expect(result.isError).toBe(true);
+  test("a .lua path is a module: grind/loop.lua is grind.loop; a write creates, then rewrites", async () => {
+    const files = new Map<string, string>();
+    reply = modulesPort(files);
+    const client = await connect();
+    const created = await call("write_file", { path: "grind/loop.lua", content: "return {}" }, client);
+    expect(textOf(created)).toBe('created grind/loop.lua (9 chars); grind.loop is not loaded: require("grind.loop") loads it');
+    expect(files.get("grind.loop")).toBe("return {}");
+    expect(textOf(await call("write_file", { file_path: "./grind/loop.lua", text: "return 1" }, client))).toStartWith("wrote grind/loop.lua (8 chars)");
+    expect(textOf(await call("list_files", {}, client))).toBe("grind/loop.lua");
+    expect(textOf(await call("read_file", { path: "grind/loop.lua" }, client))).toBe("return 1");
+  });
+
+  test("a write or edit reloads a loaded module, and says when the reload failed", async () => {
+    const files = new Map([["autoexec", "print(1)\n"]]);
+    reply = modulesPort(files, new Set(["autoexec"]));
+    const client = await connect();
+    const wrote = await call("write_file", { path: "autoexec.lua", content: "print(2)\n" }, client);
+    expect(wrote.isError).toBeFalsy();
+    expect(textOf(wrote)).toBe("wrote autoexec.lua (9 chars); autoexec was loaded and is reloaded");
+    expect(seen.find((s) => s.path === "/lua")?.body).toContain('AgentReload("autoexec")');
+    reply = modulesPort(files, new Set(["autoexec"]), true);
+    const edited = await call("edit_file", { path: "autoexec.lua", old: "2", new: "3(" }, client);
+    expect(edited.isError).toBe(true);
+    expect(textOf(edited)).toStartWith("edited autoexec.lua (1 replacement) (10 chars), but reloading autoexec failed, so it is not loaded now: ");
+    expect(files.get("autoexec")).toBe("print(3()\n");
+  });
+
+  test("read_file returns a line range under a header", async () => {
+    reply = modulesPort(new Map([["a", "one\ntwo\nthree\n"]]));
+    const client = await connect();
+    expect(textOf(await call("read_file", { path: "a.lua", offset: 2, limit: 1 }, client))).toBe("a.lua, lines 2-2 of 3:\ntwo");
+    expect(textOf(await call("read_file", { path: "a.lua", start: "2" }, client))).toBe("a.lua, lines 2-3 of 3:\ntwo\nthree");
+    const past = await call("read_file", { path: "a.lua", offset: 9 }, client);
+    expect(past.isError).toBe(true);
+    expect(textOf(past)).toBe("a.lua has 3 lines; offset 9 is past its end");
+  });
+
+  test("paths that name no module are refused before the port is asked", async () => {
+    const client = await connect();
+    for (const [path, why] of [
+      ["", "path is empty"],
+      ["/etc/passwd.lua", "is absolute"],
+      ["../x.lua", "contains .."],
+      ["a\\b.lua", "the separator is /"],
+      ["grind/", "names a directory"],
+      ["main.ts", "is a TypeScript file"],
+      ["notes.md", "is not a .lua file"],
+      ["grind.loop.lua", "names no module"],
+      ["my-mod.lua", "names no module"],
+    ] as const) {
+      const result = await call("read_file", { path }, client);
+      expect(result.isError, path).toBe(true);
+      expect(textOf(result), path).toContain(why);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  test("a missing file is refused with the files there are; edit refusals are theirs", async () => {
+    const files = new Map([["a", "x = 1\nx = 1\n"]]);
+    reply = modulesPort(files);
+    const client = await connect();
+    const missing = await call("read_file", { path: "b.lua" }, client);
+    expect(textOf(missing)).toBe("no such file: b.lua. Files: a.lua.");
+    const refusals = [
+      [{ path: "b.lua", old: "x", new: "y" }, "b.lua does not exist; create it with write_file"],
+      [{ path: "a.lua", old: "", new: "y" }, "old was empty, so there is nothing to match; to replace a whole file use write_file"],
+      [{ path: "a.lua", old: "x", new: "x" }, "old and new are the same text, so this edit would change nothing"],
+      [{ path: "a.lua", old: "zz", new: "y" }, "old was not found in a.lua; copy the text exactly, whitespace included (read_file shows the file as it is now)"],
+      [{ path: "a.lua", old: "x = 1", new: "y" }, "old matches 2 places in a.lua, at lines 1, 2; include more surrounding text or set replaceAll"],
+    ] as const;
+    for (const [args, text] of refusals) {
+      const result = await call("edit_file", args, client);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toBe(text);
+    }
+    expect(files.get("a")).toBe("x = 1\nx = 1\n");
+    const all = await call("edit_file", { file: "a.lua", old_string: "x = 1", new_string: "y = 2", replace_all: "true" }, client);
+    expect(textOf(all)).toStartWith("edited a.lua (2 replacements) (12 chars)");
+    expect(files.get("a")).toBe("y = 2\ny = 2\n");
+  });
+
+  test("a write past a file's or the files' limit is refused and nothing is written", async () => {
+    const files = new Map([["big", "x".repeat(30_000)]]);
+    reply = modulesPort(files);
+    const client = await connect();
+    const long = await call("write_file", { path: "a.lua", content: "y".repeat(32_001) }, client);
+    expect(textOf(long)).toBe("a.lua would be 32001 chars, over the 32000-char limit of a file. Nothing was written.");
+    for (let i = 0; i < 34; i++) files.set(`m${i}`, "z".repeat(30_000));
+    const total = await call("write_file", { path: "a.lua", content: "y".repeat(10) }, client);
+    expect(total.isError).toBe(true);
+    expect(textOf(total)).toBe("your files would total 1050010 bytes, over their 1048576-byte limit. Nothing was written.");
+    expect(files.has("a")).toBe(false);
+  });
+
+  test("delete_file removes the module, and a missing one is refused", async () => {
+    const files = new Map([["grind.loop", "return {}"]]);
+    reply = modulesPort(files);
+    const client = await connect();
+    expect(textOf(await call("delete_file", { path: "grind/loop.lua" }, client))).toBe("deleted grind/loop.lua");
+    expect(files.size).toBe(0);
+    const again = await call("delete_file", { path: "grind/loop.lua" }, client);
+    expect(again.isError).toBe(true);
+    expect(textOf(again)).toBe("no such file: grind/loop.lua. You have no files yet.");
+    expect(seen.some((s) => s.path === "/lua")).toBe(false);
+  });
+});
+
+describe("the scratchpad", () => {
+  test("one pad per server's state folder, shared by every connection to it", async () => {
+    const dir = scratch();
+    const a = await connect(port.url.href, TOKEN, true, dir);
+    const b = await connect(port.url.href, TOKEN, true, dir);
+    expect(textOf(await call("write_scratchpad", { content: "# plan\n- grind\n" }, a))).toBe("written (15 chars)");
+    expect(readFileSync(join(dir, "scratchpad.md"), "utf8")).toBe("# plan\n- grind\n");
+    expect(textOf(await call("edit_scratchpad", { old: "grind", new: "quest" }, b))).toBe("edited (1 replacement; 15 chars, 2 lines)");
+    expect(readFileSync(join(dir, "scratchpad.md"), "utf8")).toBe("# plan\n- quest\n");
+    // Its own state folder: no control-port call.
+    expect(seen).toEqual([]);
+  });
+
+  test("without a configured folder it lives beside the modules folder", async () => {
+    const home = scratch();
+    reply = () => Response.json({ modules: [], folder: join(home, "Agent", "scripts") });
+    const server = createServer(new AgentClient(port.url.href, TOKEN));
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(clientSide);
+    await call("write_scratchpad", { content: "x" }, client);
+    expect(readFileSync(join(home, "Agent", "mcp", "scratchpad.md"), "utf8")).toBe("x");
+    expect(statSync(join(home, "Agent", "mcp")).mode & 0o777).toBe(0o700);
+  });
+
+  test("their refusals, word for word, and their aliases and ignored keys", async () => {
+    const client = await connect();
+    expect(textOf(await call("write_scratchpad", { markdown: "a a b", path: "notes.md" }, client))).toBe("written (5 chars)");
+    const refusals = [
+      [{ old: "", new: "x" }, "edit_scratchpad: old was empty. There is nothing to match — use write_scratchpad to start a pad, then edit it."],
+      [{ old: "a", new: "a" }, "edit_scratchpad: old and new are the same text, so this edit would change nothing."],
+      [{ old: "zz", new: "x" }, "edit_scratchpad: old was not found in the scratchpad; copy the text exactly, whitespace included. The scratchpad as last written is in this turn's context."],
+      [{ old: "a", new: "x" }, "edit_scratchpad: old matches 2 places; include more surrounding text or set replaceAll."],
+      [{ old: "b", new: "y".repeat(32_000) }, "edit_scratchpad refused: the scratchpad would be 32004 chars, over its 32000-char cap. Nothing was saved. Condense the scratchpad, then try again."],
+    ] as const;
+    for (const [args, text] of refusals) {
+      const result = await call("edit_scratchpad", args, client);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toBe(text);
+    }
+    expect(textOf(await call("edit_scratchpad", { oldString: "a", newString: "c", replaceAll: "yes" }, client))).toBe("edited (2 replacements; 5 chars, 1 lines)");
+    const over = await call("write_scratchpad", { content: "x".repeat(32_001) }, client);
+    expect(textOf(over)).toBe("write_scratchpad refused: the scratchpad would be 32001 chars, over its 32000-char cap. Nothing was saved. Condense the scratchpad, then try again.");
+    const bad = await call("write_scratchpad", {}, client);
+    expect(bad.isError).toBe(true);
+    expect(textOf(bad)).toEndWith("write_scratchpad expects { content: string } — the full new scratchpad markdown.");
+  });
+});
+
+describe("state_summary", () => {
+  test("their top-level keys from status, one Lua read and the event cursor", async () => {
+    const player = { name: "Jev", level: 5 };
+    reply = (req) =>
+      req.path === "/status"
+        ? Response.json({ state: "InWorld", in_world: true, player })
+        : req.path === "/events"
+          ? Response.json({ events: [], next: 42, missed: 0 })
+          : Response.json({
+              ok: true,
+              values: [{ xp: { value: 10, nextLevel: 400 }, money: 123, questLog: [{ slot: 1, questId: 7, title: "Q" }], recent: ["1.0 CHAT_MSG_SAY hi"], move: {} }],
+              output: [],
+            });
+    const summary = JSON.parse(textOf(await call("state_summary")));
+    expect(Object.keys(summary)).toEqual(["sessionLive", "self", "xp", "money", "questLog", "eventCount", "lastSeq", "observation", "move"]);
+    expect(summary).toMatchObject({ sessionLive: true, self: player, money: 123, lastSeq: 41, eventCount: 41, observation: { connected: true, recent: ["1.0 CHAT_MSG_SAY hi"] } });
+    expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual(["GET /status", "GET /events", "POST /lua"]);
+    expect(seen[1]?.query).toEqual({ limit: "1" });
+  });
+
+  test("out of the world it reads no Lua", async () => {
+    reply = (req) => (req.path === "/status" ? Response.json({ state: "CharSelect", in_world: false, player: null }) : Response.json({ events: [], next: 1, missed: 0 }));
+    const summary = JSON.parse(textOf(await call("state_summary")));
+    expect(summary).toMatchObject({ sessionLive: false, self: null, xp: null, money: null, questLog: [], move: null });
+    expect(seen.some((s) => s.path === "/lua")).toBe(false);
+  });
+});
+
+describe("the old names", () => {
+  test("are gone: neither listed nor callable", async () => {
+    const client = await connect();
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    for (const old of ["lua", "events", "status", "modules", "save_module", "screenshot", "point", "lua_search", "lua_doc", "scorecard", "propose_module", "ledger"]) {
+      expect(names, old).not.toContain(old);
+      const result = await call(old, {}, client);
+      expect(result.isError, old).toBe(true);
+      expect(textOf(result), old).toStartWith(`unknown tool: ${old}.`);
+    }
     expect(seen).toEqual([]);
   });
 });
 
 describe("lua search", () => {
-  test("lua_search sends the query, the kinds as a list and the limit", async () => {
+  test("search_lua sends the query, the kinds as a list and the limit", async () => {
     const body = { query: "pick_up", total: 1, results: [{ kind: "builtin", name: "Quests.pick_up" }] };
     reply = () => Response.json(body);
-    const result = await call("lua_search", { query: "pick_up", kinds: ["builtin", "own"], limit: 5 });
+    const result = await call("search_lua", { query: "pick_up", kinds: ["builtin", "own"], limit: 5 });
     expect(seen[0]).toMatchObject({
       method: "GET",
       path: "/lua/search",
       query: { q: "pick_up", kind: "builtin,own", limit: "5" },
     });
     expect(JSON.parse(textOf(result))).toEqual(body);
-    await call("lua_search", { query: "unitname" });
+    await call("search_lua", { query: "unitname" });
     expect(seen[1]?.query).toEqual({ q: "unitname" });
-    expect((await call("lua_search", { query: "x", kinds: ["stock"] })).isError).toBe(true);
+    expect((await call("search_lua", { query: "x", kinds: ["stock"] })).isError).toBe(true);
   });
 
-  test("lua_doc reads one name, and a missing one is a tool error with the port's text", async () => {
+  test("read_lua_doc reads one name, and a missing one is a tool error with the port's text", async () => {
     reply = (req) =>
       req.query.name === "Quests.pick_up"
         ? Response.json({ kind: "builtin", name: "Quests.pick_up", source: "function Q.pick_up() ... end" })
         : Response.json({ error: "nothing is named Nope", suggestions: ["Quests.pick_up"] }, { status: 404 });
-    const found = await call("lua_doc", { name: "Quests.pick_up" });
+    const found = await call("read_lua_doc", { name: "Quests.pick_up" });
     expect(seen[0]).toMatchObject({ path: "/lua/doc", query: { name: "Quests.pick_up" } });
     expect(JSON.parse(textOf(found)).source).toContain("function Q.pick_up");
-    const missing = await call("lua_doc", { name: "Nope" });
+    const missing = await call("read_lua_doc", { name: "Nope" });
     expect(missing.isError).toBe(true);
     expect(textOf(missing)).toContain("nothing is named Nope");
     expect(JSON.parse(textOf(missing)).details.suggestions).toEqual(["Quests.pick_up"]);
     reply = () => Response.json({ error: "ambiguous", candidates: ["Move.start", "Goals.start"] }, { status: 404 });
-    const ambiguous = await call("lua_doc", { name: "start" });
+    const ambiguous = await call("read_lua_doc", { name: "start" });
     expect(ambiguous.isError).toBe(true);
     expect(JSON.parse(textOf(ambiguous)).details.candidates).toEqual(["Move.start", "Goals.start"]);
   });
 
-  test("the lua tool says to search before writing a helper", async () => {
-    const lua = (await (await connect()).listTools()).tools.find((t) => t.name === "lua");
-    expect(lua?.description).toContain("lua_search");
-    expect(lua?.description).toContain("lua_doc");
+  test("run_snippet says to search before writing a helper", async () => {
+    const lua = (await (await connect()).listTools()).tools.find((t) => t.name === "run_snippet");
+    expect(lua?.description).toContain("search_lua");
+    expect(lua?.description).toContain("read_lua_doc");
   });
 });
 
@@ -439,38 +676,41 @@ describe("judging tools", () => {
     return { judge, store, sampler, maxGapMs: 90_000 };
   }
 
-  test("adds scorecard, propose_module and ledger, each opening with a short sentence", async () => {
+  test("adds character_scorecard, propose_file and judge_ledger, each opening with a short sentence", async () => {
     const { tools } = await (await judged(judging)).listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual([
-      "events", "ledger", "lua", "lua_doc", "lua_search", "modules", "point", "propose_module", "save_module", "scorecard", "screenshot", "status",
-    ]);
+    expect(tools.map((t) => t.name).slice(-3)).toEqual(["character_scorecard", "propose_file", "judge_ledger"]);
+    expect(tools).toHaveLength(18);
     for (const tool of tools) {
       const opening = (tool.description ?? "").split(/(?<=\.)\s/)[0] ?? "";
       expect(opening.length, `${tool.name}: ${opening}`).toBeLessThanOrEqual(100);
     }
-    expect(tools.find((t) => t.name === "save_module")?.description).toContain("propose_module");
-    expect(tools.find((t) => t.name === "lua")?.description).toContain("Agent.ask(question, context, on");
-    expect(tools.find((t) => t.name === "lua")?.description).toContain("AGENT_ASK");
+    expect(tools.find((t) => t.name === "write_file")?.description).toContain("propose_file");
+    expect(tools.find((t) => t.name === "run_snippet")?.description).toContain("Agent.ask(question, context, on");
+    expect(tools.find((t) => t.name === "run_snippet")?.description).toContain("AGENT_ASK");
   });
 
   test("a proposal is queued in the ledger; the scorecard says when there is no sample", async () => {
     const j = judging();
     const client = await judged(() => j);
-    const proposed = await call("propose_module", { name: "grind.loop", source: "return {}", claim: "fewer deaths" }, client);
+    const proposed = await call("propose_file", { path: "grind/loop.lua", content: "return {}", claim: "fewer deaths" }, client);
     expect(JSON.parse(textOf(proposed))).toEqual({ trial: 1, version: 1, ahead: 0 });
-    const ledger = JSON.parse(textOf(await call("ledger", {}, client)));
+    const ledger = JSON.parse(textOf(await call("judge_ledger", {}, client)));
     expect(ledger.queued).toEqual([1]);
     expect(ledger.trials[0]).toMatchObject({ trial: 1, module: "grind.loop", claim: "fewer deaths", status: "queued" });
+    // The path as write_file takes it; one that names no module is refused.
+    const bad = await call("propose_file", { path: "grind.loop", content: "x", claim: "y" }, client);
+    expect(bad.isError).toBe(true);
+    expect(textOf(bad)).toContain("is not a .lua file");
     j.store.add(sample(Date.now()));
     j.sampler.last = j.store.all("Beta-Agentsix")[0];
-    const card = JSON.parse(textOf(await call("scorecard", {}, client)));
+    const card = JSON.parse(textOf(await call("character_scorecard", {}, client)));
     expect(card.character).toBe("Beta-Agentsix");
     expect(card.current.level).toBe(10);
   });
 
   test("before the judge is set up, its tools say why", async () => {
     const client = await judged(() => "the scorecard starts once the client answers (GET /files)");
-    const result = await call("ledger", {}, client);
+    const result = await call("judge_ledger", {}, client);
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("once the client answers");
   });

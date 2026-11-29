@@ -11,10 +11,20 @@ import type { Judging } from "./tools.ts";
 /** The judge's folder: `WRATHPLUS_JUDGE_DIR`, else `judge` beside the modules folder (in the
  *  client's home, `<home>/Agent/judge`). An error when it lies inside the modules folder. */
 export function judgeDir(modulesFolder: string, configured?: string): string {
-  const dir = resolve(configured?.trim() || join(modulesFolder, "..", "judge"));
+  return besideModules(modulesFolder, "judge", configured, "the judge's folder", "WRATHPLUS_JUDGE_DIR");
+}
+
+/** The server's state folder (the scratchpad): `WRATHPLUS_MCP_STATE_DIR`, else `mcp` beside the
+ *  modules folder (`<home>/Agent/mcp`). An error when it lies inside the modules folder. */
+export function stateDir(modulesFolder: string, configured?: string): string {
+  return besideModules(modulesFolder, "mcp", configured, "the server's state folder", "WRATHPLUS_MCP_STATE_DIR");
+}
+
+function besideModules(modulesFolder: string, leaf: string, configured: string | undefined, what: string, env: string): string {
+  const dir = resolve(configured?.trim() || join(modulesFolder, "..", leaf));
   const rel = relative(resolve(modulesFolder), dir);
   if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
-    throw new Error(`the judge's folder ${dir} is inside the agent's modules folder ${modulesFolder}; choose another (WRATHPLUS_JUDGE_DIR)`);
+    throw new Error(`${what} ${dir} is inside the agent's modules folder ${modulesFolder}; choose another (${env})`);
   }
   return dir;
 }

@@ -18,12 +18,19 @@ import { sleepGuard, WAKE_TOOLS, wakeServer, type Waker, type WakeGate } from ".
 import { duration, type HoldGate } from "./waits.ts";
 import { systemPrompt } from "./prompt.ts";
 import { dropGoalLua, GOAL_NAME, GOALS_LUA, holdLua, DEFAULT_HOLD_SECONDS, MAX_HOLD_SECONDS, outcome, pushGoalLua, type Lua } from "./goals.ts";
-import { harnessServer, MODULE_TOOLS, SAVE_MODULE_TOOL, versionHooks, type ModuleFiles, type ModuleVersions } from "./modules.ts";
+import { FILE_WRITE_TOOLS, harnessServer, MODULE_TOOLS, versionHooks, type ModuleFiles, type ModuleVersions } from "./modules.ts";
 
 /** The MCP tools the planner may use, all from the wrathplus server; nothing else. */
-export const TOOLS = ["lua", "screenshot", "events", "status", "modules", "save_module"].map(
-  (name) => `mcp__wrathplus__${name}`,
-);
+export const TOOLS = [
+  "run_snippet",
+  "take_screenshot",
+  "read_events",
+  "client_status",
+  "list_files",
+  "read_file",
+  "write_file",
+  "edit_file",
+].map((name) => `mcp__wrathplus__${name}`);
 
 /** A queue of user messages the SDK reads as its streaming prompt. */
 export class Inbox implements AsyncIterable<SDKUserMessage> {
@@ -84,7 +91,7 @@ export interface BrainOptions {
   notes?: Notes;
   /** Compact the conversation once it reaches this many tokens. */
   compactAt?: number;
-  /** The planner's alarm clock (wake_me); with it, the events tool does not long-poll. */
+  /** The planner's alarm clock (wake_me); with it, read_events does not long-poll. */
   waker?: Waker;
   /** Lua over the control port: with it, the planner gets the goal tools. */
   lua?: Lua;
@@ -108,14 +115,14 @@ export function allowedTools(options: Pick<BrainOptions, "policy" | "notes" | "w
   ];
 }
 
-/** The sleep guard (after wake_me), and module versions kept around every save_module. */
+/** The sleep guard (after wake_me), and module versions kept around every write_file and edit_file. */
 function hooks(options: BrainOptions): Options["hooks"] {
   const pre: HookCallbackMatcher[] = options.waker ? [{ hooks: [sleepGuard(options.waker)] }] : [];
   const post: HookCallbackMatcher[] = [];
   if (options.modules) {
     const kept = versionHooks(options.modules.versions, options.modules.files);
-    pre.push({ matcher: SAVE_MODULE_TOOL, hooks: [kept.pre] });
-    post.push({ matcher: SAVE_MODULE_TOOL, hooks: [kept.post] });
+    pre.push({ matcher: FILE_WRITE_TOOLS.join("|"), hooks: [kept.pre] });
+    post.push({ matcher: FILE_WRITE_TOOLS.join("|"), hooks: [kept.post] });
   }
   return { PreToolUse: pre, PostToolUse: post };
 }

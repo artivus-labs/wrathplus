@@ -1,6 +1,6 @@
 // What wakes the planner, and the message it wakes to. The launcher long-polls the client's event
 // stream for these names only; everything else (combat, loot, walks) is the Lua controller's
-// business, which the planner reads itself with the `events` tool when it wants to.
+// business, which the planner reads itself with the `read_events` tool when it wants to.
 
 import type { Review } from "./rules.ts";
 
@@ -296,7 +296,7 @@ export function wakeMessage(
     start: "A new session starts. Read your notes and skills, check status and the scorecard, then get your controller playing.",
     restart: "The launcher restarted and this session resumes. Check status and your controller, then carry on.",
     events: "Something happened in the game.",
-    checkin: `Check-in (every ${minutesQuiet ?? "few"} minutes): your turn to improve the controller. Take the most costly recurring failure in the evidence below, or the scorecard's weakest objective or need. Study it: Goals.log and Goals.list(), Rotation.stats, the module or built-in involved (lua_doc), recent events. Then write or change a module for it (propose_module when it changes how you play), or write in notes/journal.md why you are not changing anything and what you would need to. "No changes" without that note is not an answer. See the improve-the-controller skill.`,
+    checkin: `Check-in (every ${minutesQuiet ?? "few"} minutes): your turn to improve the controller. Take the most costly recurring failure in the evidence below, or the scorecard's weakest objective or need. Study it: Goals.log and Goals.list(), Rotation.stats, the module or built-in involved (read_lua_doc), recent events. Then write or change a module for it (propose_file when it changes how you play), or write in notes/journal.md why you are not changing anything and what you would need to. "No changes" without that note is not an answer. See the improve-the-controller skill.`,
     reflect:
       "Reflection is due. Dispatch the `reflector` agent with the task tool (a fresh context with the same game tools) and wait for its report; then act on it: proposals it made are queued with the judge, notes it wrote are in notes/. Keep your own turn short.",
   };

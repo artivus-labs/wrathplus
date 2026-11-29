@@ -2,49 +2,80 @@
 
 A small [MCP](https://modelcontextprotocol.io) server (stdio) that lets an LLM agent play WrathPlus
 through the client's agent control port (`crates/wrathplus-agent`). It adds no game logic: each
-tool is one HTTP call to the port.
+tool is one or a few HTTP calls to the port.
 
-These tools are being renamed to [wrath-mcp](https://github.com/Shard/wrath-mcp)'s names, with
-its tool surface added on top: see [wrath-mcp tool parity](../../docs/WRATH-MCP-PARITY.md).
+The tools take [wrath-mcp](https://github.com/Shard/wrath-mcp)'s names, and its tools are served
+on top of ours: see [wrath-mcp tool parity](../../docs/WRATH-MCP-PARITY.md). Their schemas are
+wrath-mcp's with our additions (`language` and `budget` on `run_snippet`, `.lua` paths on the file
+tools): strict objects, with the argument aliases models send (`file_path` for `path`,
+`replace_all` for `replaceAll`...) and, on a schema error, a line restating the parameters.
+
+wrath-mcp's tools, in served order:
 
 | Tool | Port route | Returns |
 |---|---|---|
-| `lua(code, budget?)` | `POST /lua[?budget=N]` | `{ok, values, output}` or `{ok:false, error, output}` (a tool error) |
-| `screenshot(scale?)` | `GET /screenshot?scale=S` | PNG image content, scale 0.5 by default, and its frame as text (the `X-Agent-Frame` header): `{frame, width, height, camera, player}` |
-| `point(u, v, frame?)` | `GET /point?u=…&v=…&frame=N` | the world point at pixel (u, v) of that screenshot: `{x, y, z, hit, distance, range, bearing, turn, pitch, frame}`, or `{why, bearing, turn, pitch, frame}` when the ray meets nothing loaded |
-| `events(since?, names?, exclude?, wait_ms?, limit?)` | `GET /events` | `{events, next, missed}`; pass `next` as the next `since` |
-| `status()` | `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav, contract}` (`nav`: where walking routes come from; `contract`: the contract the client keeps to) |
-| `lua_search(query, kinds?, limit?)` | `GET /lua/search?q=…&kind=…&limit=…` | what exists to call, by kind: `builtin` helpers (signature, doc, file:line), your modules' matching lines (`own`), the stock API's functions with the note above each binding (`api`: what it returns, where it is bound), and lines of the stock UI's own Lua and XML from your install with the lines around them (`framexml`); all four by default, framexml hits last |
-| `lua_doc(name)` | `GET /lua/doc?name=…` | one built-in's signature, doc and source; a module's source; a stock API function's binding note, place and Rust source; or from the stock UI a function's source, a file's functions, or `File.lua:line` with the lines around it |
-| `modules(name?)` | `GET /files[/<name>]` | the saved module list, or one module's source |
-| `save_module(name, source)` | `PUT /files/<name>` | `{saved, bytes}`; `require(name)` or `AgentReload(name)` in Lua loads it |
-| `scorecard(sample?)` | (the judge's samples) | current values, needs (gaps) and trends; see [Scorecard and judge](#scorecard-and-judge) |
-| `propose_module(name, source, claim)` | (the judge) | `{trial, version, ahead}`: a candidate, trialled before it is kept |
-| `ledger(module?, limit?)` | (the judge) | the running trial, the queue, and every trial with its windows and verdict |
+| `run_snippet(code, language?, budget?)` | `POST /lua[?budget=N]` | text: `ok (Nms)` or `error (Nms)` (a tool error), `=> ` and the values as JSON, the Lua error, and what was printed under `--- console ---`. `language` is `"lua"`, the default and for now the only one |
+| `state_summary()` | `GET /status`, `GET /events`, one `POST /lua` | JSON `{sessionLive, self, xp, money, questLog, eventCount, lastSeq, observation, move}`: wrath-mcp's keys, with our `client_status` player as `self` |
+| `write_scratchpad(content)` | (none) | `written (N chars)`; over 32,000 chars it refuses and writes nothing |
+| `edit_scratchpad(old, new, replaceAll?)` | (none) | `edited (N replacement(s); C chars, L lines)`, or wrath-mcp's refusal |
+| `read_file(path, offset?, limit?)` | `GET /files/<module>` | the file's text, or lines `offset`.. under a header line |
+| `write_file(path, content)` | `PUT /files/<module>`, then `AgentReload` if loaded | `created`/`wrote <path> (N chars)` and whether the module was reloaded |
+| `edit_file(path, old, new, replaceAll?)` | `GET`, then as `write_file` | `edited <path> (N replacement(s)) (N chars)`, or a refusal |
+| `delete_file(path)` | `DELETE /files/<module>` | `deleted <path>`; a loaded module stays loaded |
+
+Ours:
+
+| Tool | Port route | Returns |
+|---|---|---|
+| `list_files()` | `GET /files` | your `.lua` files, one path per line |
+| `read_events(since?, names?, exclude?, wait_ms?, limit?)` | `GET /events` | `{events, next, missed}`; pass `next` as the next `since` |
+| `client_status()` | `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav, contract}` (`nav`: where walking routes come from; `contract`: the contract the client keeps to) |
+| `take_screenshot(scale?)` | `GET /screenshot?scale=S` | PNG image content, scale 0.5 by default, and its frame as text (the `X-Agent-Frame` header): `{frame, width, height, camera, player}` |
+| `world_point(u, v, frame?)` | `GET /point?u=…&v=…&frame=N` | the world point at pixel (u, v) of that screenshot: `{x, y, z, hit, distance, range, bearing, turn, pitch, frame}`, or `{why, bearing, turn, pitch, frame}` when the ray meets nothing loaded |
+| `search_lua(query, kinds?, limit?)` | `GET /lua/search?q=…&kind=…&limit=…` | what exists to call, by kind: `builtin` helpers (signature, doc, file:line), your modules' matching lines (`own`), the stock API's functions with the note above each binding (`api`: what it returns, where it is bound), and lines of the stock UI's own Lua and XML from your install with the lines around them (`framexml`); all four by default, framexml hits last |
+| `read_lua_doc(name)` | `GET /lua/doc?name=…` | one built-in's signature, doc and source; a module's source; a stock API function's binding note, place and Rust source; or from the stock UI a function's source, a file's functions, or `File.lua:line` with the lines around it |
+| `character_scorecard(sample?)` | (the judge's samples) | current values, needs (gaps) and trends; see [Scorecard and judge](#scorecard-and-judge) |
+| `propose_file(path, content, claim)` | (the judge) | `{trial, version, ahead}`: a candidate, trialled before it is kept |
+| `judge_ledger(module?, limit?)` | (the judge) | the running trial, the queue, and every trial with its windows and verdict |
 
 Lua runs in the UI's VM against the stock WoW 3.3.5a API. With the port open, the movement
 functions (`MoveForwardStart`, `TurnLeftStart`, ...) work from any Lua. HTTP failures (401, 504,
 ...) and unreachable ports come back as MCP tool errors carrying the port's error text.
 
-`events` is built for a language model's context. Without `since` a read starts from now (it
+**Files.** Your files are the agent's Lua modules, kept in the client's `Agent/scripts` folder
+across reloads and restarts. A path ends in `.lua`, its folders and name being letters, digits
+and `_`: `grind/loop.lua` is module `grind.loop`, for `require("grind.loop")`, and `autoexec.lua`
+runs whenever the client enters the world. A path that names no module (`..`, an absolute path,
+`grind.loop.lua`, a `.ts` file) is refused before the port is asked. A file holds at most 32,000
+characters and all of them 1 MiB, as wrath-mcp's workspace files; a write past either is refused.
+A write or edit to a module that is loaded reloads it (`AgentReload`) and says so, or says that the
+reload failed and the module is no longer loaded. Two modules are built in: `wp.engine`, a
+Playerbots-style decision engine, and `wp.values`, client-visible world state.
+
+**The scratchpad** is one markdown file, `scratchpad.md` in the server's state folder (mode
+0700), shared by everything the server serves, as wrath-mcp keeps one per client and not one per
+character. Its cap, refusals and aliases are wrath-mcp's word for word; `path` and `file` are
+ignored. It needs no client.
+
+`read_events` is built for a language model's context. Without `since` a read starts from now (it
 returns only the cursor, or what arrives during `wait_ms`); `since: 0` asks for the whole retained
 buffer, which is mostly other units' combat log and `UNIT_*` noise. `names` and `exclude` take
 event names, or prefixes when they end in `_` or `*` (`["AGENT_", "CHAT_MSG_", "QUEST_"]`); with
 them only a matching event ends a wait. `limit` defaults to 100. `wait_ms` is cut to 25000,
 because hosts time a tool call out at about 30 s.
 
-`status` reports `player: null` for about a second after entering the world, until the
+`client_status` reports `player: null` for about a second after entering the world, until the
 character's record has arrived (wait for `in_world` with a `player`), and `cinematic: true` while
 a cinematic holds the client: a new character starts in its intro, during which nothing is near
 and walking is refused. `StopCinematic()` in Lua skips it; the tools never skip one themselves.
 
-`screenshot` returns, beside the image, the frame it shows: its number, the image's size as
+`take_screenshot` returns, beside the image, the frame it shows: its number, the image's size as
 sent, the camera (world position, `yaw` and `pitch`, vertical and horizontal field of view
 `fov_v`/`fov_h`) and the player (position, `facing`, map), read in the frame the image was
 rendered from. Angles are radians as `AgentPosition().facing` counts them: 0 north (+x),
 counter-clockwise. A headless client (`WOW_HEADLESS=1`) reports the same from its offscreen frame.
 
-`point` (or `AgentPoint(u, v[, frame])` in Lua) turns a pixel of that image into a world point:
+`world_point` (or `AgentPoint(u, v[, frame])` in Lua) turns a pixel of that image into a world point:
 `u`, `v` are pixels of the image as received, from its top-left corner, and `frame` the number
 the screenshot reported (the newest without it; the client keeps the last 16, and a person's
 `/view` page takes screenshots too, so pass it). The ray is that frame's camera's through the
@@ -56,10 +87,10 @@ player and `turn` how far to turn from the player's facing (positive left). Crea
 surfaces are not met (the ray stops on the lake bed). When it meets nothing loaded (sky, past the
 streamed tiles) the answer is the ray's `bearing`, `turn` and `pitch` with `why`. The point is a
 place to walk to with `AgentMoveTo(x, y, z)`; look again to see where you got. `AgentPoint`
-traces the world only in a control-port call (the `lua` tool, `/point`); from a frame script it
+traces the world only in a control-port call (`run_snippet`, `/point`); from a frame script it
 answers the bearing alone.
 
-The `lua` tool's description carries a short reference of the agent helpers (`AgentNearby`,
+`run_snippet`'s description carries a short reference of the agent helpers (`AgentNearby`,
 `AgentMoveTo`, `Combat.engage`, `Quests`, `Move`, `Goals`...) and which of them finish in the
 background as `AGENT_*` events.
 
@@ -68,11 +99,7 @@ talking, an odd mechanic, a hard choice) to the planner: it signals `AGENT_ASK(i
 context, digest)`, the digest being recent events as lines, and the planner answers with
 `Agent.answer(id, value)`, which calls `on(value, "answered")`; a timeout calls `on(default,
 "timeout")` and signals `AGENT_ASK_EXPIRED(id)`. A planner waits on it with
-`events {names: ["AGENT_ASK"]}`; `Agent.open_asks()` lists those not yet answered.
-
-Modules are the agent's own Lua, kept in the client's `Agent/scripts` folder across reloads and
-restarts; a module named `autoexec` runs whenever the client enters the world. Two are built in:
-`wp.engine`, a Playerbots-style decision engine, and `wp.values`, client-visible world state.
+`read_events {names: ["AGENT_ASK"]}`; `Agent.open_asks()` lists those not yet answered.
 
 ## Scorecard and judge
 
@@ -97,7 +124,7 @@ made from these samples (from its record, worded "since recorded", when no `set`
 stall detection over a harness's review windows.
 Both example harnesses use it; nothing in it enforces or removes a rule.
 
-**The judge** (`src/judge.ts`) decides which module changes are kept. `propose_module` keeps the
+**The judge** (`src/judge.ts`) decides which module changes are kept. `propose_file` keeps the
 candidate as a version in the judge's folder and queues a trial. The champion is the module as
 the judge last kept it, or as the client holds it at the first trial (no file: the champion is the
 module's absence). With the character in the world the judge runs the two in alternating windows,
@@ -127,7 +154,7 @@ A window is void when the client restarts, the UI reloads, the samples stop for 
 character plays or a stock function is replaced: what can't be measured. A void pair is replaced
 by a spare (`extra_pairs`). A death does not void its window: its deaths count in deaths/h and the
 time it cost (dying, the corpse run) in every rate. (`void_on_death: true` in `judge.json` voids
-such windows for the rates, still counting their deaths.) A module saved by hand during a
+such windows for the rates, still counting their deaths.) A module written by hand during a
 trial stops it, leaving the module as saved. If this server restarts mid-trial the trial is
 abandoned and the champion put back; queued proposals resume.
 
@@ -138,9 +165,9 @@ are overridden by `<judge dir>/judge.json`, read at each trial's start and recor
 { "window_minutes": 15, "pairs": 4, "objectives": { "xp_per_hour": { "rel": 0.05 } } }
 ```
 
-The judge's folder is out of the agent's reach: no tool writes it but `propose_module`, which only
+The judge's folder is out of the agent's reach: no tool writes it but `propose_file`, which only
 appends, Lua has no file access, and the server refuses a folder inside the modules folder. Every
-proposal, window and verdict is a line in `<judge dir>/ledger.jsonl`, read with `ledger`.
+proposal, window and verdict is a line in `<judge dir>/ledger.jsonl`, read with `judge_ledger`.
 
 ## Environment
 
@@ -151,6 +178,7 @@ proposal, window and verdict is a line in `<judge dir>/ledger.jsonl`, read with 
 | `WRATHPLUS_AGENT_TOKEN_FILE` | instead of `WRATHPLUS_AGENT_TOKEN`: a file holding the token, for hosts that put a server's environment on a command line (the Claude Agent SDK does), where `ps` shows it to every local user |
 | `WRATHPLUS_SCORECARD_SECONDS` | how often the scorecard samples (default 30; `0` turns the scorecard and judge off) |
 | `WRATHPLUS_JUDGE_DIR` | the judge's folder (default `judge` beside the client's modules folder: `<client home>/Agent/judge`) |
+| `WRATHPLUS_MCP_STATE_DIR` | the server's state folder, which holds the scratchpad (default `mcp` beside the client's modules folder: `<client home>/Agent/mcp`) |
 | `WOW_AGENT_CONTRACT` | `wrathbench`: [contract mode](#contract-mode), the same setting as the client's (unset: every assist on) |
 
 The server exits at startup if the URL or the token is missing, or the contract is unknown. It
@@ -163,15 +191,15 @@ the client with the same setting (`--agent-contract wrathbench`), which turns of
 know more than a 3.3.5a client could. The decision for each assist, with the contract's reason,
 is the table in [docs/BETA.md, "Contract mode"](../../docs/BETA.md#contract-mode). Here:
 
-- The `lua` tool's description leaves out `AgentServices` and `AgentPath`, and says what contract
+- `run_snippet`'s description leaves out `AgentServices` and `AgentPath`, and says what contract
   mode turns off; the client answers each with `nil, "off in contract mode (wrathbench): <why>"`.
 - Every request the server makes to the client, from the tools, the scorecard and the judge
   alike (trials, rollback, recovery), carries `X-Agent-Contract: wrathbench`, and the client
   refuses it (409) unless it keeps the same contract. Before sending, the server also checks that
   `/status` reports the contract (again every 30 s, at once after a refusal, an unreachable client
   or a client restart), so a client too old to know the header is not driven either.
-- `status` adds `mcp_contract`, this server's setting, beside the client's `contract`.
-- No tool is hidden. `point` and `screenshot` are the client's own rendering and mouse pick over
+- `client_status` adds `mcp_contract`, this server's setting, beside the client's `contract`.
+- No tool is hidden. `world_point` and `take_screenshot` are the client's own rendering and mouse pick over
   its own files, inside the contract; the scorecard and judge are harness-side.
 
 ## Start the client with the port open
