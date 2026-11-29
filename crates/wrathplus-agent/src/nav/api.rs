@@ -121,7 +121,7 @@ fn go(
     click_to_move(lua);
     match plan {
         Plan::Ready(route) => {
-            start(lua, nav, &route, then_interact, ticket);
+            start(lua, nav, &route, to, then_interact, ticket);
             Ok((Some(route), to))
         }
         Plan::Asked => {
@@ -261,7 +261,9 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
             if let Ok(walk) = n.walk.lock() {
                 t.set("status", walk.status)?;
                 t.set("remaining", walk.queue.len())?;
-                t.set("goal", walk.goal.map(|g| vec![g[0], g[1], g[2]]))?;
+                // Under a contract the point asked for: the route's end is the navmesh's.
+                let goal = if contract { walk.asked } else { walk.goal };
+                t.set("goal", goal.map(|g| vec![g[0], g[1], g[2]]))?;
                 // A walk a cinematic holds says so, whatever else it noted.
                 let note = match (&walk.note, cinematic) {
                     (Some(note), true) if note.as_str() != world::CINEMATIC_NOTE => {
@@ -372,11 +374,14 @@ pub(crate) fn status(nav: &Handles) -> serde_json::Value {
     };
     let local = mesh.dir.as_ref().filter(|dir| dir.is_dir());
     if let Some(contract) = mesh.contract {
-        let off = crate::contract::off(contract, crate::contract::REALM_ROUTES);
         return match local {
             Some(dir) => serde_json::json!({
                 "source": "local",
-                "detail": format!("routes come from local mmaps ({}); {off}", dir.display()),
+                "detail": format!(
+                    "routes come from local mmaps ({}); {}",
+                    dir.display(),
+                    crate::contract::off(contract, "the realm's mod-agent-nav is never asked")
+                ),
             }),
             None => serde_json::json!({
                 "source": "none",

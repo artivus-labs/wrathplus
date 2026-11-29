@@ -283,8 +283,9 @@ fails with "no navmesh", naming both.
 `docs/CONTRACTS.md`): the agent observes exactly what a real 3.3.5a client connected to its
 character could, and nothing else. The test the contract applies to each field is "which packet
 would carry this to a client?", and data the client reads from its own files (its DBC tables)
-passes as client-cache knowledge. Give the MCP server the same `WOW_AGENT_CONTRACT`; it then
-refuses to drive a client that does not report the contract. Without the setting every assist is
+passes as client-cache knowledge. Give the MCP server the same `WOW_AGENT_CONTRACT`: each of its
+requests then carries `X-Agent-Contract: wrathbench`, which the client refuses (409) unless it
+keeps that contract, so neither the tools nor the judge drive a client without it. Without the setting every assist is
 on, as above.
 
 Each assist that is off answers `nil, "off in contract mode (wrathbench): <why>"`, and
@@ -299,7 +300,7 @@ in Lua returns `"wrathbench"` or `nil`. Walking needs local mmaps under the cont
 | Portals (`AgentServices("portal")`, `Notice`'s portals) | off | The contract serves only "the map-transition portals within the map's visibility range", with the destination map's name, and "the arrival point never is". Ours come from the realm 2000 yards round, with `to_x`, `to_y`, `to_z`, levels and needs |
 | Routes from the realm (`mod-agent-nav`) | off; local mmaps only | The contract's pathing is a move over the server's mmaps, the one piece of a client's work the module does; the same mmaps, read locally, walk the same routes without a server module the contract's world does not have |
 | `AgentPath` | off | "The agent still cannot query the navmesh directly; it asks to go somewhere and either arrives or gets a typed failure event" |
-| A walk's corners (`AgentMoveTo`'s `points` and `length`, `AgentWalk().route`) | hidden; `complete` stays | The same: the route is pathing detail, "the module's, not the agent's"; `complete = false` is the contract's `path_incomplete` |
+| A walk's corners and end (`AgentMoveTo`'s `points` and `length`, `AgentWalk().route`; `AgentWalk().goal` is the point asked for, not the route's end) | hidden; `complete` stays | The same: the route is pathing detail, "the module's, not the agent's"; `complete = false` is the contract's `path_incomplete` |
 | `AgentMoveTo`, `AgentInteract` from afar, `AgentAvoid` | allowed | A move to a position is in the action set, walked over the mmaps; avoid circles only shape the agent's own request and answer nothing about the mesh |
 | `AgentTaxiNodes` (and `Taxi`) | allowed: the known nodes only | Node positions from `TaxiNodes.dbc` "are contract-clean too: they are the client's own cache", and "the window carries the mask's nodes only, as a flight map draws what the character has discovered". Known nodes come from `SMSG_SHOWTAXINODES` and `SMSG_TAXINODE_STATUS`, never the route table |
 | `AgentZones` | allowed | `AreaTable.dbc` and `WorldMapArea.dbc` rows: client-cache knowledge, as the contract names maps from `Map.dbc` |

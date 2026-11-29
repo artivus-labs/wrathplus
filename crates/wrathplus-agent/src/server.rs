@@ -83,6 +83,9 @@ pub(crate) struct Port {
     pub events: Arc<EventLog>,
     /// The agent's modules (`env::scripts_dir`), served by `/files`.
     pub scripts: std::path::PathBuf,
+    /// The observation contract this client keeps to (`contract`): a request naming another in
+    /// `X-Agent-Contract` is refused.
+    pub contract: Option<crate::contract::AgentContract>,
 }
 
 /// Bind and serve on background threads. Returns the bound address.
@@ -112,10 +115,42 @@ fn handle(shared: &Port, mut request: HttpRequest) {
     let response =
         if !authorized(&request, &shared.token) && !view_with_token(&request, &shared.token) {
             json_response(401, &json!({"error": "missing or wrong bearer token"}))
+        } else if let Some(why) = contract_refused(&request, shared.contract) {
+            json_response(409, &json!({"error": why}))
         } else {
             route(shared, &mut request)
         };
     let _ = request.respond(response);
+}
+
+/// Why a request is refused for the contract it expects (`X-Agent-Contract`), if it is: a caller
+/// that keeps to a contract (the MCP server with `WOW_AGENT_CONTRACT`) names it on every request,
+/// and this client serves it only under the same one. `GET /status` is always answered, so the
+/// caller can read which contract the client keeps; no header, no expectation.
+fn contract_refused(
+    request: &HttpRequest,
+    contract: Option<crate::contract::AgentContract>,
+) -> Option<String> {
+    let expected = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Agent-Contract"))?
+        .value
+        .as_str()
+        .trim()
+        .to_ascii_lowercase();
+    let status =
+        *request.method() == Method::Get && request.url().split('?').next() == Some("/status");
+    if status || contract.is_some_and(|c| c.name() == expected) {
+        return None;
+    }
+    let kept = contract.map_or("no contract".to_string(), |c| {
+        format!("contract {}", c.name())
+    });
+    Some(format!(
+        "the caller expects contract {expected}, but this client keeps {kept}: start it with \
+         --agent-contract {expected} (or WOW_AGENT_CONTRACT={expected})"
+    ))
 }
 
 fn authorized(request: &HttpRequest, token: &str) -> bool {

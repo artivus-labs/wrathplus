@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { AgentError, type AgentClient } from "./client.ts";
-import { type Contract, ContractGuard, contractNote } from "./contract.ts";
+import { type Contract, contractNote } from "./contract.ts";
 import { type Judge, trials } from "./judge.ts";
 import { characterKey, type SampleStore, type Sampler, scorecard } from "./scorecard.ts";
 
@@ -77,9 +77,6 @@ export interface ToolOptions {
   longPoll?: boolean;
   /** The scorecard and the judge: with them, the scorecard, propose_module and ledger tools. */
   judging?: () => Judging | string;
-  /** WOW_AGENT_CONTRACT (`contract.ts`): the lua tool leaves out the assists the contract turns off,
-   *  status names the contract, and the game tools refuse a client that does not keep it. */
-  contract?: Contract;
 }
 
 export interface Judging {
@@ -146,18 +143,13 @@ async function guarded(run: () => Promise<CallToolResult>): Promise<CallToolResu
 /** Register the tools on `server`, each calling the control port through `client`. */
 export function registerTools(server: McpServer, client: AgentClient, options: ToolOptions = {}): void {
   const longPoll = options.longPoll ?? true;
-  // The tools that read or act on the game run only on a client that keeps this server's contract.
-  const guard = options.contract ? new ContractGuard(options.contract, client) : undefined;
-  const game = (run: () => Promise<CallToolResult>) =>
-    guarded(async () => {
-      await guard?.check();
-      return run();
-    });
+  // The client holds every request to its contract (`client.ts`); the tools only say so.
+  const contract = client.contract;
   server.registerTool(
     "lua",
     {
       title: "Run WoW Lua",
-      description: luaDescription(options.contract),
+      description: luaDescription(contract),
       inputSchema: {
         code: z.string().min(1).describe("The Lua chunk or bare expression to run."),
         budget: z
@@ -169,7 +161,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       },
     },
     ({ code, budget }) =>
-      game(async () => {
+      guarded(async () => {
         const answer = await client.lua(code, budget);
         const failed =
           !!answer && typeof answer === "object" && "ok" in answer && answer.ok === false;
@@ -193,7 +185,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       annotations: { readOnlyHint: true },
     },
     ({ scale }) =>
-      game(async () => {
+      guarded(async () => {
         const { png, frame } = await client.screenshot(scale ?? 0.5);
         return {
           content: [
@@ -216,7 +208,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       },
       annotations: { readOnlyHint: true },
     },
-    ({ u, v, frame }) => game(async () => text(await client.point(u, v, frame))),
+    ({ u, v, frame }) => guarded(async () => text(await client.point(u, v, frame))),
   );
 
   server.registerTool(
@@ -254,7 +246,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       annotations: { readOnlyHint: true },
     },
     ({ since, wait_ms, limit, names, exclude }: EventsArgs) =>
-      game(async () =>
+      guarded(async () =>
         text(
           await client.events({
             since,
@@ -340,7 +332,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       guarded(async () => {
         const status = await client.status();
         // The server's own contract beside the client's, so a host sees both settings.
-        return text(options.contract ? { ...(status as object), mcp_contract: options.contract } : status);
+        return text(contract ? { ...(status as object), mcp_contract: contract } : status);
       }),
   );
   if (options.judging) registerJudging(server, options.judging);

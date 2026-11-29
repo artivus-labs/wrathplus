@@ -46,6 +46,8 @@
 //!
 //! `--agent-contract wrathbench` (`WOW_AGENT_CONTRACT`) turns off the assists that know more than
 //! the client (`contract`): `contract` in `/status` says which, and `AgentContract()` its name.
+//! A request carrying `X-Agent-Contract: <name>` (the MCP server under `WOW_AGENT_CONTRACT`) is
+//! refused with 409 unless this client keeps that contract; `GET /status` always answers.
 
 mod contract;
 mod env;
@@ -126,6 +128,7 @@ impl Plugin for AgentPlugin {
                 jobs,
                 events: events.clone(),
                 scripts: env::scripts_dir(),
+                contract: plan.agent_contract,
             },
         ) {
             Ok(address) => info!("agent port: listening on http://{address}"),

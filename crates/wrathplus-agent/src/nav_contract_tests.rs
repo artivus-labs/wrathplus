@@ -70,7 +70,7 @@ fn services_of_every_kind_and_path_queries_are_refused_with_the_reason() {
 }
 
 #[test]
-fn a_walks_corners_are_not_shown_under_a_contract() {
+fn a_walks_corners_and_the_routes_end_are_not_shown_under_a_contract() {
     let rig = under_contract();
     let route = Route {
         points: vec![
@@ -81,10 +81,20 @@ fn a_walks_corners_are_not_shown_under_a_contract() {
         complete: false,
         steep: false,
     };
-    start(&rig.lua, &rig.nav, &route, None, 1);
+    // Asked for (130, 200, 30); the navmesh reaches only (110, 200, 30).
+    start(&rig.lua, &rig.nav, &route, [130.0, 200.0, 30.0], None, 1);
+    let goal = |rig: &Rig| -> Vec<f32> {
+        let walk: Table = rig.lua.load("return AgentWalk()").eval().unwrap();
+        walk.get("goal").unwrap()
+    };
     let walk: Table = rig.lua.load("return AgentWalk()").eval().unwrap();
     assert_eq!(walk.get::<String>("status").unwrap(), "walking");
     assert!(walk.get::<Value>("route").unwrap().is_nil());
+    assert_eq!(
+        goal(&rig),
+        [130.0, 200.0, 30.0],
+        "the point asked for, not the end reached"
+    );
     let shown = api::route_table(&rig.lua, &route, true).unwrap();
     assert!(
         !shown.get::<bool>("complete").unwrap(),
@@ -96,6 +106,7 @@ fn a_walks_corners_are_not_shown_under_a_contract() {
     rig.nav.set_contract(None);
     let walk: Table = rig.lua.load("return AgentWalk()").eval().unwrap();
     assert_eq!(walk.get::<Table>("route").unwrap().raw_len(), 2);
+    assert_eq!(goal(&rig), [110.0, 200.0, 30.0]);
     let shown = api::route_table(&rig.lua, &route, false).unwrap();
     assert_eq!(shown.get::<Table>("points").unwrap().raw_len(), 3);
     assert_eq!(shown.get::<f64>("length").unwrap(), 10.0);
@@ -114,4 +125,20 @@ fn without_a_contract_the_realm_is_probed_and_asked_as_before() {
         rig.lua.load("return AgentPath(110, 200)").eval().unwrap();
     assert_eq!(path.get::<Option<bool>>("pending").unwrap(), Some(true));
     assert_eq!(status(&rig.nav)["source"], "realm");
+}
+
+#[test]
+fn status_with_local_mmaps_says_so_once_and_that_the_realm_is_not_asked() {
+    let rig = under_contract();
+    rig.nav.mesh.lock().unwrap().dir = Some(std::env::temp_dir());
+    let nav = status(&rig.nav);
+    assert_eq!(nav["source"], "local");
+    let detail = nav["detail"].as_str().unwrap();
+    assert_eq!(detail.matches("local mmaps").count(), 1, "{detail}");
+    assert!(
+        detail.contains(
+            "off in contract mode (wrathbench): the realm's mod-agent-nav is never asked"
+        ),
+        "{detail}"
+    );
 }

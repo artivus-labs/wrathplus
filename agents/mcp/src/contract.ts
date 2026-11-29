@@ -1,8 +1,10 @@
 // Contract mode (#232): WOW_AGENT_CONTRACT names the observation contract a run keeps to, the same
 // setting the client takes (`--agent-contract`, or the same variable). The client turns off the
 // assists that know more than a 3.3.5a client could, each refusing with the reason; this server
-// leaves them out of what it tells the agent, reports the contract in status, and refuses to drive
-// a client that does not keep the same contract, so a run that claims one keeps to it.
+// leaves them out of what it tells the agent and reports the contract in status. Every request its
+// AgentClient makes (the tools, the scorecard and the judge alike) names the contract in
+// `X-Agent-Contract`, which the client refuses unless it keeps the same one, and is held back until
+// `/status` says it does, for a client too old to know the header.
 
 import type { AgentClient } from "./client.ts";
 
@@ -32,19 +34,37 @@ export const CONTRACT_CHECK_MS = 30_000;
 
 interface ContractStatus {
   contract?: { name?: unknown } | null;
+  /** Seconds since the client started: smaller than last time, it restarted. */
+  time?: unknown;
 }
 
-/** Checks, before a game tool runs, that the client keeps the same contract as this server. */
+/** Checks, before any request but `/status`, that the client keeps the same contract (`AgentClient`
+ *  holds one; the client's own `X-Agent-Contract` check is the one a client cannot miss). */
 export class ContractGuard {
   readonly contract: Contract;
   readonly #client: Pick<AgentClient, "status">;
   readonly #now: () => number;
   #checkedAt: number | undefined;
+  #clientTime: number | undefined;
 
   constructor(contract: Contract, client: Pick<AgentClient, "status">, now: () => number = Date.now) {
     this.contract = contract;
     this.#client = client;
     this.#now = now;
+  }
+
+  /** Check again on the next call: the client could not be reached, refused, or restarted. */
+  forget(): void {
+    this.#checkedAt = undefined;
+  }
+
+  /** A `/status` read anywhere: a client whose clock went back has restarted, and may have come
+   *  back without the contract. */
+  observe(status: unknown): void {
+    const time = (status as ContractStatus | null)?.time;
+    if (typeof time !== "number") return;
+    if (this.#clientTime !== undefined && time < this.#clientTime) this.forget();
+    this.#clientTime = time;
   }
 
   /** Resolves when the client reports this contract (read at most every CONTRACT_CHECK_MS);
@@ -53,6 +73,7 @@ export class ContractGuard {
     const at = this.#now();
     if (this.#checkedAt !== undefined && at - this.#checkedAt < CONTRACT_CHECK_MS) return;
     const status = (await this.#client.status()) as ContractStatus | null;
+    this.observe(status);
     const got = status?.contract?.name;
     if (got !== this.contract) {
       this.#checkedAt = undefined;

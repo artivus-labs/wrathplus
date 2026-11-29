@@ -29,7 +29,8 @@
 //!
 //! In contract mode (`contract`) routes come from local mmaps alone (the realm is never probed or
 //! asked), `AgentPath` answers `nil, why`, and a walk's corners are not shown: `AgentMoveTo`
-//! returns `{complete}` without `points` or `length`, and `AgentWalk()` has no `route`.
+//! returns `{complete}` without `points` or `length`, and `AgentWalk()` has no `route` and its
+//! `goal` is the point asked for, never the route's end.
 //!
 //! A corner click-to-move falls short of is tried again after a push (forward held with a jump),
 //! then the walk is routed round the spot, twice at most, before it ends as `stuck` (`walker`).
@@ -59,6 +60,9 @@ use wrathplus_nav::{NavMesh, Route};
 pub(crate) struct Walk {
     queue: VecDeque<[f32; 3]>,
     goal: Option<[f32; 3]>,
+    /// Where the walk was asked to go, as asked: `goal` becomes the route's end, which in contract
+    /// mode is the navmesh's and not shown (`AgentWalk().goal` is this instead).
+    asked: Option<[f32; 3]>,
     status: &'static str,
     note: Option<String>,
     stop: bool,
@@ -377,8 +381,15 @@ fn renew(lua: &mlua::Lua, walk: &mut Walk, then_interact: Option<u64>, ticket: u
     (walk.leg, walk.leg_from, walk.rerouting) = (false, None, false);
 }
 
-/// Start walking a route, and interact with `then_interact` on arrival.
-fn start(lua: &mlua::Lua, nav: &Handles, route: &Route, then_interact: Option<u64>, ticket: u32) {
+/// Start walking a route asked for `asked`, and interact with `then_interact` on arrival.
+fn start(
+    lua: &mlua::Lua,
+    nav: &Handles,
+    route: &Route,
+    asked: [f32; 3],
+    then_interact: Option<u64>,
+    ticket: u32,
+) {
     let Ok(mut walk) = nav.walk.lock() else {
         return;
     };
@@ -386,6 +397,7 @@ fn start(lua: &mlua::Lua, nav: &Handles, route: &Route, then_interact: Option<u6
     // The first corner is where we stand.
     walk.queue = route.points.iter().skip(1).copied().collect();
     walk.goal = route.points.last().copied();
+    walk.asked = Some(asked);
     walk.any_height = false;
     walk.status = "walking";
     walk.note = note_for(route, false);
@@ -406,6 +418,7 @@ fn begin_routing(
     renew(lua, &mut walk, then_interact, ticket);
     walk.queue.clear();
     walk.goal = Some(goal);
+    walk.asked = Some(goal);
     walk.any_height = any_height;
     walk.status = "routing";
     walk.note = None;

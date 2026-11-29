@@ -55,7 +55,7 @@ if (import.meta.main) {
     console.error(`wrathplus-agent-mcp: ${(error as Error).message}`);
     process.exit(1);
   }
-  const client = new AgentClient(config.url, config.token);
+  const client = new AgentClient(config.url, config.token, config.contract);
   // WRATHPLUS_SCORECARD_SECONDS: how often the scorecard samples (30 s; 0 turns the scorecard and
   // the judge off). WRATHPLUS_JUDGE_DIR: where their files live (default <client home>/Agent/judge).
   const seconds = Number(process.env.WRATHPLUS_SCORECARD_SECONDS ?? 30);
@@ -72,7 +72,6 @@ if (import.meta.main) {
   const server = createServer(client, {
     longPoll: process.env.WRATHPLUS_MCP_LONG_POLL !== "0",
     judging: monitor?.ready,
-    contract: config.contract,
   });
   monitor?.start();
   // The host closing stdin ends the server: the monitor's timer would otherwise keep an orphan

@@ -162,9 +162,11 @@ is the table in [docs/BETA.md, "Contract mode"](../../docs/BETA.md#contract-mode
 
 - The `lua` tool's description leaves out `AgentServices` and `AgentPath`, and says what contract
   mode turns off; the client answers each with `nil, "off in contract mode (wrathbench): <why>"`.
-- `lua`, `screenshot`, `point` and `events` first check that the client's `/status` reports the
-  same contract (again every 30 s), and refuse with how to start it when it does not, so a run
-  that claims the contract keeps to it.
+- Every request the server makes to the client, from the tools, the scorecard and the judge
+  alike (trials, rollback, recovery), carries `X-Agent-Contract: wrathbench`, and the client
+  refuses it (409) unless it keeps the same contract. Before sending, the server also checks that
+  `/status` reports the contract (again every 30 s, at once after a refusal, an unreachable client
+  or a client restart), so a client too old to know the header is not driven either.
 - `status` adds `mcp_contract`, this server's setting, beside the client's `contract`.
 - No tool is hidden. `point` and `screenshot` are the client's own rendering and mouse pick over
   its own files, inside the contract; the scorecard and judge are harness-side.

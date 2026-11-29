@@ -2,17 +2,28 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { join } from "node:path";
 import { AgentClient } from "../src/client.ts";
 import { CONTRACT_CHECK_MS, ContractGuard, contractFromEnv } from "../src/contract.ts";
 import { configFromEnv } from "../src/index.ts";
+import { DEFAULT_CONFIG, Judge } from "../src/judge.ts";
+import { Monitor } from "../src/monitor.ts";
+import { SampleStore } from "../src/scorecard.ts";
 import { createServer, luaDescription } from "../src/tools.ts";
+import { scratch } from "./fixtures.ts";
 
 const TOKEN = "test-token-0123456789";
 const KEPT = { name: "wrathbench", off: [{ assist: "AgentServices", why: "spawn tables" }] };
 
-/** A stand-in control port: /status reports `clientContract`; every request's path is recorded. */
+/** A stand-in control port. /status reports `clientContract`; like the real client, a request
+ *  whose `X-Agent-Contract` names another contract is refused with 409, unless `headerAware` is
+ *  off (a client too old to know the header). `paths` is every request, `served` those that ran. */
 let paths: string[] = [];
-let clientContract: unknown = KEPT;
+let served: string[] = [];
+let headers: (string | null)[] = [];
+let clientContract: { name: string } | null = KEPT;
+let headerAware = true;
+let clientTime = 100;
 let port: ReturnType<typeof Bun.serve>;
 
 beforeAll(() => {
@@ -21,10 +32,19 @@ beforeAll(() => {
     hostname: "127.0.0.1",
     fetch(request) {
       const path = new URL(request.url).pathname;
-      paths.push(path);
-      if (path === "/status") return Response.json({ state: "InWorld", in_world: true, contract: clientContract });
+      const expected = request.headers.get("x-agent-contract");
+      paths.push(`${request.method} ${path}`);
+      headers.push(expected);
+      if (path === "/status") {
+        return Response.json({ state: "InWorld", in_world: true, time: clientTime, contract: clientContract });
+      }
+      if (headerAware && expected && clientContract?.name !== expected) {
+        return Response.json({ error: `the caller expects contract ${expected}, but this client keeps no contract` }, { status: 409 });
+      }
+      served.push(`${request.method} ${path}`);
       if (path === "/lua") return Response.json({ ok: true, values: [1], output: [] });
       if (path === "/events") return Response.json({ events: [], next: 0, missed: 0 });
+      if (path === "/files") return Response.json({ folder: "/nowhere/Agent/scripts", modules: [] });
       return Response.json({ x: 1, y: 2, z: 3 });
     },
   });
@@ -34,11 +54,17 @@ afterAll(() => port.stop(true));
 
 afterEach(() => {
   paths = [];
+  served = [];
+  headers = [];
   clientContract = KEPT;
+  headerAware = true;
+  clientTime = 100;
 });
 
-async function connect(contract?: "wrathbench"): Promise<Client> {
-  const server = createServer(new AgentClient(port.url.href, TOKEN), contract ? { contract } : {});
+const agent = (contract?: "wrathbench") => new AgentClient(port.url.href, TOKEN, contract);
+
+async function connect(contract?: "wrathbench", options: Parameters<typeof createServer>[1] = {}): Promise<Client> {
+  const server = createServer(agent(contract), options);
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
   const client = new Client({ name: "test", version: "0" });
@@ -81,7 +107,7 @@ describe("the tools in contract mode", () => {
     const kept = luaDescription("wrathbench");
     expect(kept).not.toContain("AgentServices([kinds[, radius]])");
     expect(kept).not.toContain("AgentPath (a route preview");
-    expect(kept).toContain('off in contract mode (wrathbench): <why>');
+    expect(kept).toContain("off in contract mode (wrathbench): <why>");
     expect(kept).toContain("AgentNearby, AgentFindNpc");
     const { tools } = await (await connect("wrathbench")).listTools();
     expect(tools.find((t) => t.name === "lua")?.description).toBe(kept);
@@ -90,11 +116,12 @@ describe("the tools in contract mode", () => {
     expect(tools.find((t) => t.name === "status")?.description).toContain("off in contract mode (<name>)");
   });
 
-  test("a client keeping the contract is driven, and checked again only after a while", async () => {
+  test("a client keeping the contract is driven, every request naming it, checked again only after a while", async () => {
     const client = await connect("wrathbench");
     expect((await call(client, "lua", { code: "return 1" })).isError).toBeFalsy();
     expect((await call(client, "point", { u: 1, v: 2 })).isError).toBeFalsy();
-    expect(paths).toEqual(["/status", "/lua", "/point"]);
+    expect(paths).toEqual(["GET /status", "POST /lua", "GET /point"]);
+    expect(headers).toEqual(["wrathbench", "wrathbench", "wrathbench"]);
   });
 
   test("a client without the contract is refused before anything reaches it", async () => {
@@ -105,25 +132,85 @@ describe("the tools in contract mode", () => {
       ["screenshot", {}],
       ["point", { u: 1, v: 2 }],
       ["events", {}],
+      ["modules", {}],
+      ["save_module", { name: "grind.loop", source: "return {}" }],
     ] as const) {
       const result = await call(client, name, args);
       expect(result.isError, name).toBe(true);
       expect(textOf(result)).toContain("the client reports no contract");
       expect(textOf(result)).toContain("--agent-contract wrathbench");
     }
-    expect(paths.every((p) => p === "/status")).toBe(true);
+    expect(paths.every((p) => p === "GET /status")).toBe(true);
     // status itself still answers, with both settings.
     const status = JSON.parse(textOf(await call(client, "status")));
     expect(status.contract).toBeNull();
     expect(status.mcp_contract).toBe("wrathbench");
   });
 
-  test("without the setting nothing is checked and status is the client's own", async () => {
+  test("without the setting nothing is checked, no header is sent and status is the client's own", async () => {
     clientContract = null;
     const client = await connect();
     expect((await call(client, "lua", { code: "return 1" })).isError).toBeFalsy();
-    expect(paths).toEqual(["/lua"]);
-    expect(JSON.parse(textOf(await call(client, "status")))).toEqual({ state: "InWorld", in_world: true, contract: null });
+    expect(paths).toEqual(["POST /lua"]);
+    expect(headers).toEqual([null]);
+    expect(JSON.parse(textOf(await call(client, "status")))).toEqual({ state: "InWorld", in_world: true, time: 100, contract: null });
+  });
+
+  test("a client restarted without the contract inside the check's window is refused by the client itself, and checked again", async () => {
+    const client = agent("wrathbench");
+    await client.lua("return 1");
+    clientContract = null;
+    // Within 30 s the guard trusts its last check; the header stops the call at the client.
+    await expect(client.lua("return 2")).rejects.toThrow(/HTTP 409/);
+    // The refusal forgets the check: the next call reads /status and is held back before sending.
+    await expect(client.lua("return 3")).rejects.toThrow(/reports no contract/);
+    expect(served).toEqual(["POST /lua"]);
+  });
+
+  test("a client whose clock went back has restarted: the next call checks again", async () => {
+    const client = agent("wrathbench");
+    await client.lua("return 1");
+    clientTime = 5;
+    clientContract = null;
+    headerAware = false; // an old client that would serve anything
+    await client.status();
+    await expect(client.lua("return 2")).rejects.toThrow(/reports no contract/);
+    expect(served).toEqual(["POST /lua"]);
+  });
+});
+
+describe("the scorecard and the judge in contract mode", () => {
+  test("a monitor on a client without the contract runs nothing on it, and a proposal is refused", async () => {
+    clientContract = null;
+    headerAware = false; // even a client that would not refuse the header
+    const client = agent("wrathbench");
+    const monitor = new Monitor({ client, intervalMs: 60_000, dir: scratch() });
+    await monitor.tick();
+    await monitor.tick();
+    expect(typeof monitor.ready()).toBe("string");
+    expect(monitor.ready()).toContain("reports no contract");
+    const mcp = await connect("wrathbench", { judging: monitor.ready });
+    const proposed = await call(mcp, "propose_module", { name: "grind.loop", source: "AgentServices()", claim: "x" });
+    expect(proposed.isError).toBe(true);
+    expect(served).toEqual([]);
+    expect(paths.every((p) => p === "GET /status")).toBe(true);
+  });
+
+  test("recovering a trial that was running loads nothing on a client without the contract", async () => {
+    const dir = scratch();
+    const store = new SampleStore(join(dir, "characters"));
+    const before = new Judge({ dir, port: agent(), store, latest: () => undefined, maxGapMs: 90_000 });
+    const champion = before.versions.add("grind.loop", "return {}");
+    const { trial, version } = before.propose("grind.loop", "AgentServices() return {}", "x");
+    before.ledger.append({ kind: "started", trial, module: "grind.loop", champion, candidate: version, character: "Beta-Plusview", config: DEFAULT_CONFIG });
+    clientContract = null;
+    headerAware = false;
+    const judge = new Judge({ dir, port: agent("wrathbench"), store, latest: () => undefined, maxGapMs: 90_000 });
+    await judge.recover();
+    expect(served).toEqual([]);
+    expect(paths.every((p) => p === "GET /status")).toBe(true);
+    const ended = judge.ledger.entries().find((e) => e.kind === "ended") as { reason?: string } | undefined;
+    expect(ended?.reason).toContain("reports no contract");
   });
 
   test("the guard reads status again once its check is old, and forgets a mismatch at once", async () => {
