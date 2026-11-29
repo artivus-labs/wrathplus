@@ -235,6 +235,9 @@ mod rotation_tests;
 #[path = "services_tests.rs"]
 mod services_tests;
 #[cfg(test)]
+#[path = "state_summary_tests.rs"]
+mod state_summary_tests;
+#[cfg(test)]
 #[path = "survive_tests.rs"]
 mod survive_tests;
 #[cfg(test)]

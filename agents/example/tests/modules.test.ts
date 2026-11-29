@@ -43,22 +43,22 @@ test("versions are kept in order, an unchanged save adds none, and notes go in t
   rmSync(home, { recursive: true });
 });
 
-test("save_module is versioned around the call: the client's copy first, then the new one", async () => {
+test("write_file and edit_file are versioned around the call: the client's copy first, then the new one", async () => {
   const home = scratch();
   const v = new ModuleVersions(home);
   const c = client({ autoexec: "-- the old autoexec" });
   const hooks = versionHooks(v, c);
   // The first save this harness sees keeps what the client had.
-  await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__save_module", { name: "autoexec", source: "-- new" }), "t", opts);
+  await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__write_file", { path: "autoexec.lua", content: "-- new" }), "t", opts);
   c.files.set("autoexec", "-- new");
-  await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__save_module", { name: "autoexec", source: "-- new" }), "t", opts);
+  await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__write_file", { path: "autoexec.lua", content: "-- new" }), "t", opts);
   // Later saves need no baseline; a brand-new module has none.
-  await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__save_module", { name: "autoexec", source: "-- newer" }), "t", opts);
+  await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__edit_file", { file_path: "autoexec.lua", old: "new", new: "newer" }), "t", opts);
   c.files.set("autoexec", "-- newer");
-  await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__save_module", { name: "autoexec", source: "-- newer" }), "t", opts);
-  await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__save_module", { name: "fresh", source: "x" }), "t", opts);
+  await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__edit_file", { file_path: "autoexec.lua", old: "new", new: "newer" }), "t", opts);
+  await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__write_file", { path: "fresh/one.lua", content: "x" }), "t", opts);
   // Other tools are not versioned.
-  await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__lua", { code: "return 1" }), "t", opts);
+  await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__run_snippet", { code: "return 1" }), "t", opts);
   expect(v.changelog().map((c) => `${c.module} v${c.version} ${c.kind}`)).toEqual([
     "autoexec v1 baseline",
     "autoexec v2 save",

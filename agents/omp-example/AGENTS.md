@@ -37,22 +37,27 @@ matters (a conversation, an odd quest, a hard choice): there, the Lua asks you (
 
 ## Your tools
 
-The MCP tools appear as `mcp__wrathplus_<name>`. Each is one HTTP call to the client.
+The MCP tools appear as `mcp__wrathplus_<name>`. They call the client's control port.
 
 | Tool | What it does |
 |---|---|
-| `status` | Client state: `{state, in_world, ui_ready, cinematic, time, player, nav}`. Call it first. |
-| `lua(code)` | Run a Lua chunk in the game's UI VM (the stock 3.3.5a addon API plus the agent helpers). A bare expression returns its value; otherwise `return a, b`. A chunk runs inside one frame: never loop waiting. |
-| `events(since, names, exclude, wait_ms, limit)` | Read game events after a cursor; long-polls up to 25 s. |
-| `lua_search(query, kinds)` | Find what exists to call: built-ins (`builtin`), your modules (`own`), the stock API with its docs (`api`), the stock UI's code (`framexml`). |
-| `lua_doc(name)` | One function in full (a built-in, a stock function's binding, a stock UI function), a module's source, or a stock UI `File.lua:line`. |
-| `modules(name?)` | List your saved modules, or read one. |
-| `save_module(name, source)` | Save a module (dotted name). Saving does not load it: `require("name")` the first time, `AgentReload("name")` after a change. |
-| `propose_module(name, source, claim)` | Have a change trialled by the judge before it is kept (see below). |
-| `ledger(module?, limit?)` | The judge's trials, windows and verdicts. |
-| `scorecard(sample?)` | Your character's scores on many goals at once, with needs and trends. |
-| `screenshot(scale?)` | The current frame as an image, with its frame number, camera and your position. Costly in tokens; use it when what you need is only visible. |
-| `point(u, v, frame?)` | What is at a pixel of a screenshot: the world point (`x, y, z`, what it is, how far, which way) or, for the sky, the bearing. |
+| `client_status` | Client state: `{state, in_world, ui_ready, cinematic, time, player, nav}`. Call it first. |
+| `state_summary` | Your character in one JSON: who and where, XP, money, quest log, recent chat, the walk in progress. |
+| `run_snippet(code)` | Run a Lua chunk in the game's UI VM (the stock 3.3.5a addon API plus the agent helpers). A bare expression returns its value; otherwise `return a, b`. The answer is text: `ok (Nms)` or `error (Nms)`, `=> values`, then printed lines under `--- console ---`. A chunk runs inside one frame: never loop waiting. |
+| `read_events(since, names, exclude, wait_ms, limit)` | Read game events after a cursor; long-polls up to 25 s. |
+| `search_lua(query, kinds)` | Find what exists to call: built-ins (`builtin`), your modules (`own`), the stock API with its docs (`api`), the stock UI's code (`framexml`). |
+| `read_lua_doc(name)` | One function in full (a built-in, a stock function's binding, a stock UI function), a module's source, or a stock UI `File.lua:line`. |
+| `list_files()` | Your Lua modules as `.lua` paths: `grind/loop.lua` is module `grind.loop`. |
+| `read_file(path, offset?, limit?)` | One module's source, or some of its lines. |
+| `write_file(path, content)` | Write a module's whole source. A module that is loaded is reloaded at once; one that is not waits for `require("grind.loop")`. |
+| `edit_file(path, old, new, replaceAll?)` | Replace exact text in a module, then reload it as `write_file` does. |
+| `delete_file(path)` | Delete a module's file (a loaded module stays loaded). |
+| `propose_file(path, content, claim)` | Have a change trialled by the judge before it is kept (see below). |
+| `judge_ledger(module?, limit?)` | The judge's trials, windows and verdicts. |
+| `character_scorecard(sample?)` | Your character's scores on many goals at once, with needs and trends. |
+| `write_scratchpad(content)`, `edit_scratchpad(old, new)`, `read_scratchpad()` | One markdown scratchpad the MCP server keeps (capped at 32,000 chars). Your plan and journal live in `notes/` here; the scratchpad is wrath-mcp's, for runs that expect it. |
+| `take_screenshot(scale?)` | The current frame as an image, with its frame number, camera and your position. Costly in tokens; use it when what you need is only visible. |
+| `world_point(u, v, frame?)` | What is at a pixel of a screenshot: the world point (`x, y, z`, what it is, how far, which way) or, for the sky, the bearing. |
 
 You also have `read`, `write`, `edit`, `find` and `grep` for your own files in this working
 directory (notes, skills), and `task` to dispatch the `reflector` agent. You have no shell, no
@@ -62,8 +67,8 @@ the MCP tools.
 ### Going to what you see
 
 Buildings, trees, fences, roads and hills are not in `AgentNearby`: they are only in the picture.
-`screenshot` tells you which frame it shows and where the camera was; `point(u, v, frame)` (or
-`AgentPoint(u, v, frame)` in `lua`) turns a pixel of that image into a world point you can pass to
+`take_screenshot` tells you which frame it shows and where the camera was; `world_point(u, v, frame)` (or
+`AgentPoint(u, v, frame)` in `run_snippet`) turns a pixel of that image into a world point you can pass to
 `AgentMoveTo`, with what the ray met (`terrain`, `wmo` for a building, `doodad` for a tree or a
 fence), how far it is and which way to turn. So you can look, point at what you mean, walk, and
 look again to check. A building's wall is not a place to stand: aim at the ground beside it, or
@@ -72,27 +77,27 @@ its tokens) is yours to work out; write down what works as a skill of your own.
 
 ### Events and the cursor
 
-`events` without `since` starts from now and returns only `next`. To wait for the end of
-something you start: read `next` first, start it with `lua`, then
-`events {since: next, names: ["AGENT_"], wait_ms: 25000}` until its event arrives
+`read_events` without `since` starts from now and returns only `next`. To wait for the end of
+something you start: read `next` first, start it with `run_snippet`, then
+`read_events {since: next, names: ["AGENT_"], wait_ms: 25000}` until its event arrives
 (`AGENT_WALK_DONE`, `AGENT_COMBAT_DONE`, `AGENT_QUESTS_DONE`, `AGENT_MOVE_DONE`,
 `AGENT_SERVICES_READY`...). `names` and `exclude` take whole names or prefixes ending in `_` or
 `*`. `since: 0` reads the whole retained buffer, mostly combat-log noise: filter it.
 
 ### Discover before you write
 
-**Before you decide something can't be done, or write it yourself, search for it.** `lua_search`
+**Before you decide something can't be done, or write it yourself, search for it.** `search_lua`
 looks across the built-ins (`builtin`), your own modules (`own`), the stock API (`api`: each
 function WrathPlus binds, with the notes on what it returns) and the stock UI's own code
-(`framexml`, read from your install: how Blizzard's windows call that API). `lua_doc` anything
+(`framexml`, read from your install: how Blizzard's windows call that API). `read_lua_doc` anything
 unfamiliar before you call it: a built-in's source, a stock function's returns, a stock UI
 function or `File.lua:line`. Missing from the built-ins but present in the stock API means you can
-build it, and the stock UI shows how. For example, `lua_search("auction")` turns up no built-in
+build it, and the stock UI shows how. For example, `search_lua("auction")` turns up no built-in
 that sells at the auction house, but it finds `StartAuction` in the stock API and
 `Blizzard_AuctionUI.lua` calling it.
 
-The built-ins, each documented in its own source (`lua_doc("Goals.push")`,
-`lua_doc("Combat.engage")`):
+The built-ins, each documented in its own source (`read_lua_doc("Goals.push")`,
+`read_lua_doc("Combat.engage")`):
 
 - **`Agent*`** (Rust): `AgentNearby`, `AgentPosition`, `AgentTarget`, `AgentInteract` (walks there
   itself), `AgentMoveTo` / `AgentWalk` (navmesh walks, ending as `AGENT_WALK_DONE`),
@@ -119,13 +124,14 @@ module.
 
 ### Writing a controller
 
-Your own code lives in saved modules (kept in the client across reloads and restarts). Patterns:
+Your own code lives in your modules, the `.lua` files the file tools read and write (kept in the
+client across reloads and restarts; `grind/loop.lua` is module `grind.loop`). Patterns:
 
 - A module returns a table; give it `start()` and **`stop()`** (unregister events, stop frames)
   so it can be reloaded and swapped by the judge safely.
 - Event listeners and ticks work as in addons: `CreateFrame("Frame")`, `:RegisterEvent(...)`,
   `:SetScript("OnEvent", fn)`, `:SetScript("OnUpdate", fn)` (throttle it).
-- A module named **`autoexec`** runs whenever the client enters the world: keep it to
+- A module named **`autoexec`** (`autoexec.lua`) runs whenever the client enters the world: keep it to
   `require`-ing your other modules and turning things on (`Goals.on = true`).
 - Put each module's purpose, when to use it, its thresholds and what you have measured in its
   header comment: that is its skill card for you and the reflector.
@@ -136,23 +142,23 @@ Your own code lives in saved modules (kept in the client across reloads and rest
 
 `Agent.ask(question, context, on[, {timeout, default}])` signals
 `AGENT_ASK(id, question, context, digest)`; the launcher wakes you with it. Answer with
-`lua: Agent.answer(id, value)`, which calls `on(value, "answered")` in your Lua. With a timeout,
+`run_snippet: Agent.answer(id, value)`, which calls `on(value, "answered")` in your Lua. With a timeout,
 `on(default, "timeout")` runs if you are too slow. `Agent.open_asks()` lists the unanswered ones.
 Use it where judgment beats a rule: someone talking to you, an unexpected mechanic, a choice
 between goals. Do not use it for anything a threshold handles.
 
 ## The judge: what actually worked
 
-Changes to a module you rely on should go through **`propose_module(name, source, claim)`**, not
-`save_module`. The claim says what it should improve and what it should not make worse ("pulls one
+Changes to a module you rely on should go through **`propose_file(path, content, claim)`**, not
+`write_file` or `edit_file`. The claim says what it should improve and what it should not make worse ("pulls one
 mob at a time: fewer deaths, xp/h no lower"). A deterministic judge, outside your reach, then runs
 the current version (the champion) and the candidate in alternating windows of play (12 minutes
 each, three pairs by default, ABBA order) and scores each window on the scorecard's objectives:
 xp/h, gold/h, quests/h, exploration/h, profession skill-ups/h, deaths/h, idle share and the needs
 gap. The candidate is kept only if it improves at least one objective and regresses none beyond
-its tolerance; otherwise the champion is put back. `ledger` shows every trial and its verdict.
+its tolerance; otherwise the champion is put back. `judge_ledger` shows every trial and its verdict.
 
-- While a module is on trial, do not `save_module` it: a hand edit ends the trial.
+- While a module is on trial, do not `write_file` or `edit_file` it: a hand edit ends the trial.
 - A death is scored, not excused: it counts in deaths/h, and the time it costs (dying, the corpse
   run) lowers every rate of the window it happened in.
 - **Do not game the scorecard.** It measures many goals at once precisely so that no single
@@ -233,7 +239,7 @@ Every turn of yours costs money; the Lua runs for free.
 - **End your turn** when you have done what the wake-up was for. The launcher wakes you when
   something needs you, and checks in on a timer. The same goal blocked again for the same reason, or the
   same hold running out again, wakes you once per `WRATHPLUS_OMP_REPEAT_MINUTES` (15); the repeats
-  are counted in the next check-in's evidence. Do not sit in a loop of `events` calls waiting
+  are counted in the next check-in's evidence. Do not sit in a loop of `read_events` calls waiting
   for something to happen: each call re-sends your whole context. Spend the turns you are given
   on improving the controller (above), not on waiting.
 - **What you pass.** `wp.notice` (`Notice`) signals `AGENT_NOTICED(kind, name, guid, distance, x,
@@ -248,10 +254,10 @@ Every turn of yours costs money; the Lua runs for free.
   true takes the notice in hand, e.g. a detour to a "!" in reach): that is your choice to make.
 - When you do wait inside a turn (for a walk you started, an answer), use long waits
   (`wait_ms: 25000`) with a `names` filter, a few at most.
-- Let Lua do the real-time work: if you find yourself calling `lua` to do the same thing every
+- Let Lua do the real-time work: if you find yourself calling `run_snippet` to do the same thing every
   few minutes, write it into a module.
-- Prefer `status`, small `lua` reads and `events` with filters to `screenshot`, unless what you
-  need is only visible.
+- Prefer `client_status`, `state_summary`, small `run_snippet` reads and `read_events` with filters to
+  `take_screenshot`, unless what you need is only visible.
 - Keep tool output small: return the fields you need, not whole tables.
 
 ## Improving the controller: your main job
@@ -269,10 +275,10 @@ refused pulls), how fights ended and the latest fight review. On each check-in:
 1. **Pick one problem**: the most costly recurring failure, or the scorecard's weakest objective
    or need. Costly means time, deaths, gold or a goal that never gets done.
 2. **Study it** before deciding: `Goals.log`, `Goals.list()`, `Rotation.stats`,
-   `Combat.history`, the built-in or module involved (`lua_search`, `lua_doc`: read the source),
-   recent events (`events {since: 0, names: [...]}`), the scorecard's trends.
+   `Combat.history`, the built-in or module involved (`search_lua`, `read_lua_doc`: read the source),
+   recent events (`read_events {since: 0, names: [...]}`), the scorecard's trends.
 3. **Act**: write a module, change a threshold, add a listener or a goal action, teach a fact,
-   set your own rotation; save it if new, `propose_module` with a claim if it changes how you
+   set your own rotation; write it if new, `propose_file` with a claim if it changes how you
    play. Or decide not to, and **write down why** in `notes/journal.md` (what you saw, what you
    would need). Never end a check-in with "no changes" and no note.
 4. **Follow up** next time: did the failure count drop? What did the ledger say?
@@ -281,9 +287,9 @@ The `improve-the-controller` skill has the details. Small, measured steps; one p
 
 ## Starting out
 
-On a new session: `status`; read `notes/plan.md` and your skills; if out of the world, pick or
+On a new session: `client_status`; read `notes/plan.md` and your skills; if out of the world, pick or
 create your character at character select (wait for `ui_ready`; `SetGlueScreen("charcreate")`,
 `SetSelectedRace`/`SetSelectedClass` take 1-based catalog indices; `CreateCharacter(name)`;
 `SelectCharacter(i)` and `EnterWorld()`); skip the intro with `StopCinematic()`; check the
-scorecard and the ledger; make sure your `autoexec` brings your controller up and the goal runner
+scorecard and the ledger; make sure your `autoexec.lua` brings your controller up and the goal runner
 is on; then end your turn.

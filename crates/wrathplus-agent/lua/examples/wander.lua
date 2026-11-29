@@ -1,5 +1,5 @@
 -- Example agent module: walk in short legs, turning between them, driven by wp.engine.
--- Save it as a module (PUT /files/demo.wander or the save_module tool), then in Lua:
+-- Save it as a module (PUT /files/demo.wander, or MCP write_file demo/wander.lua), then in Lua:
 --   require("demo.wander"):start()   -- and WanderBot:stop(), WanderBot:describe()
 local E = require("wp.engine")
 local V = require("wp.values")

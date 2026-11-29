@@ -9,7 +9,7 @@ import { configFromEnv } from "../src/index.ts";
 import { DEFAULT_CONFIG, Judge } from "../src/judge.ts";
 import { Monitor } from "../src/monitor.ts";
 import { SampleStore } from "../src/scorecard.ts";
-import { createServer, luaDescription } from "../src/tools.ts";
+import { createServer, runSnippetDescription } from "../src/tools.ts";
 import { scratch } from "./fixtures.ts";
 
 const TOKEN = "test-token-0123456789";
@@ -30,7 +30,7 @@ beforeAll(() => {
   port = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch(request) {
+    async fetch(request) {
       const path = new URL(request.url).pathname;
       const expected = request.headers.get("x-agent-contract");
       paths.push(`${request.method} ${path}`);
@@ -42,7 +42,11 @@ beforeAll(() => {
         return Response.json({ error: `the caller expects contract ${expected}, but this client keeps no contract` }, { status: 409 });
       }
       served.push(`${request.method} ${path}`);
-      if (path === "/lua") return Response.json({ ok: true, values: [1], output: [] });
+      if (path === "/lua") {
+        // As the client in contract mode answers an assist that is off: nil and the reason.
+        const off = /AgentServices|AgentPath/.exec(await request.text());
+        return Response.json({ ok: true, values: off ? [null, `off in contract mode (wrathbench): ${off[0]} is off`] : [1], output: [] });
+      }
       if (path === "/events") return Response.json({ events: [], next: 0, missed: 0 });
       if (path === "/files") return Response.json({ folder: "/nowhere/Agent/scripts", modules: [] });
       return Response.json({ x: 1, y: 2, z: 3 });
@@ -100,40 +104,51 @@ describe("the setting", () => {
 });
 
 describe("the tools in contract mode", () => {
-  test("the lua tool leaves out the assists that are off and says why", async () => {
-    expect(luaDescription()).toContain("AgentServices([kinds[, radius]])");
-    expect(luaDescription()).toContain("AgentPath (a route preview");
-    expect(luaDescription()).not.toContain("Contract mode");
-    const kept = luaDescription("wrathbench");
+  test("run_snippet leaves out the assists that are off and says why", async () => {
+    expect(runSnippetDescription()).toContain("AgentServices([kinds[, radius]])");
+    expect(runSnippetDescription()).toContain("AgentPath (a route preview");
+    expect(runSnippetDescription()).not.toContain("Contract mode");
+    const kept = runSnippetDescription("wrathbench");
     expect(kept).not.toContain("AgentServices([kinds[, radius]])");
     expect(kept).not.toContain("AgentPath (a route preview");
     expect(kept).toContain("off in contract mode (wrathbench): <why>");
     expect(kept).toContain("AgentNearby, AgentFindNpc");
     const { tools } = await (await connect("wrathbench")).listTools();
-    expect(tools.find((t) => t.name === "lua")?.description).toBe(kept);
-    // No tool is hidden: point and screenshot are the client's own rendering (see the README).
-    expect(tools.map((t) => t.name)).toContain("point");
-    expect(tools.find((t) => t.name === "status")?.description).toContain("off in contract mode (<name>)");
+    expect(tools.find((t) => t.name === "run_snippet")?.description).toBe(kept);
+    // No tool is hidden: world_point and take_screenshot are the client's own rendering (see the README).
+    expect(tools.map((t) => t.name)).toContain("world_point");
+    expect(tools.find((t) => t.name === "client_status")?.description).toContain("off in contract mode (<name>)");
   });
 
   test("a client keeping the contract is driven, every request naming it, checked again only after a while", async () => {
     const client = await connect("wrathbench");
-    expect((await call(client, "lua", { code: "return 1" })).isError).toBeFalsy();
-    expect((await call(client, "point", { u: 1, v: 2 })).isError).toBeFalsy();
+    expect((await call(client, "run_snippet", { code: "return 1" })).isError).toBeFalsy();
+    expect((await call(client, "world_point", { u: 1, v: 2 })).isError).toBeFalsy();
     expect(paths).toEqual(["GET /status", "POST /lua", "GET /point"]);
     expect(headers).toEqual(["wrathbench", "wrathbench", "wrathbench"]);
+  });
+
+  test("an assist that is off reaches the agent through run_snippet as nil and its reason", async () => {
+    const client = await connect("wrathbench");
+    for (const assist of ["AgentServices", "AgentPath"]) {
+      const result = await call(client, "run_snippet", { code: `return ${assist}()` });
+      expect(result.isError).toBeFalsy();
+      expect(textOf(result)).toMatch(new RegExp(`^ok \\(\\d+ms\\)\\n=> null, "off in contract mode \\(wrathbench\\): ${assist} is off"$`));
+    }
   });
 
   test("a client without the contract is refused before anything reaches it", async () => {
     clientContract = null;
     const client = await connect("wrathbench");
     for (const [name, args] of [
-      ["lua", { code: "return 1" }],
-      ["screenshot", {}],
-      ["point", { u: 1, v: 2 }],
-      ["events", {}],
-      ["modules", {}],
-      ["save_module", { name: "grind.loop", source: "return {}" }],
+      ["run_snippet", { code: "return 1" }],
+      ["take_screenshot", {}],
+      ["world_point", { u: 1, v: 2 }],
+      ["read_events", {}],
+      ["list_files", {}],
+      ["write_file", { path: "grind/loop.lua", content: "return {}" }],
+      ["read_file", { path: "grind/loop.lua" }],
+      ["state_summary", {}],
     ] as const) {
       const result = await call(client, name, args);
       expect(result.isError, name).toBe(true);
@@ -141,8 +156,8 @@ describe("the tools in contract mode", () => {
       expect(textOf(result)).toContain("--agent-contract wrathbench");
     }
     expect(paths.every((p) => p === "GET /status")).toBe(true);
-    // status itself still answers, with both settings.
-    const status = JSON.parse(textOf(await call(client, "status")));
+    // client_status itself still answers, with both settings.
+    const status = JSON.parse(textOf(await call(client, "client_status")));
     expect(status.contract).toBeNull();
     expect(status.mcp_contract).toBe("wrathbench");
   });
@@ -150,10 +165,10 @@ describe("the tools in contract mode", () => {
   test("without the setting nothing is checked, no header is sent and status is the client's own", async () => {
     clientContract = null;
     const client = await connect();
-    expect((await call(client, "lua", { code: "return 1" })).isError).toBeFalsy();
+    expect((await call(client, "run_snippet", { code: "return 1" })).isError).toBeFalsy();
     expect(paths).toEqual(["POST /lua"]);
     expect(headers).toEqual([null]);
-    expect(JSON.parse(textOf(await call(client, "status")))).toEqual({ state: "InWorld", in_world: true, time: 100, contract: null });
+    expect(JSON.parse(textOf(await call(client, "client_status")))).toEqual({ state: "InWorld", in_world: true, time: 100, contract: null });
   });
 
   test("a client restarted without the contract inside the check's window is refused by the client itself, and checked again", async () => {
@@ -190,7 +205,7 @@ describe("the scorecard and the judge in contract mode", () => {
     expect(typeof monitor.ready()).toBe("string");
     expect(monitor.ready()).toContain("reports no contract");
     const mcp = await connect("wrathbench", { judging: monitor.ready });
-    const proposed = await call(mcp, "propose_module", { name: "grind.loop", source: "AgentServices()", claim: "x" });
+    const proposed = await call(mcp, "propose_file", { path: "grind/loop.lua", content: "AgentServices()", claim: "x" });
     expect(proposed.isError).toBe(true);
     expect(served).toEqual([]);
     expect(paths.every((p) => p === "GET /status")).toBe(true);

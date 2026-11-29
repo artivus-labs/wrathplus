@@ -23,7 +23,7 @@ export function contractFromEnv(value: string | undefined): Contract | undefined
   return known;
 }
 
-/** What the lua tool says of contract mode, where it would describe the assists that are off. */
+/** What run_snippet says of contract mode, where it would describe the assists that are off. */
 export function contractNote(contract: Contract): string {
   return `
 Contract mode (${contract}): this run keeps to WrathBench's observation contract, what a 3.3.5a client connected to your character could know. AgentServices and AgentPath answer nil, "off in contract mode (${contract}): <why>": find vendors, trainers and flight masters in sight (AgentNearby, AgentFindNpc). Routes come from the client's own mmaps only; AgentMoveTo returns {complete} without the corners, and AgentWalk() has no route. AgentTaxiNodes and Taxi.known() list only the flight paths you know. AgentContract() returns "${contract}".`;

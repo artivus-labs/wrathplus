@@ -89,7 +89,7 @@ group("events a player would notice", () => {
       event(2, "AGENT_ASK_EXPIRED", [6]),
     ], "Agenttwo", PLANNER_EVENTS);
     expect(lines).toEqual([
-      'Your Lua asks you (ask 7): Brann asks us to follow him into the cave. Go? Context: {"who":"Brann"}. Lately: 12.0 CHAT_MSG_SAY follow me Brann; 12.5 ask 7: Brann asks. Answer with Agent.answer(7, value) in lua; it is waiting on you.',
+      'Your Lua asks you (ask 7): Brann asks us to follow him into the cave. Go? Context: {"who":"Brann"}. Lately: 12.0 CHAT_MSG_SAY follow me Brann; 12.5 ask 7: Brann asks. Answer with Agent.answer(7, value) in run_snippet; it is waiting on you.',
     ]);
   });
 
@@ -285,21 +285,23 @@ group("planner plumbing", () => {
 
   test("only the WrathPlus tools are allowed", () => {
     expect(TOOLS).toEqual([
-      "mcp__wrathplus__lua",
-      "mcp__wrathplus__screenshot",
-      "mcp__wrathplus__events",
-      "mcp__wrathplus__status",
-      "mcp__wrathplus__modules",
-      "mcp__wrathplus__save_module",
+      "mcp__wrathplus__run_snippet",
+      "mcp__wrathplus__take_screenshot",
+      "mcp__wrathplus__read_events",
+      "mcp__wrathplus__client_status",
+      "mcp__wrathplus__list_files",
+      "mcp__wrathplus__read_file",
+      "mcp__wrathplus__write_file",
+      "mcp__wrathplus__edit_file",
     ]);
   });
 
   test("tool calls are shown short", () => {
     const line = summarize({
       type: "assistant",
-      message: { content: [{ type: "text", text: "Checking." }, { type: "tool_use", id: "1", name: "mcp__wrathplus__lua", input: { code: "return 1" } }] },
+      message: { content: [{ type: "text", text: "Checking." }, { type: "tool_use", id: "1", name: "mcp__wrathplus__run_snippet", input: { code: "return 1" } }] },
     } as never);
-    expect(line).toBe('Checking.\n→ lua {"code":"return 1"}');
+    expect(line).toBe('Checking.\n→ run_snippet {"code":"return 1"}');
   });
 
   test("config needs the port and token; Sonnet 5.5 by default", () => {

@@ -3,8 +3,8 @@
 A WrathPlus agent that plays purely through the client's MCP server ([`../mcp`](../mcp/README.md))
 inside **[OMP](https://github.com/can1357/oh-my-pi)** (oh-my-pi, MIT), a coding-agent harness,
 with **Claude Sonnet 5.5**. It treats the game like a codebase: the LLM drives, and it builds its
-own real-time controller as Lua modules in the client (`lua_search`, `lua_doc`, `save_module`,
-`propose_module`), writes its own skills and notes, and a scheduled reflection reviews the
+own real-time controller as Lua modules in the client (`search_lua`, `read_lua_doc`, `write_file`,
+`propose_file`), writes its own skills and notes, and a scheduled reflection reviews the
 scorecard and the judge's ledger and proposes module changes. Deterministic code executes; no
 tactics are hard-coded; many goals in tension are measured (the scorecard) rather than one reward.
 
@@ -19,7 +19,7 @@ tools and Lua APIs, the judge, the goals, how to behave on a public realm, and c
 | Planner | Claude Haiku 5.5 | Claude Sonnet 5.5 |
 | Fast tier | Jev (optional) picks intents between planner calls | none: the agent writes the real-time logic itself as Lua modules, and `Agent.ask` hands messy moments up |
 | Tools | the MCP tools plus harness tools (plans, goals, holds, notes, wake-ups) | the MCP tools only, plus OMP's file tools for its own notes and skills |
-| Improving itself | reflection digests from the harness's own events | `propose_module` and the judge: changes are trialled against the scorecard before they are kept |
+| Improving itself | reflection digests from the harness's own events | `propose_file` and the judge: changes are trialled against the scorecard before they are kept |
 
 ## What it needs
 

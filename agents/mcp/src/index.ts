@@ -68,10 +68,12 @@ if (import.meta.main) {
           log: (line) => console.error(`wrathplus-agent-mcp: ${line}`),
         })
       : undefined;
-  // WRATHPLUS_MCP_LONG_POLL=0: no events wait_ms (a host that wakes its agent itself).
+  // WRATHPLUS_MCP_LONG_POLL=0: no read_events wait_ms (a host that wakes its agent itself).
+  // WRATHPLUS_MCP_STATE_DIR: the scratchpad's folder (default <client home>/Agent/mcp).
   const server = createServer(client, {
     longPoll: process.env.WRATHPLUS_MCP_LONG_POLL !== "0",
     judging: monitor?.ready,
+    stateDir: process.env.WRATHPLUS_MCP_STATE_DIR,
   });
   monitor?.start();
   // The host closing stdin ends the server: the monitor's timer would otherwise keep an orphan

@@ -19,8 +19,8 @@ change like any other, and revising or dropping one is a proposal you may make. 
 report either a concrete change or a reasoned keep; never "no change" alone.
 
 Rules:
-- You measure and propose; the judge decides. Use `propose_module` for behaviour changes, never
-  `save_module` on a module that is on trial, and never replace the stock functions the scorecard
+- You measure and propose; the judge decides. Use `propose_file` for behaviour changes, never
+  `write_file` or `edit_file` on a module that is on trial, and never replace the stock functions the scorecard
   reads.
 - The controller makes no hidden judgments: thresholds are named numbers, and messy moments go to
   the planner through `Agent.ask`.

@@ -568,7 +568,7 @@ export function noopLine(noops: Map<string, Noop>): string | null {
   return [
     "Built-ins that keep doing nothing:",
     ...repeated.map(([what, n]) => `- ${what} ×${n.count}, last: ${n.last}`),
-    `Your own modules loaded in the client: ${modules.length ? modules.join(", ") : "none"}. Does one of them cause this: a handler that declines, closes or skips what the built-in does, or a wrapper that replaces it? Read them (modules) before you blame the built-in or the game, and fix or roll back the one that does, rather than adding another.`,
+    `Your own modules loaded in the client: ${modules.length ? modules.join(", ") : "none"}. Does one of them cause this: a handler that declines, closes or skips what the built-in does, or a wrapper that replaces it? Read them (read_file) before you blame the built-in or the game, and fix or roll back the one that does, rather than adding another.`,
   ].join("\n");
 }
 
@@ -624,16 +624,16 @@ export const STALL_GUIDANCE = `Fix the stall as a coding agent fixes a hang: fin
    - A goal is blocked and nothing else is planned (goals shows the plan and the facts): teach the action or the fact it is missing, or drop the goal so progress runs.
    - A quest cannot be handed in or worked: Quests.where(id) gives the hand-in and its text; go there (a goal action), or abandon the quest so it stops blocking.
    - You were waiting for an answer, a decision or a permission. Nobody will give one. Take the decision now with what you know and write it in MEMORY.md.
-2. Make the change in this turn: the module or goal that removes the cause (save_module, AgentReload, push_goal), tested with lua, then note_change with idle % as the number to watch.
+2. Make the change in this turn: the module or goal that removes the cause (write_file or edit_file, which reloads a loaded module, push_goal), tested with run_snippet, then note_change with idle % as the number to watch.
 3. End the turn with the character doing something: an activity running or a plan the runner is acting on (goals shows it).
 "No change", "the blockers are not in my modules" and "waiting on a decision" are not outcomes of this review: the stall is the bug, and it is yours to fix.`;
 
 export const GUIDANCE = `Work on your harness as a coding agent works on its own code:
 1. Pick the one or two things that cost you the most above (deaths, idle time, an action that keeps failing, a goal that stays blocked, a slow fight). Leave the rest.
-2. Read before you change: the module (modules), its history (module_versions), the goal and its plan (goals).
+2. Read before you change: the module (read_file), its history (module_versions), the goal and its plan (goals).
 3. Make a small change: one behaviour at a time (a fact, an action's pre or done, a Lua handler for a fight, a rotation entry), not a rewrite.
-4. Test it in the client first: run the new code with lua on the real case and read the result back.
-5. Deploy: save_module, AgentReload it, then note_change with why and what to watch on this scoreboard.
+4. Test it in the client first: run the new code with run_snippet on the real case and read the result back.
+5. Deploy: write_file or edit_file (a loaded module is reloaded), then note_change with why and what to watch on this scoreboard.
 6. At the next review, check that number. Worse: rollback_module. Better: keep it, and write the lesson in MEMORY.md.
 If nothing needs changing, say so in a line, and end your turn.`;
 

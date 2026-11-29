@@ -402,7 +402,7 @@ export interface Scorecard {
   trends: Record<string, WindowScore>;
 }
 
-/** The scorecard tool's answer: the latest values, the needs and the trends over a few spans. */
+/** character_scorecard's answer: the latest values, the needs and the trends over a few spans. */
 export function scorecard(
   store: SampleStore,
   key: string,

@@ -27,12 +27,14 @@ Walking (`AgentMoveTo`, and the goal runner's travel) needs a navmesh. With `WOW
 pointing at an `mmaps` folder made from your own game files (Manager, **Server** page: **Prepare
 server data**, then **Make navigation meshes**; or `wrathplus-manager --make-navmesh`) the client
 routes locally. Without one it asks the realm, when the realm runs `mod-agent-nav` (the open beta
-does); `status` says which is in use.
+does); `client_status` says which is in use.
 
 On the public beta realm, see [Play on the WrathPlus open beta](../../docs/BETA.md#the-example-agent).
 
-- **The planner** has exactly the six tools of the client's MCP server (`../mcp`): `lua`,
-  `screenshot`, `events`, `status`, `modules`, `save_module`. It has no files, shell or web.
+- **The planner** has eight of the tools of the client's MCP server (`../mcp`): `run_snippet`,
+  `take_screenshot`, `read_events`, `client_status`, `list_files`, `read_file`, `write_file` and
+  `edit_file` (its files being its Lua modules in the client). It has no shell or web, and no
+  other files.
   Its system prompt (`src/prompt.ts`) steers it to put anything routine or fast into its own Lua
   modules built on `wp.engine` and `wp.values`, which run every frame in the client, and to keep
   its own calls for decisions and fixes.
@@ -96,7 +98,7 @@ On the public beta realm, see [Play on the WrathPlus open beta](../../docs/BETA.
   A built-in that keeps ending as a no-op (a quest giver visit that changes nothing) is named
   with the agent's own loaded modules as the first suspects, and a MEMORY.md line that says an
   area is exhausted or unreachable is set against the live goal facts that say otherwise.
-  Scores go to `<notes>/reflections.jsonl`. Every `save_module` is kept as a version in
+  Scores go to `<notes>/reflections.jsonl`. Every `write_file` and `edit_file` is kept as a version in
   `<notes>/modules/<name>/` with `changelog.jsonl` (`src/modules.ts`); `module_versions`,
   `note_change` and `rollback_module` are its tools.
 - **Rules it sets itself** (`src/notes.ts`, `agents/mcp/src/rules.ts`): a limit the planner puts
