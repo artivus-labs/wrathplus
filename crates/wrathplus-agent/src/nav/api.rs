@@ -32,8 +32,14 @@ pub(super) fn target(args: &MultiValue, snapshot: &world::Snapshot) -> Result<[f
         .ok_or_else(|| format!("{text} is not near (not in AgentNearby)"))
 }
 
-fn route_table(lua: &Lua, route: &Route) -> mlua::Result<Table> {
+/// A route for Lua; `hide`: whether it is complete alone (contract mode: the corners are the
+/// navmesh's, and the contract does not serve them).
+pub(super) fn route_table(lua: &Lua, route: &Route, hide: bool) -> mlua::Result<Table> {
     let t = lua.create_table()?;
+    if hide {
+        t.set("complete", route.complete)?;
+        return Ok(t);
+    }
     let points = lua.create_table()?;
     let mut length = 0.0f32;
     for (i, p) in route.points.iter().enumerate() {
@@ -131,12 +137,18 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
     g.set(
         "AgentPath",
         lua.create_function(move |lua, args: MultiValue| {
+            if let Some(contract) = n.contract() {
+                return Ok((
+                    None,
+                    Some(crate::contract::off(contract, crate::contract::PATH)),
+                ));
+            }
             let any_height = !height_given(&args);
             let plan = aim(&args, &w).and_then(|(me, to)| {
                 route_to(&n, me, to, any_height, Purpose::Path).map(|plan| (plan, to))
             });
             match plan {
-                Ok((Plan::Ready(route), _)) => Ok((Some(route_table(lua, &route)?), None)),
+                Ok((Plan::Ready(route), _)) => Ok((Some(route_table(lua, &route, false)?), None)),
                 // The realm was asked: AGENT_PATH_READY fires when it answers, and the next call
                 // for the same place returns the route.
                 Ok((Plan::Asked, to)) => Ok((Some(pending_table(lua, to)?), None)),
@@ -156,7 +168,10 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
                 go(lua, &n, &w, &args, None)
             };
             match went {
-                Ok((Some(route), _)) => Ok((Some(route_table(lua, &route)?), None)),
+                Ok((Some(route), _)) => {
+                    let hide = n.contract().is_some();
+                    Ok((Some(route_table(lua, &route, hide)?), None))
+                }
                 Ok((None, to)) => Ok((Some(pending_table(lua, to)?), None)),
                 Err(e) => {
                     // Announced like any walk's end, so whoever waits on it is woken; a cinematic's
@@ -242,6 +257,7 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
         lua.create_function(move |lua, ()| {
             let t = lua.create_table()?;
             let cinematic = in_cinematic(&w);
+            let contract = n.contract().is_some();
             if let Ok(walk) = n.walk.lock() {
                 t.set("status", walk.status)?;
                 t.set("remaining", walk.queue.len())?;
@@ -256,11 +272,13 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
                 };
                 t.set("note", note)?;
                 t.set("cinematic", cinematic)?;
-                let ahead = walk.corner.iter().chain(walk.queue.iter());
-                t.set(
-                    "route",
-                    ahead.map(|p| vec![p[0], p[1], p[2]]).collect::<Vec<_>>(),
-                )?;
+                if !contract {
+                    let ahead = walk.corner.iter().chain(walk.queue.iter());
+                    t.set(
+                        "route",
+                        ahead.map(|p| vec![p[0], p[1], p[2]]).collect::<Vec<_>>(),
+                    )?;
+                }
                 t.set("interact", walk.then_interact.map(world::guid_text))?;
             }
             Ok(t)
@@ -327,6 +345,10 @@ pub(crate) fn pump(nav: &Handles, lines: Vec<(String, String)>, me: Option<&str>
     let Ok(mut mesh) = nav.mesh.lock() else {
         return Vec::new();
     };
+    // Under a contract the realm is never probed nor asked: nothing goes out, nothing comes in.
+    if mesh.contract.is_some() {
+        return Vec::new();
+    }
     let remote = &mut mesh.remote;
     let mut outcomes = remote.world(me.is_some(), now);
     for (line, sender) in lines {
@@ -349,6 +371,22 @@ pub(crate) fn status(nav: &Handles) -> serde_json::Value {
         return serde_json::Value::Null;
     };
     let local = mesh.dir.as_ref().filter(|dir| dir.is_dir());
+    if let Some(contract) = mesh.contract {
+        let off = crate::contract::off(contract, crate::contract::REALM_ROUTES);
+        return match local {
+            Some(dir) => serde_json::json!({
+                "source": "local",
+                "detail": format!("routes come from local mmaps ({}); {off}", dir.display()),
+            }),
+            None => serde_json::json!({
+                "source": "none",
+                "detail": super::contract_no_navmesh(
+                    contract,
+                    mesh.dir.as_ref().map(|d| format!("{} is not a folder", d.display())).as_deref(),
+                ),
+            }),
+        };
+    }
     let (source, detail) = match (realm::choose(local.is_some(), &mesh.remote.realm), local) {
         (Source::Local, Some(dir)) => (
             "local",

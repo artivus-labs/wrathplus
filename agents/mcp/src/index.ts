@@ -4,18 +4,20 @@
 import { readFileSync } from "node:fs";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AgentClient } from "./client.ts";
+import { type Contract, contractFromEnv } from "./contract.ts";
 import { Monitor } from "./monitor.ts";
 import { createServer } from "./tools.ts";
 
 /**
  * Read and check the environment; the token is never echoed. `WRATHPLUS_AGENT_TOKEN_FILE` (a file
  * holding the token) is an alternative to `WRATHPLUS_AGENT_TOKEN` for hosts that pass a server's
- * environment on a command line, where any local user could read it with `ps`.
+ * environment on a command line, where any local user could read it with `ps`. `WOW_AGENT_CONTRACT`
+ * (`contract.ts`) names the observation contract the run keeps to, the same setting as the client's.
  */
 export function configFromEnv(
   env: Record<string, string | undefined>,
   read: (path: string) => string = (path) => readFileSync(path, "utf8"),
-): { url: string; token: string } {
+): { url: string; token: string; contract?: Contract } {
   const url = env.WRATHPLUS_AGENT_URL?.trim();
   const problems: string[] = [];
   if (!url) {
@@ -35,12 +37,18 @@ export function configFromEnv(
   } else if (!token) {
     problems.push("WRATHPLUS_AGENT_TOKEN is not set (the client's WOW_AGENT_TOKEN), nor WRATHPLUS_AGENT_TOKEN_FILE");
   }
+  let contract: Contract | undefined;
+  try {
+    contract = contractFromEnv(env.WOW_AGENT_CONTRACT);
+  } catch (error) {
+    problems.push((error as Error).message);
+  }
   if (problems.length > 0) throw new Error(problems.join("; "));
-  return { url: url!, token: token! };
+  return { url: url!, token: token!, ...(contract ? { contract } : {}) };
 }
 
 if (import.meta.main) {
-  let config: { url: string; token: string };
+  let config: ReturnType<typeof configFromEnv>;
   try {
     config = configFromEnv(process.env);
   } catch (error) {
@@ -64,6 +72,7 @@ if (import.meta.main) {
   const server = createServer(client, {
     longPoll: process.env.WRATHPLUS_MCP_LONG_POLL !== "0",
     judging: monitor?.ready,
+    contract: config.contract,
   });
   monitor?.start();
   // The host closing stdin ends the server: the monitor's timer would otherwise keep an orphan
@@ -71,5 +80,7 @@ if (import.meta.main) {
   process.stdin.once("end", () => process.exit(0));
   process.stdin.once("close", () => process.exit(0));
   await server.connect(new StdioServerTransport());
-  console.error(`wrathplus-agent-mcp: serving ${config.url} on stdio`);
+  console.error(
+    `wrathplus-agent-mcp: serving ${config.url} on stdio${config.contract ? ` in contract mode (${config.contract})` : ""}`,
+  );
 }

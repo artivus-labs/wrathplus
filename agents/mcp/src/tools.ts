@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { AgentError, type AgentClient } from "./client.ts";
+import { type Contract, ContractGuard, contractNote } from "./contract.ts";
 import { type Judge, trials } from "./judge.ts";
 import { characterKey, type SampleStore, type Sampler, scorecard } from "./scorecard.ts";
 
@@ -21,6 +22,10 @@ export const HELPERS = `Helpers (guids: "0x..." strings). Walks and fights retur
 - Goals.on = true levels alone. Goals.list(), Goals.facts(), Goals.state; Goals.push{name, why, priority, want}; Goals.hold{reason, seconds} pauses it. Agent.activity(): {name, seconds}, nil between actions.
 - StopCinematic() skips a cinematic (status.cinematic); a new character starts in one.`;
 
+/** The lua tool's words for the assists contract mode turns off (`contract.ts`): where services
+ *  are, from the realm, and the route preview. */
+const REALM_ASSISTS = `AgentServices([kinds[, radius]]) (where services are on your map, from the realm: {pending = true} first, then after AGENT_SERVICES_READY the places with their distance, nearest first, a game-event spawn marked event = true with event_active saying whether its event has it out, an auctioneer with house = "alliance", "horde" or "neutral", mailboxes too (kinds "auctioneer", "mailbox"), and portals (kind "portal": area triggers that teleport, such as the Deeprun Tram and instance doors, never in AgentNearby; name the destination, radius or box, to_map/to_x/to_y/to_z, level, needs; walk in with AgentMoveTo(x, y, z) to use one); 2000 yd and 20 places by default; the answer is reused for 120 s within 100 yd), AgentPath (a route preview; {pending = true} first when the realm routes, then the route after AGENT_PATH_READY), `;
+
 const LUA_DESCRIPTION = `Run Lua in the WrathPlus game client's UI VM (the WoW 3.3.5a addon API) to read game state and act.
 It is the stock World of Warcraft 3.3.5a (build 12340) API as an addon sees it: read (UnitName("player"), UnitHealth("target"), GetQuestLogTitle(i), GetContainerItemInfo(bag, slot), ...) and act (CastSpellByName, UseContainerItem, SendChatMessage, ...). Movement verbs work from here (MoveForwardStart/MoveForwardStop, TurnLeftStart/TurnLeftStop, JumpOrAscendStart, ...): start one, stop it in a later call.
 A bare expression (\`UnitLevel("player")\`) returns its values; otherwise use \`return a, b\`. The answer is JSON {ok, values, output}, output being what print()ed, or {ok:false, error, output} on a Lua error.
@@ -28,7 +33,12 @@ A chunk runs to completion inside one game frame: never loop waiting for the wor
 ${HELPERS}
 Search before writing a helper or deciding something can't be done: lua_search finds what exists (built-ins, your modules, the stock API with its docs, the stock UI's code) and lua_doc reads one.
 For code that runs by itself every frame, save a module (save_module) and require("name") it (AgentReload("name") after a change; one named autoexec runs on entering the world). Frames work as in addons: CreateFrame("Frame"):SetScript("OnUpdate", fn) ticks, :RegisterEvent(...) reacts.
-Also: AgentPoint(u, v[, frame]) (what is at a pixel of a screenshot: {x, y, z, hit, distance, bearing, turn}, or nil, why and the bearing; see the point tool), AgentFindNpc(service[, yards]) (the nearest "repair", "vendor", "classtrainer", "innkeeper"... in sight), Taxi.known() (your flight paths on this map) and Move.travel(x, y[, z]) (Move.to that flies a long trip when that beats the walk: AGENT_FLIGHT_DONE(ok, why)), AgentServices([kinds[, radius]]) (where services are on your map, from the realm: {pending = true} first, then after AGENT_SERVICES_READY the places with their distance, nearest first, a game-event spawn marked event = true with event_active saying whether its event has it out, an auctioneer with house = "alliance", "horde" or "neutral", mailboxes too (kinds "auctioneer", "mailbox"), and portals (kind "portal": area triggers that teleport, such as the Deeprun Tram and instance doors, never in AgentNearby; name the destination, radius or box, to_map/to_x/to_y/to_z, level, needs; walk in with AgentMoveTo(x, y, z) to use one); 2000 yd and 20 places by default; the answer is reused for 120 s within 100 yd), AgentPath (a route preview; {pending = true} first when the realm routes, then the route after AGENT_PATH_READY), Rotation.list (what Combat casts), Agent.intent(name, {when, run}) and Agent.decide(name, {question, options, on}) for a fast decision loop when one runs, Agent.ask(question, context, on[, {timeout, default}]) to hand a messy moment (someone talking, an odd mechanic, a hard choice) to you, the planner: it signals AGENT_ASK(id, question, context, digest of recent events), so wait on AGENT_ASK in events and answer with Agent.answer(id, value), which calls on(value); Agent.open_asks() lists the unanswered ones, require("wp.engine") (a Playerbots-style decision engine) and require("wp.values") (health, power, auras, cooldowns, range, threat, bags).`;
+Also: AgentPoint(u, v[, frame]) (what is at a pixel of a screenshot: {x, y, z, hit, distance, bearing, turn}, or nil, why and the bearing; see the point tool), AgentFindNpc(service[, yards]) (the nearest "repair", "vendor", "classtrainer", "innkeeper"... in sight), Taxi.known() (your flight paths on this map) and Move.travel(x, y[, z]) (Move.to that flies a long trip when that beats the walk: AGENT_FLIGHT_DONE(ok, why)), ${REALM_ASSISTS}Rotation.list (what Combat casts), Agent.intent(name, {when, run}) and Agent.decide(name, {question, options, on}) for a fast decision loop when one runs, Agent.ask(question, context, on[, {timeout, default}]) to hand a messy moment (someone talking, an odd mechanic, a hard choice) to you, the planner: it signals AGENT_ASK(id, question, context, digest of recent events), so wait on AGENT_ASK in events and answer with Agent.answer(id, value), which calls on(value); Agent.open_asks() lists the unanswered ones, require("wp.engine") (a Playerbots-style decision engine) and require("wp.values") (health, power, auras, cooldowns, range, threat, bags).`;
+
+/** The lua tool's description: in contract mode without the assists that are off, and saying so. */
+export function luaDescription(contract?: Contract): string {
+  return contract ? LUA_DESCRIPTION.replace(REALM_ASSISTS, "") + contractNote(contract) : LUA_DESCRIPTION;
+}
 
 const LUA_SEARCH_DESCRIPTION = `Search the Lua you can call before writing your own or deciding it can't be done.
 builtin: the built-in modules' functions (Quests.pick_up, Goals.push, wp.values.health...) and the Agent* functions, each with its signature, doc and file:line. own: your saved modules, the lines that match. api: the global functions in the game's Lua (the stock 3.3.5a addon API and anything defined since); a stock function WrathPlus binds carries the note above its binding (what it returns, from the 3.3.5a client) and where it is bound, and matches on that note too. framexml: lines of the stock interface's own Lua and XML, read from your install (FrameXML and the Blizzard_* addons), each with its file:line and the lines around it: how the stock UI calls the API.
@@ -67,6 +77,9 @@ export interface ToolOptions {
   longPoll?: boolean;
   /** The scorecard and the judge: with them, the scorecard, propose_module and ledger tools. */
   judging?: () => Judging | string;
+  /** WOW_AGENT_CONTRACT (`contract.ts`): the lua tool leaves out the assists the contract turns off,
+   *  status names the contract, and the game tools refuse a client that does not keep it. */
+  contract?: Contract;
 }
 
 export interface Judging {
@@ -95,7 +108,8 @@ const STATUS_DESCRIPTION = `Report the WrathPlus client's state: {state, in_worl
 state is the client phase (Login, CharSelect, InWorld, ...). ui_ready means its Lua answers, and out of the world that the login and character-select API (GetNumCharacters, CreateCharacter, EnterWorld...) is installed, so wait for it before calling those.
 player is null out of the world, and for about a second after entering it, until the character's own record has arrived: wait for in_world with a player before acting. Then it summarises name, level, class, race, health, power, dead, combat, zone, subzone, map position and target.
 cinematic is true while a cinematic holds the client (a new character's intro fly-by): nothing is near (AgentNearby) and walking is refused until it ends by itself or StopCinematic() (lua tool) skips it.
-nav says where walking routes (AgentMoveTo, AgentPath) come from: source "local" (the client's own mmaps), "realm" (asked of the realm over the game connection: a walk is "routing" until its route arrives) or "none" (no walking routes: detail says how to get them).`;
+nav says where walking routes (AgentMoveTo, AgentPath) come from: source "local" (the client's own mmaps), "realm" (asked of the realm over the game connection: a walk is "routing" until its route arrives) or "none" (no walking routes: detail says how to get them).
+contract is null, or the observation contract the client keeps to (--agent-contract): {name, off: [{assist, why}]}, the assists it turns off and why; each answers nil, "off in contract mode (<name>): <why>".`;
 
 interface EventsArgs {
   since?: number;
@@ -132,11 +146,18 @@ async function guarded(run: () => Promise<CallToolResult>): Promise<CallToolResu
 /** Register the tools on `server`, each calling the control port through `client`. */
 export function registerTools(server: McpServer, client: AgentClient, options: ToolOptions = {}): void {
   const longPoll = options.longPoll ?? true;
+  // The tools that read or act on the game run only on a client that keeps this server's contract.
+  const guard = options.contract ? new ContractGuard(options.contract, client) : undefined;
+  const game = (run: () => Promise<CallToolResult>) =>
+    guarded(async () => {
+      await guard?.check();
+      return run();
+    });
   server.registerTool(
     "lua",
     {
       title: "Run WoW Lua",
-      description: LUA_DESCRIPTION,
+      description: luaDescription(options.contract),
       inputSchema: {
         code: z.string().min(1).describe("The Lua chunk or bare expression to run."),
         budget: z
@@ -148,7 +169,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       },
     },
     ({ code, budget }) =>
-      guarded(async () => {
+      game(async () => {
         const answer = await client.lua(code, budget);
         const failed =
           !!answer && typeof answer === "object" && "ok" in answer && answer.ok === false;
@@ -172,7 +193,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       annotations: { readOnlyHint: true },
     },
     ({ scale }) =>
-      guarded(async () => {
+      game(async () => {
         const { png, frame } = await client.screenshot(scale ?? 0.5);
         return {
           content: [
@@ -195,7 +216,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       },
       annotations: { readOnlyHint: true },
     },
-    ({ u, v, frame }) => guarded(async () => text(await client.point(u, v, frame))),
+    ({ u, v, frame }) => game(async () => text(await client.point(u, v, frame))),
   );
 
   server.registerTool(
@@ -233,7 +254,7 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       annotations: { readOnlyHint: true },
     },
     ({ since, wait_ms, limit, names, exclude }: EventsArgs) =>
-      guarded(async () =>
+      game(async () =>
         text(
           await client.events({
             since,
@@ -315,7 +336,12 @@ export function registerTools(server: McpServer, client: AgentClient, options: T
       description: STATUS_DESCRIPTION,
       annotations: { readOnlyHint: true },
     },
-    () => guarded(async () => text(await client.status())),
+    () =>
+      guarded(async () => {
+        const status = await client.status();
+        // The server's own contract beside the client's, so a host sees both settings.
+        return text(options.contract ? { ...(status as object), mcp_contract: options.contract } : status);
+      }),
   );
   if (options.judging) registerJudging(server, options.judging);
 }

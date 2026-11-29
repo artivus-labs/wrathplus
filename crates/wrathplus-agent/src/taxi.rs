@@ -13,7 +13,8 @@
 //! read`: the nodes on the character's map with a rider for either side, nearest first. `known` is
 //! true or false; `read` says whether a map's mask has been read since the client started (until
 //! then only nodes learned in sight read known). `alliance` and `horde` say which side's riders fly
-//! from it.
+//! from it. In contract mode (`contract`) only the known nodes are listed, as the flight map draws
+//! only what the character has discovered.
 
 use bevy::prelude::*;
 use mlua::Lua;
@@ -197,6 +198,7 @@ pub(crate) fn install(
     lua: &Lua,
     handles: &Handles,
     world: &crate::world::Handles,
+    contract: Option<crate::contract::AgentContract>,
 ) -> mlua::Result<()> {
     let nodes = handles.nodes.clone();
     let known = handles.known.clone();
@@ -221,6 +223,8 @@ pub(crate) fn install(
                 .iter()
                 .zip(marks)
                 .filter(|(n, _)| n.map == me.map)
+                // Under a contract, the flight map's nodes alone: what the character discovered.
+                .filter(|(_, k)| *k || contract.is_none())
                 .map(|(n, k)| (n, k, flat(n.pos, me.pos)))
                 .collect();
             here.sort_by(|a, b| a.2.total_cmp(&b.2));
@@ -295,6 +299,34 @@ mod tests {
             served(&nodes, 0, [-5000.0, -2000.0, 0.0]),
             None,
             "none near"
+        );
+    }
+
+    /// `AgentTaxiNodes()` as the names of the nodes listed, nearest first.
+    fn listed(contract: Option<crate::contract::AgentContract>) -> Vec<String> {
+        let handles = Handles::default();
+        *handles.nodes.lock().unwrap() = vec![node(6, 0, 10.0, 0.0), node(8, 0, 20.0, 0.0)];
+        handles.known.lock().unwrap().learn(8);
+        let (world, _) = crate::world::link();
+        world.snapshot.lock().unwrap().me = Some(crate::world::Me {
+            pos: [0.0; 3],
+            facing: 0.0,
+            map: 0,
+        });
+        let lua = Lua::new();
+        install(&lua, &handles, &world, contract).unwrap();
+        lua.load("local out = {} for _, n in ipairs(AgentTaxiNodes()) do out[#out + 1] = n.name end return out")
+            .eval()
+            .unwrap()
+    }
+
+    #[test]
+    fn under_a_contract_only_the_known_nodes_are_listed() {
+        assert_eq!(listed(None), ["node 6", "node 8"]);
+        assert_eq!(
+            listed(Some(crate::contract::AgentContract::WrathBench)),
+            ["node 8"],
+            "the flight map draws what the character discovered"
         );
     }
 }

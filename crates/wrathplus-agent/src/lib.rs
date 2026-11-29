@@ -4,7 +4,7 @@
 //!
 //! | Route | What it does |
 //! |---|---|
-//! | `GET /status` | client state (login, character select, in world), `cinematic`, in world the player, and where routes come from (`nav`) |
+//! | `GET /status` | client state (login, character select, in world), `cinematic`, in world the player, where routes come from (`nav`) and the contract kept to (`contract`) |
 //! | `POST /lua[?budget=N]` | run the body in the UI's Lua; values, `print` output or the error |
 //! | `GET /screenshot[?scale=0.5][&format=jpeg[&quality=85]]` | the next rendered frame, PNG or JPEG; its camera and player in the `X-Agent-Frame` header (`look`) |
 //! | `GET /point?u=…&v=…[&frame=N]` | what is at pixel (u, v) of a screenshot: a world point, or the bearing (`point`) |
@@ -13,8 +13,8 @@
 //! | `GET /files`, `GET|PUT|DELETE /files/<module>` | the agent's own Lua modules (see `env`) |
 //! | `GET /lua/search?q=…[&kind=builtin,own,api][&limit=N]`, `GET /lua/doc?name=…` | what exists to call: built-ins, own modules, the VM's globals (`search`) |
 //!
-//! `/status` is `{state, in_world, ui_ready, cinematic, time, player, nav}`. `player` is `null` out of the
-//! world, and in it until the player's own record has arrived (about a second after entering,
+//! `/status` is `{state, in_world, ui_ready, cinematic, time, player, nav, contract}`. `player`
+//! is `null` out of the world, and in it until the player's own record has arrived (about a second after entering,
 //! while the level reads 0): an agent waits for `in_world` with a `player`. `cinematic` is true
 //! while a cinematic holds the client (a new character's intro, from the server's trigger until
 //! the world is back around the character): `AgentNearby` then lists what the server's camera
@@ -32,7 +32,7 @@
 //! `AgentQuestPOI(quest)` (`quest_poi`), `AgentZones()` (`zones`), `AgentTaxiNodes()` (`taxi`), `AgentPath`, `AgentMoveTo`,
 //! `AgentStop`, `AgentWalk`, `AgentServices` (`nav`, over local mmaps from `WOW_NAV_MMAPS`, else
 //! routes asked of the realm; services always from the realm), `AgentPoint(u, v [, frame])`
-//! (`point`), and the module functions (`env`).
+//! (`point`), `AgentContract()` (`contract`), and the module functions (`env`).
 //!
 //! With the port open, the UI's movement verbs run from any Lua (stock gates them on a key
 //! binding), so an agent's scripts can walk. Everything else an agent does goes through the same
@@ -43,7 +43,11 @@
 //!
 //! A headless client (`WOW_HEADLESS=1`, `wrathplus_world::headless`) answers screenshots from its
 //! offscreen frame.
+//!
+//! `--agent-contract wrathbench` (`WOW_AGENT_CONTRACT`) turns off the assists that know more than
+//! the client (`contract`): `contract` in `/status` says which, and `AgentContract()` its name.
 
+mod contract;
 mod env;
 mod events;
 mod framexml;
@@ -96,9 +100,16 @@ pub struct AgentPlugin;
 
 impl Plugin for AgentPlugin {
     fn build(&self, app: &mut App) {
-        let Some(port) = wrathplus_app_core::launch_plan::plan().agent_port else {
+        let plan = wrathplus_app_core::launch_plan::plan();
+        let Some(port) = plan.agent_port else {
             return;
         };
+        if let Some(contract) = plan.agent_contract {
+            info!(
+                "agent port: contract mode ({}): assists past the client's knowledge are off",
+                contract.name()
+            );
+        }
         let token = match std::env::var("WOW_AGENT_TOKEN") {
             Ok(token) if token.len() >= 16 => token,
             _ => {
@@ -126,6 +137,7 @@ impl Plugin for AgentPlugin {
         let (world, world_link) = world::link();
         let started = Instant::now();
         let (nav, nav_link) = nav::link(events.clone(), started, world.orders.clone());
+        nav.set_contract(plan.agent_contract);
         let (pois, poi_link) = quest_poi::link();
         let (zones, zone_link) = zones::link();
         let (taxi, taxi_link) = taxi::link();
@@ -135,6 +147,7 @@ impl Plugin for AgentPlugin {
             pois,
             zones,
             taxi,
+            contract: plan.agent_contract,
             queue,
             events,
             started,
@@ -186,6 +199,8 @@ struct Link {
     zones: zones::Handles,
     /// The flight paths and those known (`taxi`).
     taxi: taxi::Handles,
+    /// The observation contract kept to (`contract`); none: every assist on.
+    contract: Option<contract::AgentContract>,
     /// The screenshots sent, to point into (`look`, `point`).
     frames: look::SharedFrames,
 }
@@ -217,7 +232,10 @@ fn pump_events(
         if let Err(e) = zones::install(script.lua(), &link.zones) {
             error!("agent port: zones: {e}");
         }
-        if let Err(e) = taxi::install(script.lua(), &link.taxi, &link.world) {
+        if let Err(e) = contract::install(script.lua(), link.contract) {
+            error!("agent port: AgentContract: {e}");
+        }
+        if let Err(e) = taxi::install(script.lua(), &link.taxi, &link.world, link.contract) {
             error!("agent port: flight paths: {e}");
         }
         if let Err(e) = nav::install(script.lua(), &link.nav, &link.world) {
@@ -342,6 +360,7 @@ fn serve_jobs(
                     "time": link.started.elapsed().as_secs_f64(),
                     "player": player,
                     "nav": nav::status(&link.nav),
+                    "contract": contract::status(link.contract),
                 }));
             }
             Job::Screenshot {

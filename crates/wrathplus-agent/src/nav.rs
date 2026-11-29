@@ -27,6 +27,10 @@
 //! `cinematic = true`. A walk already under way, or a realm route that arrives meanwhile, waits:
 //! the walker takes no step until the cinematic ends, then carries on.
 //!
+//! In contract mode (`contract`) routes come from local mmaps alone (the realm is never probed or
+//! asked), `AgentPath` answers `nil, why`, and a walk's corners are not shown: `AgentMoveTo`
+//! returns `{complete}` without `points` or `length`, and `AgentWalk()` has no `route`.
+//!
 //! A corner click-to-move falls short of is tried again after a push (forward held with a jump),
 //! then the walk is routed round the spot, twice at most, before it ends as `stuck` (`walker`).
 
@@ -107,6 +111,8 @@ pub(crate) struct Mesh {
     path: Option<PathAnswer>,
     /// `AgentServices`: the question out and the last answer.
     services: services::State,
+    /// The observation contract kept to (`contract`): no realm routes, services or path queries.
+    contract: Option<crate::contract::AgentContract>,
 }
 
 /// Everything the Lua functions, the walker and the realm pump share.
@@ -145,6 +151,7 @@ pub(crate) fn link(
             remote: Remote::new(),
             path: None,
             services: services::State::default(),
+            contract: None,
         })),
         tickets: Arc::new(AtomicU32::new(0)),
         ahead: Arc::new(AtomicU32::new(0)),
@@ -156,6 +163,17 @@ pub(crate) fn link(
 }
 
 impl Handles {
+    /// Keep to `contract` (`--agent-contract`), before the Lua functions are installed.
+    pub(crate) fn set_contract(&self, contract: Option<crate::contract::AgentContract>) {
+        if let Ok(mut mesh) = self.mesh.lock() {
+            mesh.contract = contract;
+        }
+    }
+
+    fn contract(&self) -> Option<crate::contract::AgentContract> {
+        self.mesh.lock().ok().and_then(|m| m.contract)
+    }
+
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
             + f64::from(self.ahead.load(Ordering::Relaxed)) / 1000.0
@@ -273,6 +291,9 @@ fn route_in(
         }
         Err(why) => why,
     };
+    if let Some(contract) = mesh.contract {
+        return Err(contract_no_navmesh(contract, why.as_deref()));
+    }
     if realm::choose(false, &mesh.remote.realm) != Source::Realm {
         return Err(mesh.remote.no_navmesh(why.as_deref()));
     }
@@ -299,6 +320,18 @@ fn route_in(
         now,
     );
     Ok(Plan::Asked)
+}
+
+/// Why there is no route under a contract: the realm is never asked, and the local mmaps are
+/// missing (`None`: no folder set) or do not cover the map.
+fn contract_no_navmesh(contract: crate::contract::AgentContract, local: Option<&str>) -> String {
+    let local = match local {
+        None => "no local navmesh is set (start the client with WOW_NAV_MMAPS=<server data>/mmaps)"
+            .to_string(),
+        Some(e) => format!("the local navmesh failed ({e}; check WOW_NAV_MMAPS)"),
+    };
+    let off = crate::contract::off(contract, crate::contract::REALM_ROUTES);
+    format!("{off}; {local}")
 }
 
 /// The route to `to` for a new walk or `AgentPath`; `any_height` as [`route_in`]'s.
@@ -450,6 +483,9 @@ fn apply(nav: &Handles, outcome: Outcome) {
     }
 }
 
+#[cfg(test)]
+#[path = "nav_contract_tests.rs"]
+mod contract_tests;
 #[cfg(test)]
 #[path = "nav_rig_tests.rs"]
 mod rig;

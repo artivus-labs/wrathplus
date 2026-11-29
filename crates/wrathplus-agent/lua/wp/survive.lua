@@ -523,7 +523,8 @@ function S.can_escape(a)
 end
 
 -- Where to run: `run_yards` off, away from the attackers and clear of every other hostile's
--- aggro, on a route the navmesh has (AgentPath) when it can say.
+-- aggro, on a route the navmesh has (AgentPath) when it can say (in contract mode it cannot:
+-- AgentPath is off, and any point clear of them will do).
 function S.escape_point(foes, list)
   local me = AgentPosition and AgentPosition()
   if not me then return nil end
@@ -559,8 +560,9 @@ function S.escape_point(foes, list)
       score = score + 20 * math.cos(turn)
     end
     if not best_score or score > best_score then
-      local route = AgentPath and AgentPath(p.x, p.y)
-      if not AgentPath or (route and route.complete and (route.length or 0) < S.run_yards * 2) then
+      local unsaid = not AgentPath or (AgentContract and AgentContract())
+      local route = not unsaid and AgentPath(p.x, p.y)
+      if unsaid or (route and route.complete and (route.length or 0) < S.run_yards * 2) then
         best, best_score = p, score
       end
     end
