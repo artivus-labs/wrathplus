@@ -16,7 +16,8 @@
 --   Quests.state       what it is doing; Quests.busy() for an intent's `until`.
 --   Quests.list()      the quest log: { { id, title, level, complete, objectives = { { text,
 --                      kind, done }, ... } }, ... } (kind: "monster", "item", "object", "event"
---                      ...), headers skipped (GetQuestLogTitle's 3.3.5 order is
+--                      ...), headers skipped, the quests under a collapsed header included and the
+--                      collapse left as it was (GetQuestLogTitle's 3.3.5 order is
 --                      title, level, tag, suggestedGroup, isHeader, ..., questID).
 --   Quests.where(id)   where a logged quest's objectives are and where it is handed in, from the
 --                      quest's map areas (what the world map shades, and its "?" for a finished
@@ -46,6 +47,21 @@ local Q = { reach = 30, accept_shared = true, announce = true, state = nil, log 
   skip_base = 120, skip_cap = 1800 }
 
 local job, npc, since, asked
+
+-- Every row of the quest log, headers included, as an index count. GetNumQuestLogEntries() counts
+-- the visible rows only; the quests under a collapsed header sit after them, where
+-- GetQuestLogTitle and the leaderboard verbs still answer (12340 0x5e0b80, as stock's watch frame
+-- reads a folded quest by its index), so read on until a row has no title. The second return,
+-- every quest, bounds the folded tail. The player's collapse is left as it was.
+local function rows()
+  local visible, quests = GetNumQuestLogEntries()
+  local n = (visible or 0) + (quests or 0)
+  for i = 1, n do
+    if GetQuestLogTitle(i) == nil then return i - 1 end
+  end
+  return n
+end
+
 -- This visit's quests, for the line in party chat when it ends.
 local visit = { accepted = {}, handed = {} }
 
@@ -69,7 +85,7 @@ function Q.text(id)
   if not (SelectQuestLogEntry and GetQuestLogQuestText) then return nil end
   local was = GetQuestLogSelection and GetQuestLogSelection()
   local text
-  for i = 1, GetNumQuestLogEntries() or 0 do
+  for i = 1, rows() do
     local _, _, _, _, header, _, _, _, quest = GetQuestLogTitle(i)
     if not header and quest == id then
       SelectQuestLogEntry(i)
@@ -157,7 +173,7 @@ function Q.hand_in() return start("reward") end
 
 function Q.list()
   local out = {}
-  for i = 1, GetNumQuestLogEntries() or 0 do
+  for i = 1, rows() do
     local title, level, _, _, header, _, complete, _, id = GetQuestLogTitle(i)
     if title and not header then
       local objectives = {}
