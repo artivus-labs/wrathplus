@@ -2,7 +2,8 @@
 // `.lua` path names a module, `grind/loop.lua` being `grind.loop`, read and written through the
 // control port's `/files`. The path refusals, the limits and the edit's refusals are wrath-mcp's
 // (mcp/src/workspace.ts at dbda5d27, MIT). A write or edit reloads a module that is loaded, as
-// theirs reloads the program; a delete leaves a loaded module loaded.
+// theirs reloads the program; a delete leaves a loaded module loaded. Mutations on one workspace
+// run one at a time, from the first read to the reload (`LuaFiles.#serial`).
 
 import { AgentError, type AgentClient } from "./client.ts";
 
@@ -71,6 +72,10 @@ export function reloadLua(module: string): string {
   return `if not (__wp_loaded and __wp_loaded[${name}] ~= nil) then return "not loaded" end AgentReload(${name}) return "reloaded"`;
 }
 
+/** One queue per workspace (the port that reaches it): every mutation, from its read to its
+ *  reload, runs alone, so neither a file's edit nor the files' total can race another. */
+const QUEUES = new WeakMap<object, Promise<unknown>>();
+
 export class LuaFiles {
   constructor(readonly port: Port) {}
 
@@ -103,14 +108,33 @@ export class LuaFiles {
     return offset === undefined && limit === undefined ? { ok: true, text } : lineRange(r.rel, text, offset, limit);
   }
 
-  async write(path: string, content: string): Promise<FileAnswer> {
+  /** Run `mutation` after every earlier one on this workspace; a failure frees the queue. */
+  #serial(mutation: () => Promise<FileAnswer>): Promise<FileAnswer> {
+    const run = (QUEUES.get(this.port) ?? Promise.resolve()).then(mutation);
+    QUEUES.set(this.port, run.catch(() => undefined));
+    return run;
+  }
+
+  write(path: string, content: string): Promise<FileAnswer> {
+    return this.#serial(() => this.#write(path, content));
+  }
+
+  edit(path: string, old: string, replacement: string, replaceAll: boolean): Promise<FileAnswer> {
+    return this.#serial(() => this.#edit(path, old, replacement, replaceAll));
+  }
+
+  delete(path: string): Promise<FileAnswer> {
+    return this.#serial(() => this.#delete(path));
+  }
+
+  async #write(path: string, content: string): Promise<FileAnswer> {
     const r = resolveLuaPath(path);
     if (!r.ok) return refused(r.error);
     const before = await this.#source(r.module);
     return this.#commit(r, content, `${before === undefined ? "created" : "wrote"} ${r.rel}`);
   }
 
-  async edit(path: string, old: string, replacement: string, replaceAll: boolean): Promise<FileAnswer> {
+  async #edit(path: string, old: string, replacement: string, replaceAll: boolean): Promise<FileAnswer> {
     const r = resolveLuaPath(path);
     if (!r.ok) return refused(r.error);
     const current = await this.#source(r.module);
@@ -134,7 +158,7 @@ export class LuaFiles {
     return this.#commit(r, next, `edited ${r.rel} (${n} replacement${n === 1 ? "" : "s"})`);
   }
 
-  async delete(path: string): Promise<FileAnswer> {
+  async #delete(path: string): Promise<FileAnswer> {
     const r = resolveLuaPath(path);
     if (!r.ok) return refused(r.error);
     try {

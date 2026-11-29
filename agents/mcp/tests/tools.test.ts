@@ -4,11 +4,11 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { AgentClient } from "../src/client.ts";
 import { configFromEnv } from "../src/index.ts";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Judge } from "../src/judge.ts";
 import { SampleStore, Sampler } from "../src/scorecard.ts";
-import { createServer, HELPERS, type Judging, MAX_WAIT_MS } from "../src/tools.ts";
+import { buildTools, createServer, HELPERS, type Judging, MAX_WAIT_MS } from "../src/tools.ts";
 import { FakePort, sample, scratch } from "./fixtures.ts";
 
 const TOKEN = "test-token-0123456789";
@@ -24,7 +24,10 @@ interface Seen {
 
 /** A stand-in control port: records each request; `reply` decides the answer. */
 let seen: Seen[] = [];
-let reply: (req: Seen) => Response = () => Response.json({});
+/** By default `/files` names a modules folder (the scratchpad checks its own against it), else `{}`. */
+const answerFiles = (req: Seen): Response =>
+  Response.json(req.path === "/files" ? { modules: [], folder: "/nowhere/Agent/scripts" } : {});
+let reply: (req: Seen) => Response | Promise<Response> = answerFiles;
 let port: ReturnType<typeof Bun.serve>;
 
 beforeAll(() => {
@@ -53,7 +56,7 @@ afterAll(() => port.stop(true));
 
 afterEach(() => {
   seen = [];
-  reply = () => Response.json({});
+  reply = answerFiles;
 });
 
 async function connect(baseUrl = port.url.href, token = TOKEN, longPoll = true, stateDir = scratch()): Promise<Client> {
@@ -90,6 +93,7 @@ describe("tools", () => {
       "edit_file",
       "delete_file",
       "list_files",
+      "read_scratchpad",
       "read_events",
       "client_status",
       "take_screenshot",
@@ -249,7 +253,7 @@ describe("tools", () => {
 
   test("every description opens with a sentence that stands alone inside 100 characters", async () => {
     const { tools } = await (await connect()).listTools();
-    expect(tools).toHaveLength(15);
+    expect(tools).toHaveLength(16);
     for (const tool of tools) {
       const opening = (tool.description ?? "").split(/(?<=\.)\s/)[0] ?? "";
       expect(opening.length, `${tool.name}: ${opening}`).toBeGreaterThan(30);
@@ -400,22 +404,65 @@ function modulesPort(files: Map<string, string>, loaded = new Set<string>(), fai
 }
 
 describe("file tools over Lua modules", () => {
-  test("the parity tools' extended schemas: their properties, required fields and strictness", async () => {
+  test("the parity tools' extended schemas: types, bounds, required fields and strictness", async () => {
     const { tools } = await (await connect()).listTools();
-    const schema = (name: string) => tools.find((t) => t.name === name)?.inputSchema as Record<string, unknown>;
-    const shape = (name: string) => {
-      const s = schema(name) as { properties: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
-      return { properties: Object.keys(s.properties), required: s.required ?? [], additionalProperties: s.additionalProperties };
+    // Descriptions aside, each served schema as a whole: upstream's, with our additions marked.
+    const bare = (name: string) =>
+      JSON.parse(JSON.stringify(tools.find((t) => t.name === name)?.inputSchema), (key, value) => (key === "description" ? undefined : value));
+    const strict = (properties: Record<string, unknown>, required?: string[]) => ({
+      type: "object",
+      properties,
+      ...(required ? { required } : {}),
+      additionalProperties: false,
+    });
+    const str = { type: "string" };
+    const flag = { type: "boolean" };
+    expect(bare("run_snippet")).toEqual(
+      strict({ code: str, language: { type: "string", enum: ["lua"] }, budget: { type: "integer", exclusiveMinimum: 0 } }, ["code"]),
+    );
+    expect(bare("state_summary")).toEqual(strict({}));
+    expect(bare("write_scratchpad")).toEqual(strict({ content: str }, ["content"]));
+    expect(bare("edit_scratchpad")).toEqual(strict({ old: str, new: str, replaceAll: flag }, ["old", "new"]));
+    expect(bare("read_file")).toEqual(
+      strict({ path: str, offset: { type: "integer", minimum: 1 }, limit: { type: "integer", minimum: 1 } }, ["path"]),
+    );
+    expect(bare("write_file")).toEqual(strict({ path: str, content: str }, ["path", "content"]));
+    expect(bare("edit_file")).toEqual(strict({ path: str, old: str, new: str, replaceAll: flag }, ["path", "old", "new"]));
+    expect(bare("delete_file")).toEqual(strict({ path: str }, ["path"]));
+  });
+
+  test("the parity tools' aliases, ignored keys and defaults are upstream's", () => {
+    const specs = buildTools(new AgentClient(port.url.href, TOKEN));
+    const spec = (name: string) => specs.find((t) => t.name === name)!;
+    const path = { file: "path", file_path: "path", filePath: "path" };
+    const edit = {
+      old_string: "old", oldString: "old", old_text: "old", search: "old",
+      new_string: "new", newString: "new", new_text: "new", replace: "new",
+      replace_all: "replaceAll", replaceall: "replaceAll",
     };
-    expect(shape("run_snippet")).toEqual({ properties: ["code", "language", "budget"], required: ["code"], additionalProperties: false });
-    expect((schema("run_snippet").properties as Record<string, { enum?: string[] }>).language?.enum).toEqual(["lua"]);
-    expect(shape("state_summary")).toEqual({ properties: [], required: [], additionalProperties: false });
-    expect(shape("write_scratchpad")).toEqual({ properties: ["content"], required: ["content"], additionalProperties: false });
-    expect(shape("edit_scratchpad")).toEqual({ properties: ["old", "new", "replaceAll"], required: ["old", "new"], additionalProperties: false });
-    expect(shape("read_file")).toEqual({ properties: ["path", "offset", "limit"], required: ["path"], additionalProperties: false });
-    expect(shape("write_file")).toEqual({ properties: ["path", "content"], required: ["path", "content"], additionalProperties: false });
-    expect(shape("edit_file")).toEqual({ properties: ["path", "old", "new", "replaceAll"], required: ["path", "old", "new"], additionalProperties: false });
-    expect(shape("delete_file")).toEqual({ properties: ["path"], required: ["path"], additionalProperties: false });
+    expect(spec("run_snippet").aliases).toEqual({ cmd: "code", snippet: "code", source: "code", script: "code", ts: "code" });
+    expect(spec("state_summary").aliases).toBeUndefined();
+    expect(spec("write_scratchpad").aliases).toEqual({ text: "content", markdown: "content" });
+    expect(spec("edit_scratchpad").aliases).toEqual(edit);
+    expect(spec("write_scratchpad").ignored).toEqual(["path", "file"]);
+    expect(spec("edit_scratchpad").ignored).toEqual(["path", "file"]);
+    expect(spec("read_file").aliases).toEqual({ ...path, start: "offset", from: "offset", line: "offset", lines: "limit", count: "limit" });
+    expect(spec("write_file").aliases).toEqual({ ...path, text: "content", code: "content" });
+    expect(spec("edit_file").aliases).toEqual({ ...path, ...edit });
+    expect(spec("delete_file").aliases).toEqual(path);
+    // Defaults, and the deterministic coercions: "false" is false, numeric strings are numbers.
+    const parse = (name: string, args: unknown) => spec(name).schema.safeParse(args);
+    expect(parse("run_snippet", { code: "1" }).data).toEqual({ code: "1", language: "lua" });
+    expect(parse("run_snippet", { code: "1", budget: "500" }).data).toEqual({ code: "1", language: "lua", budget: 500 });
+    expect(parse("run_snippet", { code: "" }).success).toBe(false);
+    expect(parse("run_snippet", { code: "1", budget: 0 }).success).toBe(false);
+    expect(parse("edit_scratchpad", { old: "a", new: "b" }).data).toEqual({ old: "a", new: "b", replaceAll: false });
+    expect(parse("edit_file", { path: "a.lua", old: "a", new: "b", replaceAll: "false" }).data).toMatchObject({ replaceAll: false });
+    expect(parse("edit_file", { path: "a.lua", old: "a", new: "b", replaceAll: 1 }).data).toMatchObject({ replaceAll: true });
+    expect(parse("read_file", { path: "a.lua", offset: "3", limit: 2 }).data).toEqual({ path: "a.lua", offset: 3, limit: 2 });
+    expect(parse("read_file", { path: "a.lua", offset: 0 }).success).toBe(false);
+    expect(parse("read_file", { path: "a.lua", limit: 1.5 }).success).toBe(false);
+    expect(parse("state_summary", { x: 1 }).success).toBe(false);
   });
 
   test("a .lua path is a module: grind/loop.lua is grind.loop; a write creates, then rewrites", async () => {
@@ -525,17 +572,88 @@ describe("file tools over Lua modules", () => {
   });
 });
 
+describe("file mutations on one workspace run one at a time", () => {
+  /** modulesPort with every module read held back a while, so unserialised mutations interleave. */
+  const slow = (files: Map<string, string>, ms = 15, loaded = new Set<string>()) => {
+    const port = modulesPort(files, loaded);
+    return async (req: Seen): Promise<Response> => {
+      if (req.method === "GET" && req.path.startsWith("/files/")) await Bun.sleep(ms);
+      return port(req);
+    };
+  };
+
+  test("concurrent edits of different text in one file keep both changes", async () => {
+    const files = new Map([["grind.loop", "alpha beta gamma"]]);
+    reply = slow(files);
+    const client = await connect();
+    const results = await Promise.all([
+      call("edit_file", { path: "grind/loop.lua", old: "alpha", new: "ALPHA" }, client),
+      call("edit_file", { path: "grind/loop.lua", old: "beta", new: "BETA" }, client),
+      call("edit_file", { path: "grind/loop.lua", old: "gamma", new: "GAMMA" }, client),
+    ]);
+    expect(results.map((r) => r.isError ?? false)).toEqual([false, false, false]);
+    expect(files.get("grind.loop")).toBe("ALPHA BETA GAMMA");
+  });
+
+  test("concurrent writes near the files' limit cannot jointly pass it", async () => {
+    // 1,030,000 bytes held: room for one more 10,000-char file, not two.
+    const files = new Map<string, string>();
+    for (let i = 0; i < 103; i++) files.set(`m${i}`, "z".repeat(10_000));
+    reply = slow(files, 1);
+    const client = await connect();
+    const results = await Promise.all([
+      call("write_file", { path: "a.lua", content: "a".repeat(10_000) }, client),
+      call("write_file", { path: "b.lua", content: "b".repeat(10_000) }, client),
+    ]);
+    expect(results.filter((r) => !r.isError)).toHaveLength(1);
+    expect(textOf(results.find((r) => r.isError)!)).toBe("your files would total 1050000 bytes, over their 1048576-byte limit. Nothing was written.");
+    const total = [...files.values()].reduce((n, s) => n + s.length, 0);
+    expect(total).toBe(1_040_000);
+  });
+
+  test("a failed mutation frees the queue: a port error, then a failed reload", async () => {
+    const files = new Map([["a", "x = 1"]]);
+    const port = modulesPort(files, new Set(["a"]));
+    let failPut = true;
+    let failLua = false;
+    reply = (req) => {
+      if (req.method === "PUT" && failPut) return Response.json({ error: "disk full" }, { status: 500 });
+      if (req.path === "/lua" && failLua) return Response.json({ ok: false, error: "syntax error", output: [] });
+      return port(req);
+    };
+    const client = await connect();
+    const broken = await call("edit_file", { path: "a.lua", old: "1", new: "2" }, client);
+    expect(broken.isError).toBe(true);
+    expect(textOf(broken)).toContain("HTTP 500: disk full");
+    failPut = false;
+    failLua = true;
+    const reloadFailed = await call("write_file", { path: "a.lua", content: "x = 3" }, client);
+    expect(reloadFailed.isError).toBe(true);
+    failLua = false;
+    const [edited, deleted] = await Promise.all([
+      call("edit_file", { path: "a.lua", old: "3", new: "4" }, client),
+      call("delete_file", { path: "a.lua" }, client),
+    ]);
+    expect(textOf(edited)).toStartWith("edited a.lua (1 replacement)");
+    expect(textOf(deleted)).toBe("deleted a.lua");
+    expect(files.size).toBe(0);
+  });
+});
+
 describe("the scratchpad", () => {
-  test("one pad per server's state folder, shared by every connection to it", async () => {
+  test("one pad per server's state folder, shared by every connection to it, read back with read_scratchpad", async () => {
     const dir = scratch();
     const a = await connect(port.url.href, TOKEN, true, dir);
     const b = await connect(port.url.href, TOKEN, true, dir);
+    expect(textOf(await call("read_scratchpad", {}, a))).toBe("The scratchpad is empty: write_scratchpad starts it.");
     expect(textOf(await call("write_scratchpad", { content: "# plan\n- grind\n" }, a))).toBe("written (15 chars)");
     expect(readFileSync(join(dir, "scratchpad.md"), "utf8")).toBe("# plan\n- grind\n");
     expect(textOf(await call("edit_scratchpad", { old: "grind", new: "quest" }, b))).toBe("edited (1 replacement; 15 chars, 2 lines)");
     expect(readFileSync(join(dir, "scratchpad.md"), "utf8")).toBe("# plan\n- quest\n");
-    // Its own state folder: no control-port call.
-    expect(seen).toEqual([]);
+    // A new connection (a new session) gets it back.
+    expect(textOf(await call("read_scratchpad", {}, await connect(port.url.href, TOKEN, true, dir)))).toBe("# plan\n- quest\n");
+    // The client is asked only where its modules folder is, once per server.
+    expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual(["GET /files", "GET /files", "GET /files"]);
   });
 
   test("without a configured folder it lives beside the modules folder", async () => {
@@ -551,13 +669,29 @@ describe("the scratchpad", () => {
     expect(statSync(join(home, "Agent", "mcp")).mode & 0o777).toBe(0o700);
   });
 
-  test("their refusals, word for word, and their aliases and ignored keys", async () => {
+  test("a configured folder inside the modules folder is refused, as the default would be", async () => {
+    const home = scratch();
+    const modules = join(home, "Agent", "scripts");
+    reply = () => Response.json({ modules: [], folder: modules });
+    const client = await connect(port.url.href, TOKEN, true, join(modules, "pad"));
+    for (const [name, args] of [["write_scratchpad", { content: "x" }], ["read_scratchpad", {}]] as const) {
+      const result = await call(name, args, client);
+      expect(result.isError, name).toBe(true);
+      expect(textOf(result), name).toContain("is inside the agent's modules folder");
+      expect(textOf(result), name).toContain("WRATHPLUS_MCP_STATE_DIR");
+    }
+    expect(existsSync(join(modules, "pad"))).toBe(false);
+  });
+
+  test("their refusals, word for word but the one that would be false here, and their aliases and ignored keys", async () => {
     const client = await connect();
     expect(textOf(await call("write_scratchpad", { markdown: "a a b", path: "notes.md" }, client))).toBe("written (5 chars)");
     const refusals = [
       [{ old: "", new: "x" }, "edit_scratchpad: old was empty. There is nothing to match — use write_scratchpad to start a pad, then edit it."],
       [{ old: "a", new: "a" }, "edit_scratchpad: old and new are the same text, so this edit would change nothing."],
-      [{ old: "zz", new: "x" }, "edit_scratchpad: old was not found in the scratchpad; copy the text exactly, whitespace included. The scratchpad as last written is in this turn's context."],
+      // Theirs ends "The scratchpad as last written is in this turn's context.", which their harness
+      // makes true and ours does not.
+      [{ old: "zz", new: "x" }, "edit_scratchpad: old was not found in the scratchpad; copy the text exactly, whitespace included. read_scratchpad shows the scratchpad as it is now."],
       [{ old: "a", new: "x" }, "edit_scratchpad: old matches 2 places; include more surrounding text or set replaceAll."],
       [{ old: "b", new: "y".repeat(32_000) }, "edit_scratchpad refused: the scratchpad would be 32004 chars, over its 32000-char cap. Nothing was saved. Condense the scratchpad, then try again."],
     ] as const;
@@ -679,7 +813,7 @@ describe("judging tools", () => {
   test("adds character_scorecard, propose_file and judge_ledger, each opening with a short sentence", async () => {
     const { tools } = await (await judged(judging)).listTools();
     expect(tools.map((t) => t.name).slice(-3)).toEqual(["character_scorecard", "propose_file", "judge_ledger"]);
-    expect(tools).toHaveLength(18);
+    expect(tools).toHaveLength(19);
     for (const tool of tools) {
       const opening = (tool.description ?? "").split(/(?<=\.)\s/)[0] ?? "";
       expect(opening.length, `${tool.name}: ${opening}`).toBeLessThanOrEqual(100);

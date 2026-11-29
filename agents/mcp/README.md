@@ -28,6 +28,7 @@ Ours:
 | Tool | Port route | Returns |
 |---|---|---|
 | `list_files()` | `GET /files` | your `.lua` files, one path per line |
+| `read_scratchpad()` | (none) | the scratchpad as it is now |
 | `read_events(since?, names?, exclude?, wait_ms?, limit?)` | `GET /events` | `{events, next, missed}`; pass `next` as the next `since` |
 | `client_status()` | `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav, contract}` (`nav`: where walking routes come from; `contract`: the contract the client keeps to) |
 | `take_screenshot(scale?)` | `GET /screenshot?scale=S` | PNG image content, scale 0.5 by default, and its frame as text (the `X-Agent-Frame` header): `{frame, width, height, camera, player}` |
@@ -41,7 +42,6 @@ Ours:
 Lua runs in the UI's VM against the stock WoW 3.3.5a API. With the port open, the movement
 functions (`MoveForwardStart`, `TurnLeftStart`, ...) work from any Lua. HTTP failures (401, 504,
 ...) and unreachable ports come back as MCP tool errors carrying the port's error text.
-
 **Files.** Your files are the agent's Lua modules, kept in the client's `Agent/scripts` folder
 across reloads and restarts. A path ends in `.lua`, its folders and name being letters, digits
 and `_`: `grind/loop.lua` is module `grind.loop`, for `require("grind.loop")`, and `autoexec.lua`
@@ -49,13 +49,20 @@ runs whenever the client enters the world. A path that names no module (`..`, an
 `grind.loop.lua`, a `.ts` file) is refused before the port is asked. A file holds at most 32,000
 characters and all of them 1 MiB, as wrath-mcp's workspace files; a write past either is refused.
 A write or edit to a module that is loaded reloads it (`AgentReload`) and says so, or says that the
-reload failed and the module is no longer loaded. Two modules are built in: `wp.engine`, a
-Playerbots-style decision engine, and `wp.values`, client-visible world state.
+reload failed and the module is no longer loaded. Writes, edits and deletes on one client run one
+at a time, each from its first read to its reload, so two edits to a file both land and two writes
+cannot pass the 1 MiB together; a failed one frees the next. (The judge's own swaps during a trial
+write through the port directly; a hand change mid-trial ends the trial, as before.) Two modules
+are built in: `wp.engine`, a Playerbots-style decision engine, and `wp.values`, client-visible
+world state.
 
 **The scratchpad** is one markdown file, `scratchpad.md` in the server's state folder (mode
 0700), shared by everything the server serves, as wrath-mcp keeps one per client and not one per
-character. Its cap, refusals and aliases are wrath-mcp's word for word; `path` and `file` are
-ignored. It needs no client.
+character. Its cap, refusals and aliases are wrath-mcp's; `path` and `file` are ignored. Their
+harness shows the pad in every turn's context and ours does not, so `read_scratchpad` (ours)
+returns it, and the one refusal that says "in this turn's context" names `read_scratchpad`
+instead. The state folder, configured or not, may not lie inside the modules folder: the first
+scratchpad call asks the client where that is (`GET /files`).
 
 `read_events` is built for a language model's context. Without `since` a read starts from now (it
 returns only the cursor, or what arrives during `wait_ms`); `since: 0` asks for the whole retained

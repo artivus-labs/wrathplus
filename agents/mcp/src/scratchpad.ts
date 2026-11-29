@@ -1,7 +1,8 @@
 // The scratchpad: one markdown file in the server's state folder, shared by everything this server
 // serves (wrath-mcp keeps one per client, not one per character). Its cap, refusals and texts are
 // wrath-mcp's (mcp/src/scratchpad.ts and mcp/src/tools.ts at dbda5d27, MIT): the cap refuses and
-// never cuts, and an edit refuses an absent or ambiguous `old` rather than guess.
+// never cuts, and an edit refuses an absent or ambiguous `old` rather than guess. One sentence
+// differs (NOT_FOUND): their harness shows the pad in every turn, and ours has read_scratchpad.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -18,7 +19,9 @@ export function overCapText(op: string, chars: number): string {
 }
 
 const NOT_FOUND =
-  "edit_scratchpad: old was not found in the scratchpad; copy the text exactly, whitespace included. The scratchpad as last written is in this turn's context.";
+  // Theirs ends "The scratchpad as last written is in this turn's context.": their harness puts it
+  // there, and nothing puts it in ours, so ours names read_scratchpad, our extra.
+  "edit_scratchpad: old was not found in the scratchpad; copy the text exactly, whitespace included. read_scratchpad shows the scratchpad as it is now.";
 
 /** Why an edit was refused, in wrath-mcp's words. */
 export const EDIT_REFUSALS: Record<"empty_old" | "identical" | "not_found" | "ambiguous", (matches: number) => string> = {

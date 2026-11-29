@@ -319,8 +319,9 @@ spot without asking `AgentPath`.
 [`agents/mcp`](../agents/mcp/README.md) wraps the port as MCP tools under
 [wrath-mcp](https://github.com/Shard/wrath-mcp)'s names
 ([WRATH-MCP-PARITY.md](WRATH-MCP-PARITY.md)): `run_snippet` (Lua), `state_summary`, the
-scratchpad (`write_scratchpad`, `edit_scratchpad`), your Lua modules as files (`list_files`,
-`read_file`, `write_file`, `edit_file`, `delete_file`), `read_events`, `client_status`,
+scratchpad (`write_scratchpad`, `edit_scratchpad`, and our `read_scratchpad`), your Lua modules
+as files (`list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`), `read_events`,
+`client_status`,
 `take_screenshot`, `world_point`, `search_lua` and `read_lua_doc`, for Claude Code or any MCP
 client, plus a scorecard and a judge of the agent's own module changes (`character_scorecard`,
 `propose_file`, `judge_ledger`; see its README). It needs

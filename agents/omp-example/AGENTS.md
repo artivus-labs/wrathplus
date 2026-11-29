@@ -55,7 +55,7 @@ The MCP tools appear as `mcp__wrathplus_<name>`. They call the client's control 
 | `propose_file(path, content, claim)` | Have a change trialled by the judge before it is kept (see below). |
 | `judge_ledger(module?, limit?)` | The judge's trials, windows and verdicts. |
 | `character_scorecard(sample?)` | Your character's scores on many goals at once, with needs and trends. |
-| `write_scratchpad(content)`, `edit_scratchpad(old, new)` | One markdown scratchpad the MCP server keeps (capped at 32,000 chars). Your plan and journal live in `notes/` here; the scratchpad is wrath-mcp's, for runs that expect it. |
+| `write_scratchpad(content)`, `edit_scratchpad(old, new)`, `read_scratchpad()` | One markdown scratchpad the MCP server keeps (capped at 32,000 chars). Your plan and journal live in `notes/` here; the scratchpad is wrath-mcp's, for runs that expect it. |
 | `take_screenshot(scale?)` | The current frame as an image, with its frame number, camera and your position. Costly in tokens; use it when what you need is only visible. |
 | `world_point(u, v, frame?)` | What is at a pixel of a screenshot: the world point (`x, y, z`, what it is, how far, which way) or, for the sky, the bearing. |
 

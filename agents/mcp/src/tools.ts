@@ -104,6 +104,11 @@ const DELETE_FILE_DESCRIPTION =
 const WRITE_SCRATCHPAD_DESCRIPTION =
   "Replace the entire scratchpad with new markdown. Keep it current: plan, progress, durable facts. It survives restarts; conversation history does not.";
 
+// Ours: wrath-mcp's harness shows the pad in every turn's context, and nothing shows it in ours.
+const READ_SCRATCHPAD_DESCRIPTION =
+  "Return the scratchpad as it is now, the markdown write_scratchpad and edit_scratchpad keep. " +
+  "Read it when a session starts and before an edit whose text you do not have in front of you.";
+
 const EDIT_SCRATCHPAD_DESCRIPTION =
   "Change part of the scratchpad in place: replace the exact text `old` with `new`. " +
   "Use this for ordinary upkeep — striking a done item, correcting a coordinate, adding a line under a heading — " +
@@ -210,13 +215,11 @@ export function buildTools(client: AgentClient, options: ToolOptions = {}): Tool
   let pad: Scratchpad | undefined;
   const scratchpad = async (): Promise<Scratchpad> => {
     if (pad) return pad;
-    let dir = options.stateDir?.trim();
-    if (!dir) {
-      const listing = (await client.modules()) as { folder?: unknown };
-      if (typeof listing.folder !== "string") throw new Error("GET /files named no modules folder, so there is no state folder (set WRATHPLUS_MCP_STATE_DIR)");
-      dir = stateDir(listing.folder);
-    }
-    pad = new Scratchpad(join(dir, "scratchpad.md"));
+    // The folder, configured or not, is checked against the modules folder, where a module path
+    // could reach it: the client says where that is, once.
+    const listing = (await client.modules()) as { folder?: unknown };
+    if (typeof listing.folder !== "string") throw new Error("GET /files named no modules folder, so the state folder cannot be checked");
+    pad = new Scratchpad(join(stateDir(listing.folder, options.stateDir), "scratchpad.md"));
     return pad;
   };
 
@@ -382,6 +385,18 @@ export function buildTools(client: AgentClient, options: ToolOptions = {}): Tool
         guarded(async () => {
           const paths = await files.list();
           return textResult(paths.length ? paths.join("\n") : "You have no files yet.");
+        }),
+    },
+    {
+      name: "read_scratchpad",
+      title: "Read the scratchpad",
+      description: READ_SCRATCHPAD_DESCRIPTION,
+      ...declared({}),
+      annotations: { readOnlyHint: true },
+      run: () =>
+        guarded(async () => {
+          const text = (await scratchpad()).read();
+          return textResult(text.length ? text : "The scratchpad is empty: write_scratchpad starts it.");
         }),
     },
     {
