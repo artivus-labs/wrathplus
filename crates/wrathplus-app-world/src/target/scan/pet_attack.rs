@@ -11,8 +11,9 @@ impl AttackPick<'_, '_> {
     /// `>= 4`), runs `TargetNearestEnemy` (`0x72c136`), and any other is selected (`0x72c183`).
     /// `target` becomes the selection (`0x72c13e`), which must resolve (`0x72c1c3`) to a unit the
     /// pet may attack now (`0x729a70`): alive or feigning (`0x729b0b`), then `CanAttack 0x729740`
-    /// with the pet as `this`. Not built: the range rung (`0x72c1c9`), on unit state not traced,
-    /// and `0x514050`'s vehicle-seat leg (`0x715df0`).
+    /// with the pet as `this`. Not built: the range rung (`0x72c1c9`) and `0x729a70`'s own actor
+    /// rungs (`0x729a77`-`0x729b00`), on unit state not traced, and `0x514050`'s vehicle-seat leg
+    /// (`0x715df0`).
     pub fn pet_target(
         &mut self,
         pet: &ObjectStore,
