@@ -262,9 +262,8 @@ pub(super) fn feed_actions(
                 (icon, casts, consumable)
             }
             ACTION_KIND_ITEM => {
-                let template = items.template(action, 0, &commands).cloned();
+                let template = items.template(action, 0, &commands);
                 let texture = template
-                    .as_ref()
                     .and_then(|t| icons.as_ref()?.catalog.get(t.display_info_id)?.icon.clone())
                     .unwrap_or_else(|| MISSING_ITEM_ICON.to_string());
                 let count = store

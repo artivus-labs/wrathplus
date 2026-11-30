@@ -119,7 +119,10 @@ pub struct MacroRecords {
     pub(crate) items_moved: bool,
     /// The host resolves a macro slot's face from the record and fires its
     /// `ACTIONBAR_SLOT_CHANGED` once the face is pushed, which [`refresh_slots`] then leaves to it:
-    /// a handler run here would read the face of the record before.
+    /// a handler run here would read the face of the record before. Labelled: so a setter's
+    /// event waits for the host's next push, where `0x5aa920` fires inside the call, and the host
+    /// fires on any spell, item or target move, where the item push's walk keys on the pushed
+    /// item (`0x5aa63f`).
     pub(crate) hosted: bool,
 }
 
