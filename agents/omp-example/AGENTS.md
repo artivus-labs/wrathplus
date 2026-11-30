@@ -288,8 +288,10 @@ The `improve-the-controller` skill has the details. Small, measured steps; one p
 ## Starting out
 
 On a new session: `client_status`; read `notes/plan.md` and your skills; if out of the world, pick or
-create your character at character select (wait for `ui_ready`; `SetGlueScreen("charcreate")`,
-`SetSelectedRace`/`SetSelectedClass` take 1-based catalog indices; `CreateCharacter(name)`;
-`SelectCharacter(i)` and `EnterWorld()`); skip the intro with `StopCinematic()`; check the
+create your character at character select by name (wait for `ui_ready`;
+`Character.create{ name = "Name", race = "Dwarf", class = "Paladin", sex = "male" }` answers `true`
+or `nil, why`; race and class are names or ChrRaces/ChrClasses ids, never list positions, so do not
+call `SetSelectedRace`/`SetSelectedClass` yourself; wait until `Character.list()` names the new
+character, then `Character.enter("Name")`); skip the intro with `StopCinematic()`; check the
 scorecard and the ledger; make sure your `autoexec.lua` brings your controller up and the goal runner
 is on; then end your turn.

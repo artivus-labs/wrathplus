@@ -5,7 +5,8 @@
 //! door: `require(name)` reads `<scripts>/<name with dots as slashes>.lua`, or a built-in module,
 //! and nothing else. Built-ins preloaded as globals (each described in `BUILT_IN`): `Agent`,
 //! `Revive`, `Upkeep`, `Survive`, `Rotation`, `Combat`, `Move`, `Quests`, `Avoid`, `Goals`,
-//! `Notice`, `Services`, `Taxi`, `Professions`; `wp.engine` and `wp.values` load on `require`.
+//! `Notice`, `Services`, `Taxi`, `Professions`, `Character`; `wp.engine` and `wp.values` load on
+//! `require`.
 //! `AgentReload(name)` loads a module again; `AgentModules()` lists the agent's files; an
 //! `autoexec.lua` runs in every new in-game VM.
 
@@ -56,6 +57,9 @@ const BUILT_IN: &[(&str, Option<&str>, &str)] = &[
     wp!("taxi", "Taxi"),
     // Cooking and First Aid learnt, made and used; it teaches `Goals` facts and actions.
     wp!("professions", "Professions"),
+    // Character select by name: the races and classes with their ids, creating a character
+    // (`Character.create{ name, race, class, sex }`) and entering the world as one.
+    wp!("character", "Character"),
 ];
 
 /// The built-in modules: name, global, source (for `search`).
@@ -189,6 +193,9 @@ mod ask_tests;
 #[cfg(test)]
 #[path = "avoid_tests.rs"]
 mod avoid_tests;
+#[cfg(test)]
+#[path = "character_tests.rs"]
+mod character_tests;
 #[cfg(test)]
 #[path = "combat_tests.rs"]
 mod combat_tests;

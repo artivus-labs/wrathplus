@@ -187,12 +187,13 @@ lua() { port /lua --data-binary "$1"; }
 
 lua 'return GetNumCharacters()'                      # {"ok":true,"output":[],"values":[0]}
 
-# Create one (1-based catalog indices: 1 = Human, 1 = Warrior, not race/class IDs):
-lua 'SetGlueScreen("charcreate") return true'
-lua 'SetSelectedRace(1) SetSelectedClass(1) CreateCharacter("Mybot") return true'
+# Create one by name (a number is the ChrRaces/ChrClasses id, never a list position);
+# true, or nil and why. Then wait for /status to say CharSelect again with the new character:
+lua 'return Character.create{ name = "Mybot", race = "Dwarf", class = "Paladin", sex = "male" }'
+lua 'return Character.list()'
 
-# Enter the world as character 1, then wait for /status to say in_world with a player:
-lua 'SelectCharacter(1) EnterWorld() return true'
+# Enter the world as it, then wait for /status to say in_world with a player:
+lua 'return Character.enter("Mybot")'
 lua 'StopCinematic() return true'                    # a new character starts in its intro
 ```
 
@@ -360,16 +361,19 @@ this is the order to use them in.
 1. **Connect.** Whoever starts the client hands the agent the MCP server, configured as above.
    Call `client_status` first: if it errors, the client is not running or the token is wrong.
 2. **Character select.** Wait until `client_status` says `ui_ready: true` (and `state: "CharSelect"`)
-   before any glue call: `GetNumCharacters()`, `GetCharacterInfo(i)`, `SelectCharacter(i)`.
-3. **Make a character**, in separate `run_snippet` calls a moment apart: first
-   `SetGlueScreen("charcreate")`, then inspect `GetAvailableRaces()` and
-   `GetAvailableClasses()`. `SetSelectedRace(r)` and `SetSelectedClass(c)` take **1-based
-   catalog indices, not race/class IDs**. The race order is Human, Dwarf, Night Elf, Gnome,
-   Draenei, Orc, Undead, Tauren, Troll, Blood Elf. The class order is Warrior, Paladin, Hunter,
-   Rogue, Priest, Death Knight, Shaman, Mage, Warlock, Druid; check availability for the selected
-   race (Death Knight also requires a level-55 character). Set the two indices, confirm with
-   `GetSelectedRace()` and `GetSelectedClass()`, then call `CreateCharacter("Name")`.
-   Check with `GetNumCharacters()`, then `SelectCharacter(i) EnterWorld()`.
+   before any glue call. `Character.list()` lists the account's characters on the realm.
+3. **Make a character** by name with `Character.create{ name = "Name", race = "Dwarf",
+   class = "Paladin", sex = "female" }` (`sex` optional). Race and class are names ("Night Elf",
+   "night elf", "NightElf", "Undead"/"Scourge") or numbers that mean the ChrRaces/ChrClasses id
+   (race 3 is the Dwarf, class 11 the Druid), never a list position. It answers `true`, or `nil`
+   and why: an unknown name (with the valid ones), a pair the race cannot be (with the classes it
+   can be; Death Knight also needs a level-55 character), or a selection that did not take.
+   `Character.races()` and `Character.classes(race)` list the choices with their ids. Do not use
+   the raw stock setters: `SetSelectedRace(i)` takes the race's place in the create list (3 is the
+   Night Elf, not the Dwarf), `SetSelectedClass(i)` the ChrClasses row, and a class the race cannot
+   be is refused silently. The realm's answer comes later: the client returns to `CharSelect`
+   with the character in `Character.list()`, or stays on `CharCreate` and fires
+   `UPDATE_STATUS_DIALOG` with the reason (name taken, ...). Then `Character.enter("Name")`.
 4. **Entering the world.** `client_status` says `in_world: true` with `player: null` for about a second,
    until the character's record arrives; act once `player` is there.
 5. **The intro.** A new character's intro cinematic starts a few seconds after it enters:
