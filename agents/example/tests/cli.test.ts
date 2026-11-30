@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { lastSaid, sessionLines } from "../src/dashboard.ts";
 import { claudeEnv, envFile, loadEnv, parseEnv, tokenFile } from "../src/env.ts";
 import { NO_FAST_TIER, SYSTEM_PROMPT, systemPrompt } from "../src/prompt.ts";
-import { accountFor, exitReason, findAgent, needsRestart, stuckReason } from "../src/manager.ts";
+import { addAgent, exitReason, findAgent, loadAgents, needsRestart, removeAgent, stuckReason } from "../src/manager.ts";
 
 test("agents/.env: KEY=value lines, comments and quotes; the shell wins", () => {
   expect(parseEnv("# keys\nTYPESAFE_API_KEY=abc\nexport A='q r'\nB=\"x\"\nnot a line\n=nokey\n")).toEqual({
@@ -27,11 +27,29 @@ test("the planner uses the Claude Code login unless an agent key is chosen", () 
   expect(claudeEnv({ ...shell, WRATHPLUS_ANTHROPIC_API_KEY: "" })).toEqual({ PATH: "/bin" });
 });
 
-test("agent accounts are named as the Manager names them, and found by name or account", () => {
-  expect(accountFor("Scout")).toBe("AGENTSCOUT");
-  expect(accountFor("night owl 2!")).toBe("AGENTNIGHTOWL2");
-  expect(accountFor("a very long agent name")).toHaveLength(16);
-  expect(() => accountFor("!!")).toThrow("letters or digits");
+test("agents are made and removed by the launcher's CLI, never here", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "wp-cli-"));
+  const home = join(repo, "wrathplus-config");
+  const log = join(repo, "calls.jsonl");
+  process.env.FAKE_MANAGER_LOG = log;
+  const fake = [process.execPath, join(import.meta.dir, "fake-manager.ts")];
+  const agent = await addAgent(home, "Scout", undefined, fake);
+  expect(agent).toEqual({ name: "Scout", account: "AGENTSCOUT", port: 17950 });
+  expect((await addAgent(home, "Owl", 18001, fake)).port).toBe(18001);
+  await expect(addAgent(home, "scout", undefined, fake)).rejects.toThrow("already uses the account");
+  await removeAgent(home, "AGENTOWL", true, fake);
+  expect(loadAgents(home).map((a) => a.account)).toEqual(["AGENTSCOUT"]);
+  const calls = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+  expect(calls[0]).toEqual(["agents", "add", "Scout", "--repo", repo]);
+  expect(calls[1]).toEqual(["agents", "add", "Owl", "--port", "18001", "--repo", repo]);
+  expect(calls.at(-1)).toEqual(["agents", "remove", "AGENTOWL", "--delete-files", "--repo", repo]);
+  // The CLI only ever runs against a launcher state home.
+  await expect(addAgent(join(repo, "elsewhere"), "X", undefined, fake)).rejects.toThrow("wrathplus-config");
+  delete process.env.FAKE_MANAGER_LOG;
+  rmSync(repo, { recursive: true, force: true });
+});
+
+test("agents are found by name or account", () => {
   const agents = [{ name: "One", account: "AGENTONE", port: 17950 }];
   expect(findAgent(agents, "one")?.port).toBe(17950);
   expect(findAgent(agents, "agentone")?.name).toBe("One");

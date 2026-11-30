@@ -297,6 +297,11 @@ fn main() -> iced::Result {
         println!("{}", cli::HELP);
         return Ok(());
     }
+    if let Some(args) = options.agents {
+        let (status, output) = agents::command::run(&options.config, &args);
+        println!("{output}");
+        std::process::exit(status);
+    }
     if options.use_existing {
         if let Err(error) = setup::save_config(&options.config, &options.config.state_path()) {
             eprintln!("Existing build setup failed: {error}");

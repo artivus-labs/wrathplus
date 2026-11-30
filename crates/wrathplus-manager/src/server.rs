@@ -28,6 +28,8 @@ mod ui;
 mod worker;
 
 use crate::{Manager, Message};
+#[cfg(test)]
+pub(crate) use account::create_with as create_account_with;
 pub(crate) use account::{create as create_account, local as local_account, Created, LOCAL_REALM};
 pub(crate) use data_prep::Navmesh;
 pub(crate) use environment::Environment;

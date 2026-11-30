@@ -84,7 +84,9 @@ test("the app's files are served, its routes fall back to index.html, and nothin
   expect(await (await fetch(`${base}/agents/AGENTUP`)).text()).toContain("<title>console</title>");
   expect((await fetch(`${base}/assets/missing.js`)).status).toBe(404);
   expect(staticFile(dist, "/%2e%2e/secret")).toBeNull();
-  expect((await fetch(`${base}/api/agents`, { method: "POST" })).status).toBe(405);
+  // Changes need the console's own page (tests/console-api.test.ts); nothing else is writable.
+  expect((await fetch(`${base}/api/agents`, { method: "POST" })).status).toBe(403);
+  expect((await fetch(`${base}/api/elsewhere`, { method: "POST" })).status).toBe(405);
 });
 
 test("the state an agent shows: no client, not answering, not in the world, dead, fighting, playing", () => {

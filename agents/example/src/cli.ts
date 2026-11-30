@@ -9,11 +9,13 @@
 //   bun run agent note <name> <text...> an outside note for the agent while it runs
 //   bun run agent dashboard [--port 17900]
 //
-// Agents (each its own realm account, control port and token) are the Manager's: made here with
-// `add` or on its Agents page. Keys come from agents/.env (see agents/.env.example).
+// Agents (each its own realm account, control port and token) are the Manager's: made on its Agents
+// page, in the console, or with `add` (all three through `wrathplus-manager agents`). An agent's
+// agent.json (the console's settings) gives `run` its default model and goal. Keys come from agents/.env (see agents/.env.example).
 
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { readConfig } from "./agent-config.ts";
 import { ensureBuilt, serveDashboard } from "./dashboard.ts";
 import { claudeAuth, envFile, loadEnv } from "./env.ts";
 import { runAgent, type Config } from "./index.ts";
@@ -22,8 +24,8 @@ import {
   agentDir,
   answering,
   clearRunning,
+  addAgent,
   clientBinary,
-  createAgent,
   findAgent,
   loadAgents,
   markRunning,
@@ -84,7 +86,10 @@ async function run(argv: string[]): Promise<void> {
   if (!agent) throw new Error(`No agent "${name}": bun run agent add <name> (bun run agent list).`);
   if (runningOf(home, agent)) throw new Error(`${agent.name} is already being driven by another example agent.`);
   const token = tokenOf(home, agent);
-  const model = MODELS[values.model ?? ""] ?? values.model ?? process.env.WRATHPLUS_AGENT_MODEL ?? MODELS.haiku!;
+  // The agent's saved settings (agent.json, edited in the console) are the defaults; flags win.
+  const saved = readConfig(home, agent.account)?.harness;
+  const own = saved?.kind === "example" ? saved : undefined;
+  const model = MODELS[values.model ?? ""] ?? values.model ?? own?.model ?? process.env.WRATHPLUS_AGENT_MODEL ?? MODELS.haiku!;
 
   // Its client: the one already running (started from the Manager), or a new one that stops with us.
   let client = (await answering(agent, token)) ? undefined : startClient(home, agent, values.character);
@@ -141,7 +146,7 @@ async function run(argv: string[]): Promise<void> {
   const config: Config = {
     url: urlOf(agent),
     token,
-    goal: goalWords.join(" ").trim() || DEFAULT_GOAL,
+    goal: goalWords.join(" ").trim() || own?.goal?.trim() || DEFAULT_GOAL,
     model,
     checkInSeconds: Number(process.env.WRATHPLUS_AGENT_CHECKIN_SECONDS ?? 0),
   };
@@ -173,7 +178,8 @@ async function main(): Promise<void> {
   switch (command) {
     case "add": {
       if (!rest[0]) throw new Error(usage());
-      const agent = await createAgent(stateHome(), rest.join(" "));
+      // The launcher's CLI makes the account and keeps the secrets (`wrathplus-manager agents add`).
+      const agent = await addAgent(stateHome(), rest.join(" "));
       console.log(`Added ${agent.name}: account ${agent.account}, control port ${agent.port}. It has no character yet;\n` +
         `give it one with --character on the first run, or let it make one at character select.`);
       return;

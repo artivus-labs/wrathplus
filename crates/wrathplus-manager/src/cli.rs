@@ -12,6 +12,8 @@ pub(crate) struct Options {
     pub use_existing: bool,
     /// A first-install server task to run without the GUI.
     pub server_task: Option<(SetupTask, Navmesh)>,
+    /// `agents ...`: the Agents page's operations without the window (`agents::command`).
+    pub agents: Option<Vec<String>>,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -34,7 +36,22 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, S
         doctor: false,
         use_existing: false,
         server_task: None,
+        agents: None,
     };
+    if args.first().map(String::as_str) == Some("agents") {
+        // Everything after `agents` is the subcommand's, except `--repo` (read above).
+        let mut rest = Vec::new();
+        let mut words = args.into_iter().skip(1);
+        while let Some(word) = words.next() {
+            if word == "--repo" {
+                words.next();
+            } else {
+                rest.push(word);
+            }
+        }
+        options.agents = Some(rest);
+        return Ok(options);
+    }
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -93,7 +110,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, S
     Ok(options)
 }
 
-pub(crate) const HELP: &str = "WrathPlus Manager\n\nWithout --setup, opens the graphical client setup and launcher.\n\n  --setup             Validate assets and build the game, then exit; never launches\n  --use-existing      Validate assets and save settings for a detected build; no launch\n  --doctor            Check build prerequisites without compiling or launching\n  --validate          Read-only asset validation, then exit; no build or launch\n  --repo PATH         WrathPlus checkout (defaults to current directory)\n  --data PATH         Your legally obtained 3.3.5a/build 12340 Data folder\n  --locale LOCALE     Asset locale (default enUS)\n  --server HOST:PORT  Authentication server (default 127.0.0.1:3724)\n  --target-dir PATH   Cargo and managed binary directory (default CARGO_TARGET_DIR or repo/target)\n\nLocal server setup (the Server page's steps, without the window):\n  --get-server-source    Download the pinned AzerothCore + Playerbots source and select it\n  --prepare-server-data  Extract dbc, maps and vmaps from the --data client and select them\n  --make-navmesh [MAP[,X,Y]]  Make navigation meshes (whole world, one map or one tile)\n\nNo game files are supplied or downloaded. Managed local server setup is available in the GUI Server page.";
+pub(crate) const HELP: &str = "WrathPlus Manager\n\nWithout --setup, opens the graphical client setup and launcher.\n\n  --setup             Validate assets and build the game, then exit; never launches\n  --use-existing      Validate assets and save settings for a detected build; no launch\n  --doctor            Check build prerequisites without compiling or launching\n  --validate          Read-only asset validation, then exit; no build or launch\n  --repo PATH         WrathPlus checkout (defaults to current directory)\n  --data PATH         Your legally obtained 3.3.5a/build 12340 Data folder\n  --locale LOCALE     Asset locale (default enUS)\n  --server HOST:PORT  Authentication server (default 127.0.0.1:3724)\n  --target-dir PATH   Cargo and managed binary directory (default CARGO_TARGET_DIR or repo/target)\n\nLocal server setup (the Server page's steps, without the window):\n  --get-server-source    Download the pinned AzerothCore + Playerbots source and select it\n  --prepare-server-data  Extract dbc, maps and vmaps from the --data client and select them\n  --make-navmesh [MAP[,X,Y]]  Make navigation meshes (whole world, one map or one tile)\n\nAgents (one JSON document on stdout, for the agent console and agents/):\n  agents list | add <name> [--port N] | remove <name> [--delete-files]\n\nNo game files are supplied or downloaded. Managed local server setup is available in the GUI Server page.";
 
 #[cfg(test)]
 mod tests {
@@ -149,6 +166,29 @@ mod tests {
         );
         assert!(task(&["--make-navmesh", "x"]).is_err());
         assert!(task(&["--prepare-server-data", "--setup"]).is_err());
+    }
+
+    #[test]
+    fn the_agents_subcommand_takes_the_rest_of_the_line() {
+        let options = parse(
+            [
+                "agents",
+                "add",
+                "Scout",
+                "--repo",
+                "/checkout",
+                "--port",
+                "18001",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(options.config.repo, PathBuf::from("/checkout"));
+        assert_eq!(
+            options.agents.unwrap(),
+            ["add", "Scout", "--port", "18001"].map(str::to_string)
+        );
+        assert!(parse(["--setup".into()]).unwrap().agents.is_none());
     }
 
     #[test]
