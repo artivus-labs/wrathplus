@@ -220,6 +220,9 @@ mod notice_tests;
 #[path = "professions_tests.rs"]
 mod professions_tests;
 #[cfg(test)]
+#[path = "quest_log_tests.rs"]
+mod quest_log_tests;
+#[cfg(test)]
 #[path = "quest_skip_tests.rs"]
 mod quest_skip_tests;
 #[cfg(test)]

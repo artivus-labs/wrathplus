@@ -176,7 +176,7 @@ fn the_quest_log_reads_in_3_3_5_order_and_a_visit_ends_with_a_signal() {
                      { 'The Jasperlode Mine', 10, nil, 0, nil, nil, nil, nil, 76 }, \
                      { 'Wolves Across the Border', 6, nil, 0, nil, nil, 1, nil, 33 } } \
              GetNumQuestLogEntries = function() return #LOG, 2 end \
-             GetQuestLogTitle = function(i) return unpack(LOG[i]) end \
+             GetQuestLogTitle = function(i) if LOG[i] then return unpack(LOG[i]) end end \
              GetNumQuestLeaderBoards = function(i) return i == 3 and 1 or 0 end \
              GetQuestLogLeaderBoard = function(j, i) return 'Tough Wolf Meat: 8/8', 'item', 1 end",
         )

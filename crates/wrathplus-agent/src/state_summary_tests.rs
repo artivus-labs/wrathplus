@@ -6,7 +6,7 @@ use wrathplus_ui::script::{QuestLogEntryView, QuestLogState, UiScript};
 
 const SUMMARY: &str = include_str!("../../../agents/mcp/src/state_summary.lua");
 
-fn header(title: &str, collapsed: bool) -> QuestLogEntryView {
+pub(super) fn header(title: &str, collapsed: bool) -> QuestLogEntryView {
     QuestLogEntryView {
         title: title.into(),
         is_header: true,
