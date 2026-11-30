@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { sleepGuard, Waker } from "../src/wake.ts";
+import { QUEST_ROWS_LUA } from "../../mcp/src/scorecard.ts";
+import { sleepGuard, STATUS_LUA, Waker } from "../src/wake.ts";
 
 const event = (name: string, args: unknown[] = []) => ({ seq: 1, time: 0, event: name, args });
 
@@ -43,4 +44,10 @@ test("after wake_me the game tools are refused until the turn ends; notes stay o
   waker.turnEnded();
   expect(await pre("mcp__wrathplus__run_snippet")).toEqual({});
   waker.cancel();
+});
+
+test("the status line lists every quest in the log, folded headers included", () => {
+  expect(STATUS_LUA).toContain(QUEST_ROWS_LUA);
+  expect(STATUS_LUA).toContain("for i = 1, quest_rows() do");
+  expect(STATUS_LUA).not.toMatch(/for i = 1, \(GetNumQuestLogEntries\(\) or 0\) do/);
 });

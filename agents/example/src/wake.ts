@@ -4,10 +4,12 @@
 
 import { createSdkMcpServer, tool, type HookCallback } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import { QUEST_ROWS_LUA } from "../../mcp/src/scorecard.ts";
 import type { GameEvent } from "./watch.ts";
 
 /** One line on the character: health, place, what the Lua is doing, quest progress. */
 export const STATUS_LUA = `
+${QUEST_ROWS_LUA}
 local out = {}
 local hp, max = UnitHealth("player"), UnitHealthMax("player")
 out[#out + 1] = string.format("level %d, health %d/%d%s%s", UnitLevel("player") or 0, hp or 0, max or 0,
@@ -56,7 +58,7 @@ out[#out + 1] = a and string.format("activity %s for %ds", a.name, a.seconds) or
 local w = AgentWalk and AgentWalk()
 if w and w.status ~= "idle" then out[#out + 1] = "walk " .. w.status end
 local quests = {}
-for i = 1, (GetNumQuestLogEntries() or 0) do
+for i = 1, quest_rows() do
   local title, _, _, _, header, _, complete, _, id = GetQuestLogTitle(i)
   if title and not header then
     local goals = {}

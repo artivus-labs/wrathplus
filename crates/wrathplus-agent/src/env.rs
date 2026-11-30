@@ -242,6 +242,9 @@ mod revive_tests;
 #[path = "rotation_tests.rs"]
 mod rotation_tests;
 #[cfg(test)]
+#[path = "scorecard_quests_tests.rs"]
+mod scorecard_quests_tests;
+#[cfg(test)]
 #[path = "services_tests.rs"]
 mod services_tests;
 #[cfg(test)]
