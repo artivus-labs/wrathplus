@@ -301,6 +301,8 @@ button.hud-chip { cursor: pointer; }
 .field select { height: auto; }
 .field input:disabled, .field select:disabled, .field textarea:disabled { color: var(--dim); }
 .field small { color: var(--dim); font-size: var(--fs-sm); }
+.log-fields { display: grid; gap: var(--s3); }
+.log-fields .field > span { margin-bottom: 0; font-weight: 500; }
 .choice-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
 .choice { position: relative; display: grid; gap: 4px; align-content: start; padding: 12px; border-radius: var(--r); border: 1px solid var(--line); background: var(--bg-2); cursor: pointer; }
 .choice input { position: absolute; opacity: 0; pointer-events: none; }

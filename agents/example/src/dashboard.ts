@@ -7,18 +7,45 @@
 
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
 import { extname, join, normalize, sep } from "node:path";
-import { type Attached, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig, runOf } from "./agent-config.ts";
+import { type LogSource, logSourceOf } from "../../console/server/log-source.ts";
+import { type Attached, effectiveSettings, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig } from "./agent-config.ts";
 import { mutate } from "./console-api.ts";
 import { agentDir, loadAgents, type ManagedAgent, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
 
-/** An agent the console shows: a launcher agent, or an attached client (its id as `account`). */
-export type Target = ManagedAgent & { attached?: Attached };
+/** An agent the console shows: a launcher agent, or an attached client (its id as `account`), and
+ *  where its harness logs are (`logs` in its agent.json or its attached entry; log-source.ts). */
+export type Target = ManagedAgent & { attached?: Attached; logs: LogSource | null };
 
 /** Every agent: the launcher's, then the attached clients. */
 export function targets(home: string): Target[] {
-  const attached = loadAttached(home).map((a) => ({ name: a.name, account: a.id, port: Number(new URL(a.url).port), attached: a }));
-  return [...loadAgents(home), ...attached];
+  const managed = loadAgents(home).map((a) => ({ ...a, logs: logSourceOf(readConfig(home, a.account)?.logs) }));
+  const attached = loadAttached(home).map((a) => ({ name: a.name, account: a.id, port: Number(new URL(a.url).port), attached: a, logs: logSourceOf(a.logs) }));
+  return [...managed, ...attached];
+}
+
+/** Is anything listening on a local port? `closed` only for a refused connection; a timeout or
+ *  any other error is `unknown`. */
+export function portState(port: number, timeoutMs = 1500): Promise<"closed" | "open" | "unknown"> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    const done = (state: "closed" | "open" | "unknown") => { clearTimeout(timer); socket.destroy(); resolve(state); };
+    const timer = setTimeout(() => done("unknown"), timeoutMs);
+    socket.once("connect", () => done("open"));
+    socket.once("error", (e: NodeJS.ErrnoException) => done(e.code === "ECONNREFUSED" ? "closed" : "unknown"));
+  });
+}
+
+/** Why a launcher agent may still be running, or null when it is confirmed stopped: a live
+ *  harness process (running.json), or anything but a refused connection on its control port. */
+export async function stillRunning(home: string, agent: ManagedAgent): Promise<string | null> {
+  const harness = runningOf(home, agent);
+  if (harness) return `its harness is running (process ${harness.pid}); stop it first.`;
+  const port = await portState(agent.port);
+  if (port === "open") return `something is listening on its control port ${agent.port}; stop its client first.`;
+  if (port === "unknown") return `its control port ${agent.port} could not be checked; try again once its client is stopped.`;
+  return null;
 }
 
 /** The control-port token: the launcher's private file, or the file an attached client named. */
@@ -93,11 +120,11 @@ export function summary(agent: Target, read: Probe, last: { status: Status; at: 
   const attached = agent.attached;
   const running = attached ? null : runningOf(home, agent);
   const config = attached ? null : readConfig(home, agent.account);
-  const run = runOf(runs, agent.account);
-  // What the console edits (agent.json; an attached client's harness kind), and what is running.
-  const settings = attached
-    ? { kind: attached.logs.kind, model: null, goal: null }
-    : config?.harness ? { kind: config.harness.kind, model: config.harness.model ?? null, goal: config.harness.goal ?? null } : null;
+  // What the console edits (agent.json's harness), and what it launches with (run template,
+  // agent.json, defaults: `effectiveSettings`, as the launcher resolves them).
+  const settings = config?.harness ? { kind: config.harness.kind, model: config.harness.model ?? null, goal: config.harness.goal ?? null } : null;
+  const effective = attached ? null : effectiveSettings(home, agent.account, {}, process.env, runs);
+  const run = effective?.run ?? null;
   return {
     id: agent.account,
     source: attached ? ("attached" as const) : ("launcher" as const),
@@ -105,14 +132,18 @@ export function summary(agent: Target, read: Probe, last: { status: Status; at: 
     account: attached ? null : agent.account,
     port: agent.port,
     url: attached?.url ?? urlOf(agent),
-    group: run ? (run.label ?? run.id) : (config?.group?.label ?? null),
-    run: run ? { id: run.id, label: run.label ?? run.id } : null,
+    group: run ? run.label : (config?.group?.label ?? null),
+    run,
     settings,
+    effective,
+    logs: agent.logs,
     folder: attached ? null : agentDir(home, agent.account),
-    attached: attached ? { tokenFile: attached.tokenFile, logs: attached.logs } : null,
+    attached: attached ? { tokenFile: attached.tokenFile } : null,
     harness: running
       ? { kind: "example" as const, model: running.model, goal: running.goal, started: running.started }
-      : { kind: settings?.kind ?? ("none" as const), model: settings?.model ?? null, goal: settings?.goal ?? null, started: null },
+      : effective
+        ? { kind: effective.kind, model: effective.model, goal: effective.goal, started: null }
+        : { kind: agent.logs?.kind ?? ("none" as const), model: null, goal: null, started: null },
     badge: badgeOf(read),
     seen: last ? new Date(last.at).toISOString() : null,
     status: read.ok ? read.status : (last?.status ?? null),
@@ -222,11 +253,11 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
       const host = request.headers.get("Host");
       if (host !== `127.0.0.1:${server.port}` && host !== `localhost:${server.port}`) return new Response("Wrong host", { status: 421 });
       if (request.method !== "GET") {
-        const answering = async (account: string) => {
-          const agent = targets(home).find((a) => a.account === account);
-          return !!agent && (await check(agent)).ok;
+        const running = async (account: string) => {
+          const agent = loadAgents(home).find((a) => a.account === account);
+          return agent ? stillRunning(home, agent) : "it is not in the registry.";
         };
-        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, answering });
+        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running });
         return done ?? new Response("Method not allowed", { status: 405 });
       }
       if (path === "/api/harnesses") return Response.json(HARNESSES);

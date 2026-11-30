@@ -1,4 +1,5 @@
 import { createSignal, For, type JSX, onCleanup, onMount, Show } from "solid-js";
+import { LOG_FORM, LOG_LABELS, type LogField, type LogKind } from "../../server/log-source";
 import { api } from "../lib/api";
 import type { AgentSummary, Harness, HarnessKind } from "../lib/types";
 import { Icon } from "./Icon";
@@ -127,20 +128,36 @@ export function AgentForm(p: { agent?: AgentSummary; harnesses: Harness[]; onClo
   );
 }
 
+const LOG_HINTS: Record<LogKind, Partial<Record<LogField, string>>> = {
+  example: { notes: "/path/to/agent/notes", state: "/path/to/agent", judge: "/path/to/agent/home/Agent/judge" },
+  omp: { state: "/path/to/omp/state", log: "/path/to/omp/state/agent.log", usage: "/path/to/omp/state/usage.jsonl", notes: "/path/to/omp/state/work/notes", judge: "/path/to/judge" },
+};
+
 /** Attach a client the console did not make: where it answers, its token file and its logs. */
 export function AttachForm(p: { agent?: AgentSummary; harnesses: Harness[]; onClose: () => void; onDone: (id: string) => void }) {
   const [name, setName] = createSignal(p.agent?.name ?? "");
   const [url, setUrl] = createSignal(p.agent?.url ?? "http://127.0.0.1:");
   const [tokenFile, setTokenFile] = createSignal(p.agent?.attached?.tokenFile ?? "");
-  const [kind, setKind] = createSignal<HarnessKind>(p.agent?.attached?.logs.kind ?? "none");
-  const [logs, setLogs] = createSignal(p.agent?.attached?.logs.paths.join("\n") ?? "");
+  const [kind, setKind] = createSignal<HarnessKind>(p.agent?.logs?.kind ?? "none");
+  const [paths, setPaths] = createSignal<Partial<Record<LogField, string>>>({ ...p.agent?.logs?.paths });
+  const form = () => (kind() === "none" ? null : LOG_FORM[kind() as LogKind]);
+  // "", " · or the agent log" for one of a pair, " · optional".
+  const need = (f: LogField) => {
+    const group = form()?.needs.find((g) => g.includes(f));
+    if (!group) return " · optional";
+    const others = group.filter((o) => o !== f).map((o) => LOG_LABELS[o].toLowerCase());
+    return others.length ? ` · or the ${others.join(" or the ")}` : "";
+  };
+  const logsReady = () => !form() || form()!.needs.every((g) => g.some((f) => paths()[f]?.trim().startsWith("/")));
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  const valid = () => !!name().trim() && /^http:\/\/(127\.0\.0\.1|localhost):\d+\/?$/.test(url().trim()) && tokenFile().trim().startsWith("/");
+  const valid = () => !!name().trim() && /^http:\/\/(127\.0\.0\.1|localhost):\d+\/?$/.test(url().trim()) && tokenFile().trim().startsWith("/") && logsReady();
   const submit = async () => {
     setBusy(true);
     setError(null);
-    const input = { name: name().trim(), url: url().trim(), tokenFile: tokenFile().trim(), logs: { kind: kind(), paths: logs().split("\n").map((l) => l.trim()).filter(Boolean) } };
+    const own = form()?.fields ?? [];
+    const named = Object.fromEntries(own.flatMap((f) => (paths()[f]?.trim() ? [[f, paths()[f]!.trim()]] : [])));
+    const input = { name: name().trim(), url: url().trim(), tokenFile: tokenFile().trim(), logs: kind() === "none" ? null : { kind: kind() as LogKind, paths: named } };
     try {
       const done = p.agent ? await api.reattach(p.agent.id, input) : await api.attach(input);
       p.onDone(done.id);
@@ -169,13 +186,19 @@ export function AttachForm(p: { agent?: AgentSummary; harnesses: Harness[]; onCl
         <small>The full path of the file holding its control-port token. The server reads it; the token never comes to this page.</small>
       </label>
       <HarnessChoice harnesses={p.harnesses} value={kind()} onChange={setKind} />
-      <Show when={kind() !== "none"}>
-        <label class="field">
-          <span>Harness logs</span>
-          <textarea rows={3} value={logs()} onInput={(e) => setLogs(e.currentTarget.value)} spellcheck={false}
-            placeholder={kind() === "omp" ? "/path/to/state/agent.log\n/path/to/state/usage.jsonl" : "/path/to/notes"} />
-          <small>Full paths, one per line, for the planner log and spend once the console reads them.</small>
-        </label>
+      <Show when={form()}>
+        <fieldset class="field">
+          <legend>Harness logs</legend>
+          <div class="log-fields">
+            <For each={form()!.fields}>{(f) => (
+              <label class="field">
+                <span>{LOG_LABELS[f]}<span class="dim">{need(f)}</span></span>
+                <input value={paths()[f] ?? ""} onInput={(e) => setPaths({ ...paths(), [f]: e.currentTarget.value })} spellcheck={false} placeholder={LOG_HINTS[kind() as LogKind][f]} />
+              </label>
+            )}</For>
+          </div>
+          <small>{kind() === "omp" ? "Full paths. The state folder holds agent.log, usage.jsonl and work/notes; give it, or the agent log at least." : "Full paths. The notes folder (sessions, to-dos, rules) is needed."}</small>
+        </fieldset>
       </Show>
     </Drawer>
   );

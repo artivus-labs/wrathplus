@@ -15,7 +15,7 @@
 
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { readConfig } from "./agent-config.ts";
+import { effectiveSettings } from "./agent-config.ts";
 import { ensureBuilt, serveDashboard } from "./dashboard.ts";
 import { claudeAuth, envFile, loadEnv } from "./env.ts";
 import { runAgent, type Config } from "./index.ts";
@@ -39,8 +39,6 @@ import {
   waitReady,
 } from "./manager.ts";
 
-const MODELS: Record<string, string> = { haiku: "claude-haiku-5-5", sonnet: "claude-sonnet-5-5" };
-const DEFAULT_GOAL = "Play your character: quest, level up and explore, as a thoughtful player would.";
 
 const usage = () => `Usage:
   bun run agent add <name>
@@ -86,10 +84,10 @@ async function run(argv: string[]): Promise<void> {
   if (!agent) throw new Error(`No agent "${name}": bun run agent add <name> (bun run agent list).`);
   if (runningOf(home, agent)) throw new Error(`${agent.name} is already being driven by another example agent.`);
   const token = tokenOf(home, agent);
-  // The agent's saved settings (agent.json, edited in the console) are the defaults; flags win.
-  const saved = readConfig(home, agent.account)?.harness;
-  const own = saved?.kind === "example" ? saved : undefined;
-  const model = MODELS[values.model ?? ""] ?? values.model ?? own?.model ?? process.env.WRATHPLUS_AGENT_MODEL ?? MODELS.haiku!;
+  // What the console shows for this agent is what runs: its run's template, its agent.json, then
+  // these flags (`effectiveSettings`).
+  const settings = effectiveSettings(home, agent.account, { harness: "example", model: values.model, goal: goalWords.join(" ") });
+  const model = settings.model!;
 
   // Its client: the one already running (started from the Manager), or a new one that stops with us.
   let client = (await answering(agent, token)) ? undefined : startClient(home, agent, values.character);
@@ -146,7 +144,7 @@ async function run(argv: string[]): Promise<void> {
   const config: Config = {
     url: urlOf(agent),
     token,
-    goal: goalWords.join(" ").trim() || own?.goal?.trim() || DEFAULT_GOAL,
+    goal: settings.goal!,
     model,
     checkInSeconds: Number(process.env.WRATHPLUS_AGENT_CHECKIN_SECONDS ?? 0),
   };

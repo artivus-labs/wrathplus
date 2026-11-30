@@ -11,6 +11,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { type LogSource } from "../../console/server/log-source.ts";
 import { agentDir } from "./manager.ts";
 
 export type HarnessKind = "example" | "omp" | "none";
@@ -26,6 +27,8 @@ export interface AgentConfig {
   group?: { kind: "eval" | "raid" | "party" | "bg"; id: string; label: string } | null;
   budget?: unknown;
   notes?: string;
+  /** Where its harness logs are, when not the example harness's own notes folder. */
+  logs?: LogSource;
   [key: string]: unknown;
 }
 
@@ -72,13 +75,13 @@ export function writeConfig(home: string, account: string, changes: Partial<Agen
 }
 
 /** A client the console did not make: where it answers, the file holding its control-port token,
- *  and its harness's logs (read by later slices). */
+ *  and where its harness writes its logs (none for a bare client). */
 export interface Attached {
   id: string;
   name: string;
   url: string;
   tokenFile: string;
-  logs: { kind: HarnessKind; paths: string[] };
+  logs?: LogSource;
 }
 
 const attachedPath = (home: string) => join(home, "console", "attached.json");
@@ -116,3 +119,65 @@ export function loadRuns(home: string): RunConfig[] {
 
 /** The run an agent belongs to, if any (the first by file name). */
 export const runOf = (runs: RunConfig[], id: string) => runs.find((r) => r.members.includes(id)) ?? null;
+
+/** The example harness's defaults, when nothing else names a model or goal. */
+export const EXAMPLE_MODELS: Record<string, string> = { haiku: "claude-haiku-5-5", sonnet: "claude-sonnet-5-5" };
+export const DEFAULT_GOAL = "Play your character: quest, level up and explore, as a thoughtful player would.";
+
+export type SettingSource = "flag" | "run" | "agent" | "default";
+
+/** What an agent launches with, and where each value came from. */
+export interface Effective extends HarnessSettings {
+  from: { kind: SettingSource; model: SettingSource; goal: SettingSource };
+  run: { id: string; label: string } | null;
+}
+
+/** The harness's own defaults (the example agent's: `WRATHPLUS_AGENT_MODEL`, else Haiku). */
+function defaults(kind: HarnessKind, env: Record<string, string | undefined>): { model: string | null; goal: string | null } {
+  if (kind === "example") return { model: env.WRATHPLUS_AGENT_MODEL || EXAMPLE_MODELS.haiku!, goal: DEFAULT_GOAL };
+  if (kind === "omp") return { model: env.WRATHPLUS_OMP_MODEL || "anthropic/claude-sonnet-5-5", goal: null };
+  return { model: null, goal: null };
+}
+
+/**
+ * The one place an agent's effective harness settings are decided, used by the console to show
+ * them and by the example launcher to run them, so what the console shows is what launches.
+ * Layers, each over the last: the harness's defaults; the agent's `agent.json`; the run template
+ * (`runs/<run>.json`) for a run's member, so a run's members stay alike whatever their own files
+ * say; then the launch flags (`flags.harness` is the harness being launched, which wins the kind).
+ * A layer's model and goal count only when its kind is the effective kind.
+ */
+export function effectiveSettings(
+  home: string,
+  account: string,
+  flags: { harness?: HarnessKind; model?: string; goal?: string } = {},
+  env: Record<string, string | undefined> = process.env,
+  runs: RunConfig[] = loadRuns(home),
+): Effective {
+  const run = runOf(runs, account);
+  const layers: [SettingSource, Partial<HarnessSettings> | undefined][] = [
+    ["agent", readConfig(home, account)?.harness],
+    ["run", run?.template?.harness],
+  ];
+  let kind: HarnessKind = "none";
+  let kindFrom: SettingSource = "default";
+  for (const [from, layer] of layers) if (layer?.kind) [kind, kindFrom] = [layer.kind, from];
+  if (flags.harness) [kind, kindFrom] = [flags.harness, "flag"];
+  const base = defaults(kind, env);
+  let model: [string | null, SettingSource] = [base.model, "default"];
+  let goal: [string | null, SettingSource] = [base.goal, "default"];
+  for (const [from, layer] of layers) {
+    if (!layer || (layer.kind && layer.kind !== kind)) continue;
+    if (layer.model) model = [layer.model, from];
+    if (layer.goal?.trim()) goal = [layer.goal.trim(), from];
+  }
+  if (flags.model) model = [EXAMPLE_MODELS[flags.model] ?? flags.model, "flag"];
+  if (flags.goal?.trim()) goal = [flags.goal.trim(), "flag"];
+  return {
+    kind,
+    model: model[0],
+    goal: goal[0],
+    from: { kind: kindFrom, model: model[1], goal: goal[1] },
+    run: run ? { id: run.id, label: run.label ?? run.id } : null,
+  };
+}

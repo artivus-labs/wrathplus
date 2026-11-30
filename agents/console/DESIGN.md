@@ -93,19 +93,24 @@ New/Edit share a drawer that edits the agent's config (name, harness, model, goa
 preview uses the launcher's rule `AGENT<NAME>`, but the CLI decides). New runs
 `wrathplus-manager agents add` and then writes `agent.json`; it opens the new agent's Settings.
 Edit cannot rename (a new name is a new account). Remove asks first; deleting the agent's files is
-an opt-in checkbox; a client that is still answering is not removed (the dialog says to stop it
-first: the console has no Start/Stop yet). Agents that belong to an eval run show their run; the
+an opt-in checkbox. Removal fails closed: only a confirmed stopped agent goes, meaning a refused
+connection on its control port and no live harness process (`running.json`'s pid). A client that
+answers, a port that accepts but does not answer, a timeout or a live harness all refuse with the
+reason; the dialog says to stop it first (the console has no Start/Stop, and no force, yet). Agents that belong to an eval run show their run; the
 drawer locks their harness fields and the server refuses the edit (409), pointing at
 `runs/<run>.json`, rather than diverging one member (section 4.3).
 
 **Attach** (header button and empty state) records a client started elsewhere: name, control port
 (`http://127.0.0.1:<port>` or `localhost`; the console sends that address a token, so loopback
-only for now), the full path of its token file, its harness kind and log paths. Edit changes the
+only for now), the full path of its token file, its harness kind and its log paths by name
+(section 4.3): example needs the notes folder (state and judge optional); OMP needs the state
+folder or the agent log (usage, notes, judge optional); None has no logs. Edit changes the
 record; Remove becomes **Forget**, which only drops the record.
 
 The detail page has two tabs for now, Overview and **Settings** (`?tab=settings`): the saved
-settings (account, port, harness, model, goal, run, folder; for an attached client its address,
-token file and logs) with Edit, and a Remove/Forget panel. The other tabs arrive with their
+settings as the agent launches with them (account, port, harness, model, goal, each marked when it
+comes from the run or the harness's default; run, folder, log paths; for an attached client its
+address, token file, harness and log paths) with Edit, and a Remove/Forget panel. The other tabs arrive with their
 slices.
 
 ### 2.4 Narrow widths (390 px)
@@ -190,8 +195,8 @@ Badge derivation (one function, unit-tested): `offline` without a client process
 
 ```ts
 { id, source, name, account, port, url, group, run,     // registry or attached.json, + runs/
-  settings, folder, attached,                           // agent.json harness; attached paths
-  harness: { kind, model, goal, started },              // running.json, else settings
+  settings, effective, logs, folder, attached,          // agent.json harness; resolved; logs
+  harness: { kind, model, goal, started },              // running.json, else effective
   badge, running, seen, status,                         // last good /status body, verbatim
   session: { xpPerHour, deaths, kills, quests, cost, turns },  // harness adapter (later slices)
   last: { at, text } }                                  // newest planner line
@@ -204,8 +209,20 @@ Badge derivation (one function, unit-tested): `offline` without a client process
   `{ name, character: { name, race, class }, harness: { kind, model, goal, options }, contract,
   group: { kind: "eval" | "raid" | "party" | "bg", id, label }, budget, notes }`.
   The UI's New/Edit drawer writes it (atomically, preserving keys it does not know); the
-  harnesses read it as their defaults (the example harness's `run` takes its model and goal from
-  it, flags winning; OMP's launcher does not read it yet); nothing else stores these values.
+  harnesses read it as their defaults; nothing else stores these values.
+- **Effective settings** are decided in one place, `effectiveSettings` (agents/example/src/
+  agent-config.ts), used both by the console to show them and by the example launcher
+  (`bun run agent run`) to run them, so what the console shows is what launches. Layers, each over
+  the last: the harness's defaults; `agent.json`; the run template (`runs/<run>.json`) for a run's
+  member, so members stay alike whatever their own files say; then launch flags. A layer's model
+  and goal count only when its kind is the effective kind; each value carries its source. OMP's
+  launcher does not use it yet.
+- **Log sources** (one contract, `agents/console/server/log-source.ts`, shared by the forms, the
+  server's validation, the records and the log adapters):
+  `logs: { kind: "example" | "omp", paths: { notes?, state?, log?, usage?, judge? } }`, named
+  fields, never a list. Stored as `logs` in a launcher agent's `agent.json` and on each attached
+  entry; the server's targets carry it as `target.logs` for both. Without one, a launcher agent's
+  example notes folder is found by its place.
 - **Eval and training runs** are configs too (`<state home>/runs/<run>.json`: a template and a
   roster, e.g. 40 raid members):
   `{ label, kind: "eval" | "raid" | "party" | "bg" | "training", template: { harness }, members:
@@ -217,13 +234,17 @@ Badge derivation (one function, unit-tested): `offline` without a client process
 - The shared `agents.json` list keeps its current shape (`name, account, port`); the launcher
   rewrites it whole and would drop any new field, which is why the config is a separate file.
 - **Attached agents** (clients started elsewhere, like today's two) live in
-  `<state home>/console/attached.json`: `{ id, name, url, tokenFile, logs: { kind, paths } }`, no
-  account management; Remove only forgets them. Ids are lower case (from the name), so one never
+  `<state home>/console/attached.json`: `{ id, name, url, tokenFile, logs? }` (`logs` as below),
+  no account management; Remove only forgets them. Ids are lower case (from the name), so one never
   equals a launcher account.
 - **Accounts and secrets**: `wrathplus-manager agents list | add <name> [--port N] | remove <name>
   [--delete-files]` (`crates/wrathplus-manager/src/agents/command.rs`) does the realm admin-port
   work, the 0600 secrets, the port and the registry, and prints one JSON document (a result or
-  `{"error"}`; exit 0, 1 failed, 2 usage); secrets never reach its output or a command line. The
+  `{"error"}`; exit 0, 1 failed, 2 usage); secrets never reach its output or a command line.
+  Every change (the CLI's and the Manager's Agents page's) holds an exclusive OS lock on
+  `agents/agents.lock` from reading the registry through the realm account, the secrets and the
+  port to publishing it, so concurrent adds and removes take turns; the registry is published by
+  writing a temporary file and renaming it over `agents.json`, so readers never see part of it. The
   console runs it with `--repo <checkout>` (the binary: `WRATHPLUS_MANAGER`, else a release or
   debug build in the Manager's target folder); `bun run agent add` uses it too. The example
   harness's TypeScript account code is gone, so there is one implementation.

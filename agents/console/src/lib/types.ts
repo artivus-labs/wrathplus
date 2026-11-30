@@ -1,3 +1,6 @@
+import type { LogSource } from "../../server/log-source";
+export type { LogSource };
+
 // The console API's shapes (served by agents/example/src/dashboard.ts). `Status` is the client's
 // control-port `GET /status` body, passed through verbatim.
 
@@ -32,11 +35,15 @@ export interface AgentSummary {
   /** The eval/training run (`runs/<run>.json`) it belongs to; its harness is the run's. */
   run: { id: string; label: string } | null;
   settings: HarnessSettings | null;
+  /** What it launches with (run template, agent.json, defaults), each value's source named. */
+  effective: Effective | null;
+  /** Where its harness logs are (agent.json or the attached entry). */
+  logs: LogSource | null;
   /** The agent's private folder (launcher agents). */
   folder: string | null;
-  /** Where an attached client's token and logs are: paths only, never the token. */
-  attached: { tokenFile: string; logs: { kind: HarnessKind; paths: string[] } } | null;
-  /** What drives it now (running.json while the example harness runs), else its settings. */
+  /** Where an attached client's token is: the path only, never the token. */
+  attached: { tokenFile: string } | null;
+  /** What drives it now (running.json while the example harness runs), else its effective settings. */
   harness: { kind: HarnessKind; model: string | null; goal: string | null; started: string | null };
   badge: Badge;
   /** When the client last answered `/status`; null if it never has since the console started. */
@@ -49,5 +56,11 @@ export interface AgentSummary {
 /** A harness the console offers, with its models (`GET /api/harnesses`). */
 export interface Harness { kind: HarnessKind; label: string; hint: string; models: string[] }
 
+export type SettingSource = "flag" | "run" | "agent" | "default";
+export interface Effective extends HarnessSettings {
+  from: { kind: SettingSource; model: SettingSource; goal: SettingSource };
+  run: { id: string; label: string } | null;
+}
+
 export interface AgentInput { name: string; port?: number; harness: HarnessSettings }
-export interface AttachInput { name: string; url: string; tokenFile: string; logs: { kind: HarnessKind; paths: string[] } }
+export interface AttachInput { name: string; url: string; tokenFile: string; logs: LogSource | null }

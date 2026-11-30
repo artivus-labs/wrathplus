@@ -27,6 +27,7 @@ import {
   saveAttached,
   writeConfig,
 } from "./agent-config.ts";
+import { checkLogSource } from "../../console/server/log-source.ts";
 import { addAgent, loadAgents, removeAgent } from "./manager.ts";
 
 export interface ApiContext {
@@ -36,8 +37,9 @@ export interface ApiContext {
   consoleToken: string;
   /** Replaces the `wrathplus-manager` binary (tests). */
   manager?: string[];
-  /** Is the agent's client answering on its control port? */
-  answering: (account: string) => Promise<boolean>;
+  /** Why the agent may still be running, or null once its client is confirmed stopped (nothing
+   *  listening on its port) and no harness process of its is alive. Removal fails closed on it. */
+  stillRunning: (account: string) => Promise<string | null>;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -95,7 +97,7 @@ function portOf(value: unknown): number | undefined {
 }
 
 /** An attached client: loopback only (the console sends it a token), a token file that holds one
- *  short line, and absolute log paths. */
+ *  short line, and its harness logs by name (log-source.ts), or none for a bare client. */
 export function attachedOf(value: Record<string, unknown>, id: string): Attached {
   const name = typeof value.name === "string" ? value.name.trim() : "";
   if (!name || name.length > 32 || /[\u0000-\u001f]/.test(name)) throw new Invalid("Name: 1 to 32 characters.");
@@ -111,12 +113,10 @@ export function attachedOf(value: Record<string, unknown>, id: string): Attached
   const tokenFile = typeof value.tokenFile === "string" ? value.tokenFile.trim() : "";
   if (!isAbsolute(tokenFile) || !existsSync(tokenFile) || !statSync(tokenFile).isFile()) throw new Invalid("Token file: the full path of an existing file.");
   if (statSync(tokenFile).size > 1024 || !/^\S+$/.test(readFileSync(tokenFile, "utf8").trim())) throw new Invalid("Token file: it should hold the control-port token alone.");
-  const logs = (value.logs ?? {}) as Record<string, unknown>;
-  const kind = (logs.kind ?? "none") as HarnessKind;
-  if (!KINDS.includes(kind)) throw new Invalid(`Harness: one of ${KINDS.join(", ")}.`);
-  const paths = Array.isArray(logs.paths) ? logs.paths : [];
-  if (paths.length > 8 || !paths.every((p) => typeof p === "string" && isAbsolute(p) && p.length <= 1024)) throw new Invalid("Logs: up to 8 full paths.");
-  return { id, name, url: url.origin, tokenFile, logs: { kind, paths: paths as string[] } };
+  if (value.logs == null) return { id, name, url: url.origin, tokenFile };
+  const logs = checkLogSource(value.logs);
+  if (!logs.ok) throw new Invalid(logs.error);
+  return { id, name, url: url.origin, tokenFile, logs: logs.source };
 }
 
 /** An id for a new attached client from its name: lower case, so it never equals an account. */
@@ -153,7 +153,8 @@ async function launcherRoute(request: Request, account: string | null, ctx: ApiC
     return Response.json({ id: agent.account, harness: config.harness });
   }
   if (request.method === "DELETE") {
-    if (await ctx.answering(agent.account)) return fail(409, `${agent.name}'s client is running: stop it first (in the launcher, or its harness).`);
+    const running = await ctx.stillRunning(agent.account);
+    if (running) return fail(409, `${agent.name} was not removed: ${running}`);
     try {
       await removeAgent(ctx.home, agent.account, input.deleteFiles === true, ctx.manager);
     } catch (error) {

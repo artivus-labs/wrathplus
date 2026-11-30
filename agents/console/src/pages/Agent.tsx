@@ -4,6 +4,7 @@ import { AgentForm, AttachForm, ConfirmRemove } from "../components/AgentForm";
 import { Meter, powerKind, Sigil, StateBadge } from "../components/Bits";
 import { Icon } from "../components/Icon";
 import { api } from "../lib/api";
+import { LOG_LABELS } from "../../server/log-source";
 import { ago, compact, duration, HARNESS, model, race } from "../lib/format";
 import type { AgentSummary } from "../lib/types";
 
@@ -52,7 +53,7 @@ function Detail(p: { a: AgentSummary; now: number; tab: Tab; onTab: (t: Tab) => 
   return (
     <>
       <Show when={p.a.badge === "stale"}>
-        <div class="banner stale"><Icon name="clock" />The client is up but has not answered for {ago(p.a.seen, p.now).replace(" ago", "")}. Below is its last known state.</div>
+        <div class="banner stale"><Icon name="clock" /><Show when={p.a.seen} fallback={<>The client's port is up but it has not answered the console.</>}>The client is up but has not answered for {ago(p.a.seen, p.now).replace(" ago", "")}. Below is its last known state.</Show></div>
       </Show>
       <Show when={p.a.badge === "offline"}>
         <div class="banner off"><Icon name="unplug" />No client is answering for this agent{p.a.seen ? `; last seen ${ago(p.a.seen, p.now)}` : ""}.
@@ -131,9 +132,16 @@ function Overview(p: { a: AgentSummary; now: number }) {
   );
 }
 
-/** The agent's settings as saved (agent.json, or the attached record), and Remove. */
+const FROM: Record<string, string> = { run: "from the run", agent: "", flag: "", default: "harness default" };
+function From(p: { from?: string }) {
+  return <Show when={p.from && FROM[p.from]}><span class="dim small"> · {FROM[p.from!]}</span></Show>;
+}
+
+/** The agent's settings as it launches with them (run template, agent.json, defaults: the same
+ *  resolver the launcher uses), or the attached record; and Remove. */
 function Settings(p: { a: AgentSummary; onEdit: () => void; onRemove: () => void }) {
-  const s = () => p.a.settings;
+  const s = () => p.a.effective;
+  const logs = () => (p.a.logs ? Object.entries(p.a.logs.paths) as [keyof typeof LOG_LABELS, string][] : []);
   const attached = () => p.a.source === "attached";
   return (
     <div class="two">
@@ -145,18 +153,18 @@ function Settings(p: { a: AgentSummary; onEdit: () => void; onRemove: () => void
             <>
               <dt>Control port</dt><dd><code>{p.a.url}</code> · token read server-side</dd>
               <dt>Token file</dt><dd><code>{p.a.attached!.tokenFile}</code></dd>
-              <dt>Harness</dt><dd>{HARNESS[p.a.attached!.logs.kind]}</dd>
-              <dt>Logs</dt><dd><Show when={p.a.attached!.logs.paths.length} fallback="–"><For each={p.a.attached!.logs.paths}>{(l) => <code class="block">{l}</code>}</For></Show></dd>
+              <dt>Harness</dt><dd>{HARNESS[p.a.logs?.kind ?? "none"]}</dd>
             </>
           }>
             <dt>Account</dt><dd><code>{p.a.account}</code> on WrathPlus Local</dd>
             <dt>Control port</dt><dd><code>127.0.0.1:{p.a.port}</code> · token kept server-side</dd>
             <Show when={p.a.run}><dt>Run</dt><dd>{p.a.run!.label} · <code>runs/{p.a.run!.id}.json</code></dd></Show>
-            <dt>Harness</dt><dd>{s() ? HARNESS[s()!.kind] : <span class="dim">Not set</span>}</dd>
-            <dt>Model</dt><dd>{s()?.model ?? "–"}</dd>
-            <dt>Goal</dt><dd>{s()?.goal || "–"}</dd>
+            <dt>Harness</dt><dd>{HARNESS[s()?.kind ?? "none"]}<From from={s()?.from.kind} /></dd>
+            <dt>Model</dt><dd>{s()?.model ?? "–"}<Show when={s()?.model}><From from={s()?.from.model} /></Show></dd>
+            <dt>Goal</dt><dd>{s()?.goal || "–"}<Show when={s()?.goal}><From from={s()?.from.goal} /></Show></dd>
             <dt>Folder</dt><dd><code>{p.a.folder}</code></dd>
           </Show>
+          <For each={logs()}>{([f, path]) => <><dt>{LOG_LABELS[f]}</dt><dd><code>{path}</code></dd></>}</For>
           <dt>Contract</dt><dd>{p.a.status?.contract ?? "none"}</dd>
           <dt>Navigation</dt><dd>{p.a.status?.nav?.source ?? "–"}</dd>
         </dl>

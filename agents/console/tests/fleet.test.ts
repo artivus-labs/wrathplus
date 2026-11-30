@@ -6,7 +6,7 @@ import type { AgentSummary, Badge } from "../src/lib/types";
 function agent(name: string, badge: Badge, extra: { level?: number; zone?: string; cost?: number | null; xp?: number | null; deaths?: number | null; group?: string; model?: string } = {}): AgentSummary {
   return {
     id: name.toUpperCase(), source: "launcher", name, account: name.toUpperCase(), port: 1, url: "http://127.0.0.1:1", group: extra.group ?? null,
-    run: null, settings: null, folder: null, attached: null,
+    run: null, settings: null, effective: null, logs: null, folder: null, attached: null,
     harness: { kind: "example", model: extra.model ?? "anthropic/claude-sonnet-5-5", goal: null, started: null },
     badge, seen: "2026-11-30T05:00:00.000Z",
     status: {
