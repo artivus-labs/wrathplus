@@ -53,6 +53,10 @@ fn set_pet(rig: &mut Rig, extra: &[(u16, u32)]) {
 
 const ATTACK: u32 = PET_COMMAND_ATTACK | ((PET_ACT_COMMAND as u32) << 24);
 
+/// `UNIT_FLAG_PLAYER_CONTROLLED`, which a server's pet carries, so `CanAttack` with the pet as
+/// actor needs no faction table.
+const PLAYER_CONTROLLED: u32 = 0x8;
+
 const FOLLOW: u32 = PET_COMMAND_FOLLOW | ((PET_ACT_COMMAND as u32) << 24);
 
 const STAY: u32 = PET_COMMAND_STAY | ((PET_ACT_COMMAND as u32) << 24);
@@ -66,7 +70,7 @@ const CLAW_WORD: u32 = CLAW | ((PET_ACT_ENABLED as u32) << 24);
 pub(super) fn scene() -> Rig {
     let mut rig = rig(vec![(CLAW, claw())], &[CLAW], Some(owned_pet()));
     set_player(&mut rig, &[]);
-    set_pet(&mut rig, &[]);
+    set_pet(&mut rig, &[(FLAGS, PLAYER_CONTROLLED)]);
     let world = rig.app.world_mut();
     world.resource_mut::<PetBar>().spells.spells = vec![PetActionEntry::from(CLAW_WORD)];
     let foe = world
@@ -683,8 +687,35 @@ fn a_native_press_aims_at_the_unit_it_names_else_the_selection() {
         });
         assert_eq!(aimed, Some(want), "{unit:?}: {sent:?}");
     }
-    // An Attack order raises the latch for an ordinary pet too (`0x5d4509`), which the bar pushes.
+    // `0x72bdb0` runs with the pet as actor and errors off (`0x5d44f4`): a pacified pet fails it,
+    // and with the latch down nothing is sent, repainted or printed (`0x5d4524`).
+    let pacified = [(FLAGS, PLAYER_CONTROLLED | 0x2_0000)];
+    set_pet(&mut rig, &pacified);
+    rig.frame();
     rig.order(ATTACK);
+    assert_eq!(
+        pet_actions(&rig.sent()),
+        0,
+        "a failed Attack with the latch down"
+    );
+    assert!(rig.frame().is_empty(), "no PET_BAR_UPDATE");
+    let errors = &rig
+        .app
+        .world()
+        .resource::<crate::app_core::errors::UiErrorKeys>()
+        .0;
+    assert!(errors.is_empty(), "the pet arm prints nothing: {errors:?}");
+    // An Attack order raises the latch for an ordinary pet too (`0x5d4509`), which the bar pushes.
+    set_pet(&mut rig, &[(FLAGS, PLAYER_CONTROLLED)]);
+    rig.frame();
+    rig.order(ATTACK);
+    assert_eq!(pet_actions(&rig.sent()), 1);
     rig.frame();
     assert!(ui(&mut rig, |s| s.eval::<bool>("return IsPetAttackActive()")).unwrap());
+    // With the latch up, a failing press still repaints (`0x5d4530`) and sends (`0x5d4556`).
+    set_pet(&mut rig, &pacified);
+    rig.frame();
+    rig.order(ATTACK);
+    assert_eq!(pet_actions(&rig.sent()), 1, "the latch carries the send");
+    assert_eq!(rig.frame(), ["PET_BAR_UPDATE"]);
 }

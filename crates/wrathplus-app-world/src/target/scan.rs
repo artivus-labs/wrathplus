@@ -54,6 +54,7 @@ fn tab_trace_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("WOW_TAB_TRACE").is_some())
 }
 
+mod pet_attack;
 mod side;
 pub(crate) use side::ScanSide;
 
