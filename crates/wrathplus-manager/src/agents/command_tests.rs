@@ -19,14 +19,12 @@ fn config(test: &str) -> Config {
     config
 }
 
+/// The commands a fake realm was sent, in order.
+type Sent = Rc<RefCell<Vec<String>>>;
+
 /// A realm admin port that accepts every command, answering as AzerothCore's SOAP does, and
 /// records what it was sent (password included, for the test to check it never leaks).
-fn fake_port(
-    existing: bool,
-) -> (
-    impl FnMut(&str) -> Result<String, String>,
-    Rc<RefCell<Vec<String>>>,
-) {
+fn fake_port(existing: bool) -> (impl FnMut(&str) -> Result<String, String>, Sent) {
     let sent = Rc::new(RefCell::new(Vec::new()));
     let log = sent.clone();
     let run = move |command: &str| {
