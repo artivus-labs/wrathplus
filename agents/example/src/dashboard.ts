@@ -1,126 +1,185 @@
-// One page for every agent: each running client's live view side by side, with what its planner
-// last said and did. Local only (127.0.0.1); the views carry their tokens, as the Manager's Watch
-// button does.
+// The agent console's server (`bun run agent dashboard`, http://127.0.0.1:17900): the Solid app
+// built in agents/console, and the API it reads. One server for every agent: it reads the shared
+// registry (`manager.ts`), asks each client's control port for `/status` and proxies its
+// `/screenshot` stream, so a control-port token never reaches the browser.
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { agentDir, answering, loadAgents, runningOf, stateHome, tokenOf, viewOf } from "./manager.ts";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { extname, join, normalize, sep } from "node:path";
+import { agentDir, loadAgents, type ManagedAgent, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
 
-interface Entry {
-  name: string;
-  account: string;
-  port: number;
-  client: string;
-  player: unknown;
-  driver: { model: string; goal: string; started: string } | null;
-  view: string | null;
-  lines: string[];
+/** The console app's folder: agents/console beside this package. */
+export const CONSOLE_DIR = join(import.meta.dir, "..", "..", "console");
+/** No answer from a client that is up for this long and it shows as stale. */
+export const STATUS_TIMEOUT_MS = 1500;
+
+export type Badge = "offline" | "stale" | "dead" | "combat" | "login" | "world";
+type Status = { state?: string; in_world?: boolean; player?: { dead?: boolean; combat?: boolean } | null } & Record<string, unknown>;
+
+/** One `/status` read: the body, or why there is none. A refused connection means no client;
+ *  a timeout or an error status means a client that is up but not answering. */
+export type Probe = { ok: true; status: Status } | { ok: false; why: "refused" | "timeout" | "error" };
+
+export async function probe(agent: ManagedAgent, token: string): Promise<Probe> {
+  try {
+    const response = await fetch(`${urlOf(agent)}/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+    });
+    return response.ok ? { ok: true, status: (await response.json()) as Status } : { ok: false, why: "error" };
+  } catch (error) {
+    return { ok: false, why: error instanceof Error && error.name === "TimeoutError" ? "timeout" : "refused" };
+  }
 }
 
-/** The last lines of an agent's newest session log: what the planner thought, did and heard. */
-export function recentLines(notes: string, count = 14): string[] {
+/** The state an agent shows as: no client, a client not answering, not in the world, then dead,
+ *  fighting or playing. */
+export function badgeOf(read: Probe): Badge {
+  if (!read.ok) return read.why === "refused" ? "offline" : "stale";
+  const { status } = read;
+  if (!status.in_world || !status.player) return "login";
+  if (status.player.dead) return "dead";
+  if (status.player.combat) return "combat";
+  return "world";
+}
+
+interface SessionLine { at: string; kind: string; text: string }
+
+/** The newest session log's lines (the example agent's `notes/sessions/*.jsonl`), oldest first. */
+export function sessionLines(notes: string, tail = 200): SessionLine[] {
   const dir = join(notes, "sessions");
   if (!existsSync(dir)) return [];
   const newest = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort().pop();
   if (!newest) return [];
-  const shown = new Set(["planner", "turn end", "fast loop", "events", "wake-up", "outside note", "harness", "compaction"]);
-  const lines: string[] = [];
-  for (const raw of readFileSync(join(dir, newest), "utf8").trim().split("\n").slice(-200)) {
+  const lines: SessionLine[] = [];
+  for (const raw of readFileSync(join(dir, newest), "utf8").trim().split("\n").slice(-tail)) {
     try {
-      const entry = JSON.parse(raw) as { at: string; kind: string; text: string };
-      if (shown.has(entry.kind)) lines.push(`${entry.at.slice(11, 19)} ${entry.text.split("\n[Now:")[0]!.slice(0, 240)}`);
+      const entry = JSON.parse(raw) as SessionLine;
+      lines.push({ at: entry.at, kind: entry.kind, text: entry.text.split("\n[Now:")[0]!.trim() });
     } catch {
       // A line being written.
     }
   }
-  return lines.slice(-count);
+  return lines;
 }
 
-async function entries(): Promise<Entry[]> {
-  const home = stateHome();
-  return Promise.all(
-    loadAgents(home).map(async (agent) => {
-      const status = await answering(agent, tokenOf(home, agent));
-      const running = runningOf(home, agent);
-      return {
-        name: agent.name,
-        account: agent.account,
-        port: agent.port,
-        client: status ? (status.in_world ? "in world" : String(status.state)) : "stopped",
-        player: status?.player ?? null,
-        driver: running ? { model: running.model, goal: running.goal, started: running.started } : null,
-        view: status ? viewOf(home, agent) : null,
-        lines: recentLines(join(agentDir(home, agent.account), "notes")),
-      };
-    }),
-  );
+/** What the planner last said in words: not a tool call (`→ …`) or its thinking. */
+export function lastSaid(notes: string): { at: string; text: string } | null {
+  const said = sessionLines(notes).filter((l) => l.kind === "planner" && !l.text.startsWith("→") && !l.text.startsWith("(thinking)"));
+  const last = said.at(-1);
+  return last ? { at: last.at, text: last.text.slice(0, 600) } : null;
 }
 
-const PAGE = `<!doctype html>
-<html><head><meta charset="utf-8"><title>WrathPlus agents</title>
-<style>
-  body { margin: 0; background: #0d1117; color: #d7dde5; font: 14px/1.4 system-ui, sans-serif; }
-  header { padding: 14px 20px; border-bottom: 1px solid #222a35; display: flex; gap: 16px; align-items: baseline; }
-  h1 { font-size: 17px; margin: 0; }
-  .muted { color: #8b96a5; }
-  main { display: grid; grid-template-columns: repeat(auto-fill, minmax(560px, 1fr)); gap: 16px; padding: 16px; }
-  .card { background: #151b24; border: 1px solid #222a35; border-radius: 10px; overflow: hidden; }
-  .head { padding: 10px 14px; display: flex; justify-content: space-between; gap: 10px; }
-  .name { font-weight: 600; }
-  .pill { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #222a35; }
-  .on { background: #1f4d2e; } .off { background: #4d1f1f; }
-  iframe { width: 100%; aspect-ratio: 16 / 10; border: 0; background: #000; display: block; }
-  .empty { aspect-ratio: 16 / 10; display: grid; place-items: center; background: #0b0f15; }
-  .goal { padding: 8px 14px 0; font-size: 13px; }
-  pre { margin: 0; padding: 8px 14px 12px; font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; max-height: 220px; overflow: auto; color: #b8c2cf; }
-</style></head>
-<body>
-<header><h1>WrathPlus agents</h1><span class="muted">bun run agent run &lt;name&gt; to start one · this page refreshes itself</span></header>
-<main id="grid"></main>
-<script>
-const grid = document.getElementById("grid");
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-async function refresh() {
-  const agents = await (await fetch("/api/agents")).json();
-  if (!agents.length) { grid.innerHTML = '<p class="muted">No agents: bun run agent add &lt;name&gt;</p>'; return; }
-  for (const a of agents) {
-    let card = document.getElementById("a-" + a.account);
-    if (!card) {
-      card = document.createElement("section");
-      card.className = "card"; card.id = "a-" + a.account;
-      card.innerHTML = '<div class="head"></div><div class="frame"></div><div class="goal"></div><pre></pre>';
-      grid.appendChild(card);
-    }
-    const p = a.player || {};
-    const who = p.name ? esc(p.name) + " · level " + esc(p.level) + (p.zone ? " · " + esc(p.zone) : "") : "";
-    card.querySelector(".head").innerHTML =
-      '<span><span class="name">' + esc(a.name) + '</span> <span class="muted">:' + a.port + " " + who + "</span></span>" +
-      '<span><span class="pill ' + (a.view ? "on" : "off") + '">client ' + esc(a.client) + "</span> " +
-      '<span class="pill ' + (a.driver ? "on" : "") + '">' + (a.driver ? esc(a.driver.model) : "no planner") + "</span></span>";
-    const frame = card.querySelector(".frame");
-    // Keep a live iframe as it is; swap only when the client starts or stops.
-    if (a.view && frame.dataset.view !== a.view) { frame.dataset.view = a.view; frame.innerHTML = '<iframe src="' + esc(a.view) + '"></iframe>'; }
-    if (!a.view && frame.dataset.view !== "") { frame.dataset.view = ""; frame.innerHTML = '<div class="empty muted">client not running</div>'; }
-    card.querySelector(".goal").innerHTML = a.driver ? '<span class="muted">Goal:</span> ' + esc(a.driver.goal) : "";
-    const pre = card.querySelector("pre");
-    const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-    pre.textContent = a.lines.join("\\n");
-    if (atEnd) pre.scrollTop = pre.scrollHeight;
+/** One agent as the console lists it (agents/console/src/lib/types.ts, `AgentSummary`). */
+export function summary(agent: ManagedAgent, read: Probe, last: { status: Status; at: number } | undefined, home: string) {
+  const running = runningOf(home, agent);
+  return {
+    id: agent.account,
+    name: agent.name,
+    account: agent.account,
+    port: agent.port,
+    group: null,
+    harness: running
+      ? { kind: "example" as const, model: running.model, goal: running.goal, started: running.started }
+      : { kind: "none" as const, model: null, goal: null, started: null },
+    badge: badgeOf(read),
+    seen: last ? new Date(last.at).toISOString() : null,
+    status: read.ok ? read.status : (last?.status ?? null),
+    // What the harness measured (XP/h, deaths, quests, spend) comes with its log adapter.
+    session: { xpPerHour: null, deaths: null, quests: null, cost: null },
+    last: lastSaid(join(agentDir(home, agent.account), "notes")),
+  };
+}
+
+const TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
+  ".woff2": "font/woff2", ".woff": "font/woff", ".svg": "image/svg+xml", ".png": "image/png",
+};
+
+/** A file of the built app, or index.html for the app's own routes; never outside `dist`. */
+export function staticFile(dist: string, path: string): { file: string; type: string } | null {
+  const file = normalize(join(dist, decodeURIComponent(path)));
+  if (!file.startsWith(dist + sep)) return null;
+  if (existsSync(file) && statSync(file).isFile()) return { file, type: TYPES[extname(file)] ?? "application/octet-stream" };
+  if (extname(path)) return null;
+  const index = join(dist, "index.html");
+  return existsSync(index) ? { file: index, type: TYPES[".html"]! } : null;
+}
+
+/** Is the built app older than its sources (or missing)? */
+export function needsBuild(consoleDir = CONSOLE_DIR): boolean {
+  const built = join(consoleDir, "dist", "index.html");
+  if (!existsSync(built)) return true;
+  const newest = (path: string): number =>
+    statSync(path).isDirectory() ? Math.max(0, ...readdirSync(path).map((f) => newest(join(path, f)))) : statSync(path).mtimeMs;
+  return Math.max(newest(join(consoleDir, "src")), newest(join(consoleDir, "index.html"))) > statSync(built).mtimeMs;
+}
+
+/** Build the app if it is stale; it needs `bun install` in agents/console once. */
+export function ensureBuilt(consoleDir = CONSOLE_DIR): void {
+  if (!needsBuild(consoleDir)) return;
+  if (!existsSync(join(consoleDir, "node_modules"))) {
+    throw new Error(`The console app is not built. Once: cd ${consoleDir} && bun install && bun run build`);
   }
+  const build = Bun.spawnSync(["bun", "run", "build"], { cwd: consoleDir, stdout: "inherit", stderr: "inherit" });
+  if (build.exitCode !== 0) throw new Error("Building the console app failed (see above).");
 }
-refresh(); setInterval(refresh, 3000);
-</script>
-</body></html>`;
 
-export function serveDashboard(port: number) {
+export interface DashboardOptions { home?: string; dist?: string }
+
+export function serveDashboard(port: number, options: DashboardOptions = {}) {
+  const home = options.home ?? stateHome();
+  const dist = options.dist ?? join(CONSOLE_DIR, "dist");
+  // The last good `/status` per account, so a client that stops answering keeps its last state.
+  const lastGood = new Map<string, { status: Status; at: number }>();
+
+  async function read(agent: ManagedAgent) {
+    let token: string;
+    try {
+      token = tokenOf(home, agent);
+    } catch {
+      return summary(agent, { ok: false, why: "refused" }, lastGood.get(agent.account), home);
+    }
+    const result = await probe(agent, token);
+    if (result.ok) lastGood.set(agent.account, { status: result.status, at: Date.now() });
+    return summary(agent, result, lastGood.get(agent.account), home);
+  }
+
+  async function frame(agent: ManagedAgent, scale: string | null): Promise<Response> {
+    const s = Math.min(1, Math.max(0.1, Number(scale) || 0.5));
+    try {
+      const response = await fetch(`${urlOf(agent)}/screenshot?format=jpeg&quality=85&scale=${s}`, {
+        headers: { Authorization: `Bearer ${tokenOf(home, agent)}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) return new Response(null, { status: 502 });
+      const headers = new Headers({ "Content-Type": "image/jpeg", "Cache-Control": "no-store" });
+      const meta = response.headers.get("X-Agent-Frame");
+      if (meta) headers.set("X-Agent-Frame", meta);
+      return new Response(response.body, { headers });
+    } catch {
+      return new Response(null, { status: 502 });
+    }
+  }
+
   return Bun.serve({
     port,
     hostname: "127.0.0.1",
     async fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/agents") return Response.json(await entries());
-      if (path === "/") return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
-      return new Response("Not found", { status: 404 });
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      if (path === "/api/agents") return Response.json(await Promise.all(loadAgents(home).map(read)));
+      const match = path.match(/^\/api\/agents\/([^/]+)(\/frame)?$/);
+      if (match) {
+        const account = decodeURIComponent(match[1]!);
+        const agent = loadAgents(home).find((a) => a.account === account);
+        if (!agent) return Response.json({ error: "no such agent" }, { status: 404 });
+        return match[2] ? frame(agent, url.searchParams.get("scale")) : Response.json(await read(agent));
+      }
+      if (path.startsWith("/api/")) return Response.json({ error: "not found" }, { status: 404 });
+      const found = staticFile(dist, path);
+      if (!found) return new Response("Not found", { status: 404 });
+      return new Response(Bun.file(found.file), { headers: { "Content-Type": found.type } });
     },
   });
 }
