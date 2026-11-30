@@ -37,7 +37,8 @@ impl AttackPick<'_, '_> {
         };
         match Some(*target).filter(|&g| g != 0).or(selection.guid) {
             Some(g) if scan.store_of(g).is_none_or(|s| toward(pet, s) < 4) => {
-                // `SetSelection` (`0x524bf0`); an unresolved guid selects nothing.
+                // `SetSelection` (`0x524bf0`). Labelled: an unresolved guid keeps the old selection
+                // here; 12340 selects it and fails at `0x72c1c3`. Only a passed guid can differ.
                 if let Some(&entity) = scan.index.as_deref().and_then(|i| i.0.get(&g)) {
                     let store = scan.store_of(g);
                     let (factions, reps) = (scan.factions.as_deref(), &scan.reputations);
