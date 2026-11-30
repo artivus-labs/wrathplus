@@ -79,6 +79,7 @@ export class Reviewer {
       xp: window?.xp ?? 0,
       quests: window?.quests ?? 0,
       counted: window !== undefined && minutes * 2 >= wallMinutes,
+      at: now,
     });
     const lines = rules.map((r) => {
       const from = costStart(r);

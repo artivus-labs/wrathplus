@@ -18,7 +18,7 @@ import { controlLua } from "./goals.ts";
 import { Jev } from "./jev.ts";
 import { controlFiles, ModuleVersions } from "./modules.ts";
 import { claudeAuth, loadEnv } from "./env.ts";
-import { Notes, sharedRule } from "./notes.ts";
+import { Notes } from "./notes.ts";
 import { outsideNote, tailNotes } from "./outside.ts";
 import { haikuSpeak } from "./say.ts";
 import { Policy } from "./policy.ts";
@@ -170,7 +170,7 @@ export async function runAgent(config: Config, options: RunOptions): Promise<voi
           fast: () => (policy ? { decisions: policy.decisions, holds: policy.holds, time: policy.time } : undefined),
           versions,
           memory: () => notes.memory(),
-          rules: () => [...notes.rules().map(sharedRule), ...(folder ? rulesInFolder(folder) : [])],
+          rules: () => [...notes.sharedRules(), ...(folder ? rulesInFolder(folder) : [])],
           // What each rule has cost: from the scorecard's samples when the MCP server keeps them
           // (every 30 s; a gap over 90 s is time away), else from the reflection windows.
           measure: () => {

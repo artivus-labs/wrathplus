@@ -111,10 +111,16 @@ On the public beta realm, see [Play on the WrathPlus open beta](../../docs/BETA.
   windows). Without `since` the cost counts from the record and the line says "since recorded";
   at a stall the review asks the planner to re-record an older rule with `since`. When XP has been flat for three reviews in a row, or no quest handed in
   for four hours (`WRATHPLUS_AGENT_STALL_XP_REVIEWS`, `WRATHPLUS_AGENT_STALL_QUEST_HOURS`; `0`
-  turns one off), the review says so and asks for a decision: a concrete change, which may be to
-  revise (`rule_set` with `replaces`) or drop (`rule_drop`) one of its rules, or a recorded reason
-  to keep things as they are (`rule_keep`). It never suggests which change, and nothing removes a
-  rule but the planner.
+  turns one off), the review says so and asks for a decision. A concrete change is the expected
+  answer, which may be to revise (`rule_set` with `replaces`) or drop (`rule_drop`) one of its
+  rules; keeping things as they are is the exception and takes an argument (`rule_keep` with
+  `because` and `drop_if`, what would make it drop the rule). A revision is the same rule: its cost
+  counts from the first rule of its `replaces` chain, and every keep along the chain is kept
+  (`keeps` in rules.json). At a stall, each rule kept or rewritten at two or more reviews since the
+  stall began is shown with how often, the planner's last reasons and its last `drop_if`, and the
+  planner is asked for the strongest case for dropping it before it decides; its last MEMORY.md
+  `keep:` line is quoted back. It never suggests which change, and nothing removes, expires or
+  refuses a rule or a keep: the planner decides.
 
 ## Run it
 

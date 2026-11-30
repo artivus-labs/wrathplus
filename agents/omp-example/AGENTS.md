@@ -225,9 +225,11 @@ Four places, each for one kind of knowledge:
   will leave out those days (an optional `| recorded: <date>` says when you wrote it). Every check-in and reflection lists your rules with what has happened since
   each was set (XP, quests, deaths, new places, from the scorecard). When experience has been
   flat for three check-ins, or no quest handed in for four hours, the check-in says so and asks
-  you to decide: make a concrete change (revising or dropping one of your rules is a change), or
-  keep things and record why (`| kept: <date> because <reason>` on the rule's line, or a dated
-  `keep: because ...` line in `notes/journal.md`).
+  you to decide. A concrete change is the expected answer: if your own rules are the cause,
+  changing them (revising or dropping one) is the concrete change. Keeping things as they are is
+  the exception and takes an argument (`| kept: <date> because <reason>` on the rule's line, or a
+  dated `keep: because ...` line in `notes/journal.md`); a keep that repeats your last reason has
+  not been weighed, and keeping a rule again has not ended the stall.
 - **`notes/`**: your working notes: `notes/plan.md` (current goals and why), `notes/journal.md`
   (dated, short lines: what happened, what you changed). Keep them short; rewrite rather than
   append forever.

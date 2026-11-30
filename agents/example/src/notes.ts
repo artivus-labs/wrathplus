@@ -6,14 +6,15 @@
 //   <home>/MEMORY.md            free-form notes
 //   <home>/todo.json            [{ id, text, status: pending | in_progress | done, note? }]
 //   <home>/sessions/*.jsonl     one line per message: { at, session, kind, text }
-//   <home>/rules.json           rules it set itself: [{ id, rule, why, set_at, since?, enforced_by?, kept?, dropped? }]
-//                               (set_at: when recorded; since: when the agent says it made it)
+//   <home>/rules.json           rules it set itself: [{ id, rule, why, set_at, since?, enforced_by?, keeps?, dropped?, replaces? }]
+//                               (set_at: when recorded; since: when the agent says it made it;
+//                               keeps: every reasoned keep; replaces: the rule a revision revised)
 
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { parseWhen, type Rule } from "../../mcp/src/rules.ts";
+import { lineageOf, parseWhen, revisionChain, type Rule, type RuleStep } from "../../mcp/src/rules.ts";
 
 export interface Todo {
   id: number;
@@ -36,20 +37,47 @@ export interface RuleRecord {
   applies?: string;
   /** What carries it out: a module, a fact override, a note in MEMORY.md, a habit. */
   enforced_by?: string;
-  /** The last reasoned keep. */
-  kept?: { at: string; because: string };
+  /** Every reasoned keep, oldest first. */
+  keeps?: RuleKeep[];
+  /** Older files: the last keep only, read as one keep. */
+  kept?: RuleKeep;
   dropped?: { at: string; why: string };
   /** The rule this one revised. */
   replaces?: number;
+}
+
+/** A reasoned keep (rule_keep): when, why, and what the agent said would make it drop the rule. */
+export interface RuleKeep {
+  at: string;
+  because: string;
+  drop_if?: string;
 }
 
 const MEMORY_LIMIT = 20_000;
 
 const minute = (iso: string) => `${iso.slice(0, 16).replace("T", " ")}Z`;
 
-/** A record as the shared rule shape (agents/mcp/src/rules.ts), for the reflection's cost lines. */
-export function sharedRule(r: RuleRecord): Rule {
+const keepsOf = (r: RuleRecord): RuleKeep[] => r.keeps ?? (r.kept ? [r.kept] : []);
+
+/** A record as a step of its chain of revisions (agents/mcp/src/rules.ts). */
+function step(r: RuleRecord): RuleStep {
   const sinceAt = parseWhen(r.since);
+  return {
+    id: String(r.id),
+    ...(r.replaces !== undefined ? { replaces: String(r.replaces) } : {}),
+    recorded: minute(r.set_at),
+    recordedAt: Date.parse(r.set_at),
+    ...(r.since && sinceAt !== undefined ? { set: r.since, setAt: sinceAt } : {}),
+    keeps: keepsOf(r).map((k) => ({ at: minute(k.at), atMs: Date.parse(k.at), because: k.because, ...(k.drop_if ? { dropIf: k.drop_if } : {}) })),
+  };
+}
+
+/** A record as the shared rule shape (agents/mcp/src/rules.ts), for the reflection's cost lines.
+ *  With every record (`all`), a revision gets its lineage: its cost counts from the first rule
+ *  of its chain, and the keeps of the whole chain are its keeps. */
+export function sharedRule(r: RuleRecord, all: RuleRecord[] = [r]): Rule {
+  const sinceAt = parseWhen(r.since);
+  const chain = revisionChain(all.map(step), String(r.id));
   return {
     id: String(r.id),
     rule: r.rule,
@@ -59,7 +87,7 @@ export function sharedRule(r: RuleRecord): Rule {
     ...(Number.isFinite(Date.parse(r.set_at)) ? { recordedAt: Date.parse(r.set_at) } : {}),
     ...(r.applies ? { applies: r.applies } : {}),
     ...(r.enforced_by ? { where: r.enforced_by } : {}),
-    ...(r.kept ? { kept: { at: minute(r.kept.at), because: r.kept.because } } : {}),
+    ...lineageOf(chain.length ? chain : [step(r)]),
   };
 }
 
@@ -124,6 +152,12 @@ export class Notes {
     return this.ruleRecords().filter((r) => !r.dropped);
   }
 
+  /** The rules in force in the shared shape, each with its lineage and keep history. */
+  sharedRules(): Rule[] {
+    const all = this.ruleRecords();
+    return all.filter((r) => !r.dropped).map((r) => sharedRule(r, all));
+  }
+
   #saveRules(all: RuleRecord[]): void {
     writeFileSync(join(this.home, "rules.json"), JSON.stringify(all, null, 2));
   }
@@ -161,14 +195,18 @@ export class Notes {
     return record;
   }
 
-  /** Keep a rule after looking at its cost, with the reason. */
-  keepRule(id: number, because: string, now = new Date()): string {
+  /** Keep a rule after looking at its cost, with the reason (and what would make the agent drop
+   *  it): added to the rule's keeps, which the next stall review shows back. */
+  keepRule(id: number, because: string, now = new Date(), dropIf?: string): string {
     const all = this.ruleRecords();
     const rule = all.find((r) => r.id === id && !r.dropped);
     if (!rule) return `No rule #${id} in force (rules lists them).`;
-    rule.kept = { at: now.toISOString(), because: because.trim() };
+    const keep: RuleKeep = { at: now.toISOString(), because: because.trim(), ...(dropIf?.trim() ? { drop_if: dropIf.trim() } : {}) };
+    rule.keeps = [...keepsOf(rule), keep];
+    delete rule.kept;
     this.#saveRules(all);
-    return `Kept rule #${id}: ${rule.rule} (because ${rule.kept.because}).`;
+    const kept = sharedRule(rule, all).keeps?.length ?? 1;
+    return `Kept rule #${id}: ${rule.rule} (because ${keep.because}${keep.drop_if ? `; drop if ${keep.drop_if}` : ""}). Kept ${kept === 1 ? "once" : `${kept} times`} so far, revisions included.`;
   }
 
   /** Drop a rule: it stays in rules.json as history. */
@@ -184,13 +222,17 @@ export class Notes {
 
   /** The rules in force, one line each. */
   describeRules(): string {
-    const rules = this.rules();
+    const rules = this.sharedRules();
     if (!rules.length) return "No rules recorded.";
     return rules
-      .map((r) => {
-        const s = sharedRule(r);
+      .map((s) => {
+        const first = s.lineage ? `first set ${s.lineage.first} as #${s.lineage.rootId}, revised ${s.lineage.revisedAt.length === 1 ? "once" : `${s.lineage.revisedAt.length} times`}; ` : "";
         const when = s.set ? `set ${s.set}; recorded ${s.recorded}` : `recorded ${s.recorded}`;
-        return `#${r.id} ${r.rule} (${when}; why: ${r.why}${r.applies ? `; applies to ${r.applies}` : ""}${r.enforced_by ? `; in ${r.enforced_by}` : ""})${r.kept ? ` · kept ${minute(r.kept.at)} because ${r.kept.because}` : ""}`;
+        const last = s.keeps?.at(-1);
+        const kept = last
+          ? ` · kept ${s.keeps!.length > 1 ? `${s.keeps!.length} times, last ` : ""}${last.at} because ${last.because}${last.dropIf ? ` (drop if: ${last.dropIf})` : ""}`
+          : "";
+        return `#${s.id} ${s.rule} (${first}${when}; why: ${s.why}${s.applies ? `; applies to ${s.applies}` : ""}${s.where ? `; in ${s.where}` : ""})${kept}`;
       })
       .join("\n");
   }
@@ -364,7 +406,7 @@ export function notesServer(notes: Notes) {
       ),
       tool(
         "rule_set",
-        "Record a rule you set yourself: a limit on your own play (a road or area you will not enter, a zone you skip, a mob you refuse, a quest you abandon, a fact you override, a hold you keep), with why and what carries it out (a module, a fact override, a MEMORY.md note). Every reflection lists your rules with what playing under each has cost since it was set. Recording a rule you made earlier (it is in your notes or memory): give since, when you first made it (YYYY-MM-DD or YYYY-MM-DD HH:MM, your local time), so its cost counts from then and not from now. Revising a rule: give replaces (its id). A rule a module enforces can instead be a header line in that module: `-- rule: what | why: reason | set: YYYY-MM-DD HH:MM` (the why or set field is required there).",
+        "Record a rule you set yourself: a limit on your own play (a road or area you will not enter, a zone you skip, a mob you refuse, a quest you abandon, a fact you override, a hold you keep), with why and what carries it out (a module, a fact override, a MEMORY.md note). Every reflection lists your rules with what playing under each has cost since it was set. Recording a rule you made earlier (it is in your notes or memory): give since, when you first made it (YYYY-MM-DD or YYYY-MM-DD HH:MM, your local time), so its cost counts from then and not from now. Revising a rule: give replaces (its id); a revision is the same rule, so its cost still counts from when its first version was set, and its keeps carry over. A rule a module enforces can instead be a header line in that module: `-- rule: what | why: reason | set: YYYY-MM-DD HH:MM` (the why or set field is required there).",
         {
           rule: z.string().min(1),
           why: z.string().min(1),
@@ -380,9 +422,9 @@ export function notesServer(notes: Notes) {
       ),
       tool(
         "rule_keep",
-        "You looked at a rule's cost and keep it: record why. The reason is shown next to the rule at the next reflection.",
-        { id: z.number().int(), because: z.string().min(1) },
-        async ({ id, because }) => text(notes.keepRule(id, because)),
+        "You looked at a rule's cost and keep it: record why, and (drop_if) what would make you drop it. At a stall a concrete change is the expected answer and a keep is the exception: it needs an argument, and one that names something different from your last keep's reason. Every keep is kept, revisions included: the next stall review shows how often you have kept or rewritten the rule during the stall, your last reasons, and asks whether your drop_if is true now.",
+        { id: z.number().int(), because: z.string().min(1), drop_if: z.string().optional() },
+        async ({ id, because, drop_if }) => text(notes.keepRule(id, because, new Date(), drop_if)),
       ),
       tool(
         "rule_drop",

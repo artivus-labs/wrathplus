@@ -10,7 +10,9 @@
 // facts that say otherwise. The rules the agent set itself (rule_set, `-- rule:` module headers)
 // are listed with what has happened since each was set; and when experience or quests have been
 // flat for several reviews (agents/mcp/src/rules.ts), the review states it and asks for a decision:
-// a change, or a recorded reason to keep things as they are. Which change is never suggested.
+// a concrete change is the expected answer, and keeping things as they are takes an argument. The
+// rules kept or rewritten again and again during the stall are shown with the agent's own reasons,
+// and its last `keep:` note is quoted back. Which change is never suggested, and nothing is enforced.
 
 import type { Change, ModuleVersions } from "./modules.ts";
 import { line as changeLine } from "./modules.ts";
@@ -405,18 +407,21 @@ export class Reflection {
     const w = this.#window;
     // A window spent mostly out of the world (the client at the login screen) neither counts toward
     // a stall nor ends one.
-    const stall = this.#stalls.add({ minutes: score.window_minutes, xp: w.xp, quests: w.quests, counted: w.inWorld > 0 && w.inWorld * 2 >= w.samples });
+    const stall = this.#stalls.add({ minutes: score.window_minutes, xp: w.xp, quests: w.quests, counted: w.inWorld > 0 && w.inWorld * 2 >= w.samples, at: now });
     const rules = this.options.rules?.() ?? [];
     const measure = rules.length ? this.options.measure?.() : undefined;
+    const memory = this.options.memory?.() ?? "";
+    const lastSaid = lastKeepNote(memory);
+    const history = { rules, now, ...(lastSaid ? { lastSaid } : {}) };
     const text = digest(reasons, w, score, this.options.fast?.(), this.options.versions?.changelog(undefined, 200) ?? [], {
-      memory: this.options.memory?.() ?? "",
+      memory,
       ...(this.#facts ? { facts: this.#facts } : {}),
       rules: rules.map((r) => {
         const from = costStart(r);
         return ruleLine(r, from === undefined ? undefined : measure?.(from));
       }),
       ...(stall && rules.some(fromRecordOnly) ? { rulesNote: OLDER_THAN_RECORD } : {}),
-      ...(stall ? { decision: decisionRequest(stall, KEEP, rules.length) } : {}),
+      ...(stall ? { decision: decisionRequest(stall, KEEP, rules.length, "reviews", history) } : {}),
     });
     this.reviews++;
     this.#pending.clear();
@@ -525,7 +530,16 @@ export const OLDER_THAN_RECORD =
 
 /** How a reasoned keep is recorded here, for the decision a stall asks for. */
 export const KEEP =
-  "rule_keep(id, because) for each rule you keep, and a MEMORY.md line starting \"keep: because\" for anything else you keep";
+  "rule_keep(id, because, drop_if) for each rule you keep, and a MEMORY.md line starting \"keep: because\" for anything else you keep";
+
+/** The last MEMORY.md line starting `keep:` (what the agent last kept besides rules, in its own
+ *  words), quoted back at a stall as it was written: never parsed. */
+export function lastKeepNote(memory: string): string | undefined {
+  return memory
+    .split("\n")
+    .map((l) => l.trim().replace(/^[-*]\s+/, ""))
+    .findLast((l) => /^keep:/i.test(l));
+}
 
 /** Said with a stall when no rule is recorded. */
 export const NO_RULES =

@@ -72,7 +72,9 @@ test("rules the agent sets itself round-trip with why, when and what carries the
     where: "paladin.zonehold (zone_fit forced ok)",
   });
   expect(notes.keepRule(1, "Rockjaw still kills at level 14", new Date("2026-11-28T08:00:00Z"))).toContain("Kept rule #1");
-  expect(sharedRule(notes.rules()[0]!).kept).toEqual({ at: "2026-11-28 08:00Z", because: "Rockjaw still kills at level 14" });
+  expect(sharedRule(notes.rules()[0]!).keeps).toEqual([
+    { at: "2026-11-28 08:00Z", atMs: Date.UTC(2026, 10, 28, 8), because: "Rockjaw still kills at level 14" },
+  ]);
   expect(notes.keepRule(9, "x")).toContain("No rule #9");
   // A revision drops the old rule and records the new one; a drop keeps the history.
   const revised = notes.setRule({ rule: "no walk south of y -1300", why: "the deaths were at y -1150", replaces: 1 });
@@ -131,5 +133,49 @@ test("a rule made before it was recorded keeps when it was made (since), apart f
     "Rule #2 recorded: skip Redridge (made 2026-11-27 16:25).",
   );
   expect(sharedRule(notes.rules()[0]!).setAt).toBe(new Date(2026, 10, 27, 16, 25).getTime());
+  rmSync(home, { recursive: true });
+});
+
+test("keeps are a history: each rule_keep appends, with what would make the agent drop the rule, and a revision carries them", async () => {
+  const home = scratch();
+  const notes = new Notes(home);
+  notes.setRule({ rule: "no walk south of y -1000", why: "2 deaths on the road" }, new Date("2026-11-28T01:22:00Z"));
+  expect(notes.keepRule(1, "the road kills", new Date("2026-11-28T02:00:00Z"))).toBe(
+    "Kept rule #1: no walk south of y -1000 (because the road kills). Kept once so far, revisions included.",
+  );
+  expect(notes.keepRule(1, "still level 14", new Date("2026-11-28T02:30:00Z"), " I reach level 16 ")).toContain("Kept 2 times so far");
+  expect(notes.rules()[0]!.keeps).toEqual([
+    { at: "2026-11-28T02:00:00.000Z", because: "the road kills" },
+    { at: "2026-11-28T02:30:00.000Z", because: "still level 14", drop_if: "I reach level 16" },
+  ]);
+  // A revision is a new record; the keeps of the chain are its keeps, and its cost counts from the first.
+  notes.setRule({ rule: "no walk south of y -1100", why: "same road", replaces: 1 }, new Date("2026-11-28T05:00:00Z"));
+  const call = await connect(notesServer(notes));
+  expect((await call("rule_keep", { id: 2, because: "a third reason", drop_if: "a group forms" })).text).toContain("Kept 3 times so far");
+  const [shared] = notes.sharedRules();
+  expect(shared!.lineage).toEqual({ rootId: "1", first: "2026-11-28 01:22Z", firstAt: Date.UTC(2026, 10, 28, 1, 22), revisedAt: [Date.UTC(2026, 10, 28, 5)] });
+  expect(shared!.keeps?.map((k) => [k.because, k.dropIf])).toEqual([
+    ["the road kills", undefined],
+    ["still level 14", "I reach level 16"],
+    ["a third reason", "a group forms"],
+  ]);
+  expect(notes.describeRules()).toMatch(
+    /^#2 no walk south of y -1100 \(first set 2026-11-28 01:22Z as #1, revised once; recorded 2026-11-28 05:00Z; why: same road\) · kept 3 times, last .*Z because a third reason \(drop if: a group forms\)$/,
+  );
+  // Without every record, a record stands alone.
+  expect(sharedRule(notes.rules()[0]!).lineage).toBeUndefined();
+  // An older file's single `kept` reads as one keep, and the next keep appends to it.
+  writeFileSync(join(home, "rules.json"), JSON.stringify([{ id: 1, rule: "old", why: "w", set_at: "2026-11-27T12:00:00.000Z", kept: { at: "2026-11-27T13:00:00.000Z", because: "legacy" } }]));
+  expect(new Notes(home).keepRule(1, "new", new Date("2026-11-27T14:00:00Z"))).toContain("Kept 2 times so far");
+  expect(new Notes(home).rules()[0]).toEqual({
+    id: 1,
+    rule: "old",
+    why: "w",
+    set_at: "2026-11-27T12:00:00.000Z",
+    keeps: [
+      { at: "2026-11-27T13:00:00.000Z", because: "legacy" },
+      { at: "2026-11-27T14:00:00.000Z", because: "new" },
+    ],
+  });
   rmSync(home, { recursive: true });
 });

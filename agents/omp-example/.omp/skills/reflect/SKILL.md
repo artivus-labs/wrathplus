@@ -14,7 +14,12 @@ description: Review how the character is doing from the scorecard, needs and the
    "UI_ERROR_MESSAGE", "CHAT_MSG_WHISPER"], limit: 100}` for recent failures, refusals and
    deaths; `run_snippet: return Goals.list(), Goals.state, Goals.log` for what the runner is stuck on.
    `list_files`, `read_file` and `read_lua_doc` for the code involved.
-4. **Choose at most two changes**, each aimed at a weak objective without giving up another:
+4. **Choose at most two changes**, each aimed at a weak objective without giving up another.
+   On a stall the task names, a change is the expected answer, and the character's own rules
+   (`-- rule:` headers, `notes/rules.md`) are candidates like any module: if they are the cause,
+   revising or dropping one is the change. Keeping a rule takes an argument: first the strongest
+   case for dropping or loosening it, then why it still holds, different from its last `kept:`
+   reason. Otherwise:
    e.g. a death cause (pull size, rest band, flee threshold), idle time (a goal that keeps
    blocking), a need (a profession not trained, gear not upgraded, no travel to a fitting zone).
    Prefer tuning named thresholds over rewriting logic.

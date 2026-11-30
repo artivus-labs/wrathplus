@@ -19,6 +19,11 @@
 // rule_set without `since`): the cost line then says "since recorded", so a rule made before
 // its record does not look cheaper than it was.
 //
+// A harness that keeps a store of rules (agents/example's rules.json) also knows each rule's
+// revisions and every keep: a revised rule's cost counts from the first rule of its chain, and at a
+// stall the rules kept or rewritten again and again are shown with the agent's own reasons, so
+// every review does not look like the first.
+//
 // Both example harnesses use this: agents/example (its rule tools, and module headers) and
 // agents/omp-example (module headers and notes/rules.md).
 
@@ -43,8 +48,78 @@ export interface Rule {
   applies?: string;
   /** Where it lives: the module that enforces it, or the notes it is written in. */
   where?: string;
-  /** The last reasoned keep: when, and why. */
-  kept?: { at?: string; because: string };
+  /** The last reasoned keep: when, and why (harnesses that keep only the last one). */
+  kept?: Keep;
+  /** Every reasoned keep along the rule's lineage, oldest first (harnesses that keep a history). */
+  keeps?: Keep[];
+  /** Where a revised rule comes from: the first rule of its chain of revisions. */
+  lineage?: Lineage;
+}
+
+/** A reasoned keep: when, why, and what the agent said would make it drop the rule. */
+export interface Keep {
+  at?: string;
+  /** `at`, parsed (ms since the epoch). */
+  atMs?: number;
+  because: string;
+  /** "What would make you drop it", in the agent's words. */
+  dropIf?: string;
+}
+
+/** A rule's chain of revisions, from its first rule. Its cost and age count from `firstAt`. */
+export interface Lineage {
+  /** The first rule's id. */
+  rootId: string;
+  /** The earliest time along the chain (a rule's `set`, or its record), as written. */
+  first: string;
+  firstAt: number;
+  /** When each revision was recorded (ms), oldest first: one for each rule after the first. */
+  revisedAt: number[];
+}
+
+/** One record of a harness's rule store, for following revisions (agents/example's rules.json). */
+export interface RuleStep {
+  id: string;
+  /** The rule this one revised. */
+  replaces?: string;
+  /** When it was recorded, as written and parsed. */
+  recorded: string;
+  recordedAt: number;
+  /** When the agent says it made it, as written and parsed. */
+  set?: string;
+  setAt?: number;
+  keeps?: Keep[];
+}
+
+/** A rule's chain of revisions, first rule first, ending with `id`: `replaces` followed back to a
+ *  rule that revised nothing. A rule dropped for good ends its chain: a rule set later without
+ *  `replaces` starts a chain of its own. Empty when `id` is not among the steps. */
+export function revisionChain(steps: RuleStep[], id: string): RuleStep[] {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const out: RuleStep[] = [];
+  const seen = new Set<string>();
+  for (let s = byId.get(id); s && !seen.has(s.id); s = s.replaces === undefined ? undefined : byId.get(s.replaces)) {
+    seen.add(s.id);
+    out.unshift(s);
+  }
+  return out;
+}
+
+/** The keep history and lineage of a chain's last rule (`revisionChain`): the keeps of every rule
+ *  along it, oldest first, and, when it revised anything, where the chain starts: the earliest
+ *  `set` or record along it (a `since` the agent gave wins where it is earlier than the first rule). */
+export function lineageOf(chain: RuleStep[]): Pick<Rule, "keeps" | "lineage"> {
+  const root = chain[0];
+  if (!root) return {};
+  const keeps = chain.flatMap((s) => s.keeps ?? []).sort((a, b) => (a.atMs ?? 0) - (b.atMs ?? 0));
+  const out: Pick<Rule, "keeps" | "lineage"> = keeps.length ? { keeps } : {};
+  if (chain.length < 2) return out;
+  let first = { text: root.recorded, at: root.recordedAt };
+  for (const s of chain) {
+    if (s.recordedAt < first.at) first = { text: s.recorded, at: s.recordedAt };
+    if (s.set && s.setAt !== undefined && s.setAt < first.at) first = { text: s.set, at: s.setAt };
+  }
+  return { ...out, lineage: { rootId: root.id, first: first.text, firstAt: first.at, revisedAt: chain.slice(1).map((s) => s.recordedAt) } };
 }
 
 /** `2026-11-27 16:25`, `2026-11-27T16:25Z`, `2026-11-27`, `2026-11-27T16:25:10.223+10:00`: ms
@@ -92,14 +167,16 @@ export function parseRuleLine(line: string, where?: string): Rule | undefined {
   return rule;
 }
 
-/** When a rule's cost counts from: when it was made, else when it was recorded. */
+/** When a rule's cost counts from: the start of its lineage for a revised rule, else when it was
+ *  made, else when it was recorded. */
 export function costStart(rule: Rule): number | undefined {
-  return rule.setAt ?? rule.recordedAt;
+  return rule.lineage?.firstAt ?? rule.setAt ?? rule.recordedAt;
 }
 
-/** True when a rule's cost counts only from its record (no `set` date: it may be older). */
+/** True when a rule's cost counts only from its record (no `set` date: it may be older). A revised
+ *  rule counts from its first rule, and says so. */
 export function fromRecordOnly(rule: Rule): boolean {
-  return rule.setAt === undefined && rule.recordedAt !== undefined;
+  return !rule.lineage && rule.setAt === undefined && rule.recordedAt !== undefined;
 }
 
 /** The rule lines of a Lua module's header: the comment block at its top. A header line counts
@@ -224,26 +301,33 @@ export function costText(cost: Cost): string {
 
 /** One line for a rule and its cost (`cost`: measured from `costStart(rule)`):
  *  `rule "no walk south of y -1000" (set 2026-11-26 14:10, why: 2 deaths on the Rockjaw road; in paladin.zonehold) · since: 0 XP over 9.0 h, 0 quests, 0 deaths`.
- *  With no set date but a record date it reads `(recorded 2026-11-28 01:22Z; ...) · since recorded: ...`. */
+ *  With no set date but a record date it reads `(recorded 2026-11-28 01:22Z; ...) · since recorded: ...`.
+ *  A revised rule reads `(first set 2026-11-28 01:22Z as #1, revised 7 times; ...) · since first set: ...`. */
 export function ruleLine(rule: Rule, cost: Cost | undefined): string {
   const label = rule.id ? `#${rule.id}` : "";
   const recordOnly = fromRecordOnly(rule);
+  const line = rule.lineage;
   const about = [
-    rule.set ? `set ${rule.set}` : "",
-    !rule.set && rule.recorded ? `recorded ${rule.recorded}` : "",
+    line ? `first set ${line.first} as #${line.rootId}, revised ${plural(line.revisedAt.length, "time")}` : "",
+    !line && rule.set ? `set ${rule.set}` : "",
+    !line && !rule.set && rule.recorded ? `recorded ${rule.recorded}` : "",
     rule.why ? `why: ${clip(rule.why, 140)}` : "",
     rule.applies ? `applies to ${clip(rule.applies, 80)}` : "",
     rule.where ? `in ${rule.where}` : "",
   ].filter(Boolean);
   const head = `${label ? `${label} ` : ""}rule "${clip(rule.rule, 140)}"${about.length ? ` (${about.join("; ")})` : ""}`;
-  const sinceWord = recordOnly ? "since recorded" : "since";
+  const sinceWord = line ? "since first set" : recordOnly ? "since recorded" : "since";
   const since =
     costStart(rule) === undefined
       ? "since: not known (no set date)"
       : cost
         ? `${sinceWord}: ${costText(cost)}`
         : `${sinceWord}: no measurements`;
-  const kept = rule.kept ? ` · kept${rule.kept.at ? ` ${rule.kept.at}` : ""} because ${clip(rule.kept.because, 140)}` : "";
+  const last = rule.keeps?.at(-1) ?? rule.kept;
+  const times = (rule.keeps?.length ?? 0) > 1 ? ` ${rule.keeps!.length} times, last` : "";
+  const kept = last
+    ? ` · kept${times}${last.at ? ` ${last.at}` : ""} because ${clip(last.because, 140)}${last.dropIf ? ` (drop if: ${clip(last.dropIf, 140)})` : ""}`
+    : "";
   return `${head} · ${since}${kept}`;
 }
 
@@ -256,6 +340,8 @@ export interface StallWindow {
   quests: number;
   /** False when the window does not count (the client was out of the world for most of it). */
   counted?: boolean;
+  /** When the window ended (ms): with it, a stall knows when it began. */
+  at?: number;
 }
 
 export interface StallOptions {
@@ -280,6 +366,9 @@ export interface Stall {
   /** Which objectives crossed their threshold. */
   xp: boolean;
   quests: boolean;
+  /** When the flat run began (ms), when the windows carry their times: the earlier start of the
+   *  objectives that are flat. */
+  since?: number;
 }
 
 /** Follows the windows and says when an objective has been flat long enough to ask for a decision. */
@@ -288,6 +377,9 @@ export class StallWatch {
   #xpWindows = 0;
   #xpMinutes = 0;
   #questMinutes = 0;
+  #lastAt: number | undefined;
+  #xpSince: number | undefined;
+  #questSince: number | undefined;
 
   constructor(options: Partial<StallOptions> = {}) {
     this.options = { ...STALL_DEFAULTS, ...options };
@@ -295,16 +387,25 @@ export class StallWatch {
 
   /** Add a window; the stall it makes, if any. */
   add(w: StallWindow): Stall | undefined {
+    const start = this.#lastAt ?? (w.at === undefined ? undefined : w.at - w.minutes * 60_000);
+    if (w.at !== undefined) this.#lastAt = w.at;
     if (w.counted === false) return this.current;
     if (w.xp > 0) {
       this.#xpWindows = 0;
       this.#xpMinutes = 0;
+      this.#xpSince = undefined;
     } else {
+      this.#xpSince ??= start;
       this.#xpMinutes += w.minutes;
       if (w.minutes >= this.options.minWindowMinutes) this.#xpWindows++;
     }
-    if (w.quests > 0) this.#questMinutes = 0;
-    else this.#questMinutes += w.minutes;
+    if (w.quests > 0) {
+      this.#questMinutes = 0;
+      this.#questSince = undefined;
+    } else {
+      this.#questSince ??= start;
+      this.#questMinutes += w.minutes;
+    }
     return this.current;
   }
 
@@ -312,7 +413,15 @@ export class StallWatch {
     const xp = this.options.xpWindows > 0 && this.#xpWindows >= this.options.xpWindows;
     const quests = this.options.questHours > 0 && this.#questMinutes >= this.options.questHours * 60;
     if (!xp && !quests) return undefined;
-    return { xpWindows: this.#xpWindows, xpMinutes: this.#xpMinutes, questMinutes: this.#questMinutes, xp, quests };
+    const starts = [xp ? this.#xpSince : undefined, quests ? this.#questSince : undefined].filter((t) => t !== undefined);
+    return {
+      xpWindows: this.#xpWindows,
+      xpMinutes: this.#xpMinutes,
+      questMinutes: this.#questMinutes,
+      xp,
+      quests,
+      ...(starts.length ? { since: Math.min(...starts) } : {}),
+    };
   }
 }
 
@@ -325,9 +434,64 @@ export function stallText(stall: Stall, unit = "reviews"): string {
   return `STALL: ${parts.join("; ")}.`;
 }
 
-/** The decision a stall asks for. `keep` says how this harness records a reasoned keep. Which
- *  change to make is never suggested: that is the planner's. */
-export function decisionRequest(stall: Stall, keep: string, rules: number, unit = "reviews"): string {
-  const own = rules > 0 ? " That change may be to revise or drop one of your own rules listed above." : "";
-  return `${stallText(stall, unit)} This is a decision point. Either make one concrete change that could end the stall, and name it.${own} Or decide to keep things as they are and record why: ${keep}. "No change" without a reason is not an answer.`;
+/** What a harness that keeps its rules' history adds to a stall's decision. */
+export interface StallHistory {
+  /** The rules, with their keeps and lineage (`Rule.keeps`, `Rule.lineage`). */
+  rules: Rule[];
+  /** Now (ms). */
+  now: number;
+  /** What the agent recorded keeping at its last stall review, besides rules (its words). */
+  lastSaid?: string;
+}
+
+/** Said under the rules kept or rewritten again and again during a stall. */
+export const STRONGEST_CASE =
+  "Keeping it again has not ended the stall. Before you decide, write the strongest case for dropping or loosening it, in one or two sentences; then decide. A keep is still yours to record, but it should name something different from your last keep's reason.";
+
+const stamp = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")}Z`;
+
+/** A rule kept or revised at two or more reviews since `since`: what it has been through during
+ *  the stall, in the agent's own words. Undefined for any other rule. */
+export function keptAgainLine(rule: Rule, since: number, now: number): string | undefined {
+  const keeps = (rule.keeps ?? []).filter((k) => k.atMs !== undefined && k.atMs >= since);
+  const revised = (rule.lineage?.revisedAt ?? []).filter((t) => t >= since);
+  if (keeps.length + revised.length < 2) return undefined;
+  const first = Math.min(...keeps.map((k) => k.atMs!), ...revised);
+  const what = [keeps.length ? `kept ${plural(keeps.length, "time")}` : "", revised.length ? `rewritten ${plural(revised.length, "time")}` : ""]
+    .filter(Boolean)
+    .join(" and ");
+  const label = rule.id ? `#${rule.id} ` : "";
+  const out = [`- ${label}"${clip(rule.rule, 100)}": ${what} during this stall, over ${span((now - first) / 3_600_000)}.`];
+  const reasons = (rule.keeps ?? []).slice(-2);
+  if (reasons.length) {
+    const quoted = reasons.map((k) => `"${clip(k.because, 200)}"${k.at ? ` (${k.at})` : ""}`).join("; ");
+    out.push(`Your last ${reasons.length === 1 ? "reason" : "reasons"}: ${quoted}.`);
+  }
+  const dropIf = (rule.keeps ?? []).findLast((k) => k.dropIf)?.dropIf;
+  if (dropIf) out.push(`You said you would drop it if: "${clip(dropIf, 200)}". Is that true now?`);
+  return out.join(" ");
+}
+
+/** The decision a stall asks for. The expected answer is a concrete change; keeping things as they
+ *  are is the exception, and takes an argument. `keep` says how this harness records a reasoned
+ *  keep. With `history` (a harness that keeps its rules' keeps and revisions), each rule kept or
+ *  rewritten again and again during this stall is shown with its own reasons, and the agent is
+ *  asked for the strongest case against it first. Which change to make is never suggested, and
+ *  nothing is enforced: keeping stays possible. */
+export function decisionRequest(stall: Stall, keep: string, rules: number, unit = "reviews", history?: StallHistory): string {
+  const own =
+    rules > 0
+      ? " If your own rules are the cause, changing them is the concrete change: revise or drop one of your own rules listed above."
+      : "";
+  const head = `${stallText(stall, unit)} This is a decision point, and the expected answer is one concrete change that could end the stall: make it now, and name it.${own}`;
+  const tail = `Keeping things as they are is the exception, and it takes an argument: ${keep}. "No change" without a reason is not an answer.`;
+  const block: string[] = [];
+  if (history && stall.since !== undefined) {
+    const lines = history.rules.flatMap((r) => keptAgainLine(r, stall.since!, history.now) ?? []);
+    if (lines.length) {
+      block.push(`Rules you have kept or rewritten again and again since this stall began (${stamp(stall.since)}):`, ...lines, STRONGEST_CASE);
+    }
+  }
+  if (history?.lastSaid) block.push(`Last stall review you said: "${clip(history.lastSaid, 300)}". If you named a next step there, this review is the time to take it.`);
+  return block.length ? `${head}\n${block.join("\n")}\n${tail}` : `${head} ${tail}`;
 }
