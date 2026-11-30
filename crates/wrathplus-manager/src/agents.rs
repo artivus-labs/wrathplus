@@ -66,10 +66,39 @@ pub(crate) fn load(config: &Config) -> Result<Vec<Agent>> {
     }
 }
 
+/// Publish the registry whole: written beside it, then renamed over it, so a reader (the console,
+/// `bun run agent`) sees the old list or the new one, never part of one. Callers hold [`lock`].
 fn save(config: &Config, list: &[Agent]) -> Result<()> {
     std::fs::create_dir_all(root(config)).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(registry(config), bytes).map_err(|e| format!("agents.json: {e}"))
+    let temporary = root(config).join(format!("agents.json.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, registry(config)))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("agents.json: {e}")
+        })
+}
+
+/// The registry's owner for the length of one change: an exclusive OS file lock on
+/// `agents/agents.lock`, held from reading the list through the realm account and the secrets
+/// to publishing it, so concurrent `wrathplus-manager agents` runs and the Manager's own Agents
+/// page take turns and never hand out one port twice or drop each other's agent. The OS releases
+/// it when the holder exits, so a crash leaves no stale lock.
+pub(crate) struct RegistryLock(#[allow(dead_code)] std::fs::File);
+
+pub(crate) fn lock(config: &Config) -> Result<RegistryLock> {
+    std::fs::create_dir_all(root(config)).map_err(|e| e.to_string())?;
+    let path = root(config).join("agents.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("Lock {}: {e}", path.display()))?;
+    Ok(RegistryLock(file))
 }
 
 /// `Scout` → `AGENTSCOUT`: letters and digits only, at most 16, as account names allow.
@@ -142,6 +171,7 @@ pub(crate) fn create_with(
     port: Option<u16>,
     realm: &mut Realm<'_>,
 ) -> Result<Agent> {
+    let _lock = lock(config)?;
     let mut list = load(config)?;
     let account = account_for(name)?;
     if list.iter().any(|a| a.account == account) {
@@ -177,6 +207,11 @@ pub(crate) fn create_with(
 
 /// Forget an agent in the Manager. The realm account and its characters stay.
 pub(crate) fn forget(config: &Config, account: &str) -> Result<Vec<Agent>> {
+    let _lock = lock(config)?;
+    forget_locked(config, account)
+}
+
+fn forget_locked(config: &Config, account: &str) -> Result<Vec<Agent>> {
     let mut list = load(config)?;
     list.retain(|a| a.account != account);
     save(config, &list)?;
@@ -190,7 +225,8 @@ pub(crate) fn remove(config: &Config, account: &str, delete_files: bool) -> Resu
     if account.is_empty() || !account.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(format!("{account:?} is not an agent account"));
     }
-    forget(config, account)?;
+    let _lock = lock(config)?;
+    forget_locked(config, account)?;
     let dir = home(config, account);
     if delete_files && dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
