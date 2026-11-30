@@ -37,21 +37,21 @@ pub(super) struct StateMemory {
     last_cd_trace: Option<Instant>,
 }
 
-/// A slot after the macro indirection (`0x4e5a50`), as the usable compute `0x4e5050` reads it.
+/// A slot after the macro indirection, as the usable compute `0x5a9e20` reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotResolve {
-    /// A spell or item slot, or a macro whose bound spell is live (`[rec+0x564] > 0`).
+    /// A spell or item slot, or a macro whose bound item or spell is live (`[rec+0x564] > 0`).
     Action(u8, u32),
-    /// A macro that casts nothing (`[rec+0x564] == 0`): usable while it exists (`0x4e5030`),
-    /// with no cooldown, range or check (`0x4e50f4`-`0x4e516f`).
+    /// A macro that casts nothing (`[rec+0x564] == 0`): usable while it exists (`0x5aa063`),
+    /// with no cooldown, range or check.
     BareMacro,
-    /// Grey with nothing to report: a `/cast` that did not resolve (`-1`, refused at
-    /// `0x4e518b`), or a macro that no longer exists.
+    /// Grey with nothing to report: a line that did not resolve (`-1`, refused at `0x5aa175`),
+    /// or a macro that no longer exists.
     Dead,
 }
 
-/// Resolves a slot through its macro: every `Is*Action`/`GetActionCooldown` binding goes through
-/// `0x4e5a50`, so a macro bound to Fireball (or to an item) is that slot, its own icon aside.
+/// Resolves a slot through its macro (`0x5a8070`, `0x5a8c30`, under every `Is*Action` and
+/// `GetActionCooldown`): a macro bound to Fireball, or to an item, is that slot, its icon aside.
 fn resolve_through_macro(
     kind: u8,
     action: u32,

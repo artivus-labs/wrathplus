@@ -1,6 +1,7 @@
 //! The app half of `wrathplus_ui::script::macros`: the icon chooser's catalog, the files under
-//! `wrathplus-config/macros/`, the runner, and the bound spell the action bar reads. 1.12 macros are
-//! client state only: no opcode carries them, and the reference saves them to `macros-cache.txt`.
+//! `wrathplus-config/macros/`, the runner, and the view of each record the action bar reads.
+//! Macros are client state only: no opcode carries them, and the reference saves them to
+//! `macros-cache.txt`.
 
 use bevy::prelude::*;
 
@@ -25,13 +26,36 @@ pub(crate) struct MacroFiles {
     identity: crate::app_core::vm_memo::VmMemo<Option<(String, String)>>,
 }
 
-/// Macro id to its bound spell, the reference's `[rec+0x564]` (read by `0x4e5ba0`), which an
-/// action-bar macro slot's state reads through. A missing entry names no macro, which `0x4e5030`
-/// greys, unlike a macro that casts nothing.
+/// Macro id to what its record binds (`[rec+0x564]`, `[rec+0x568]`), which an action-bar macro
+/// slot's state reads through (`0x5a8070`, `0x5a8c30`). A missing entry names no macro, which the
+/// usable compute greys, unlike a macro that casts nothing.
 #[derive(Resource, Default)]
 pub(crate) struct MacroBoundSpells(pub(crate) std::collections::HashMap<u32, BoundSpell>);
 
-pub(crate) use run::BoundSpell;
+/// A record's binding as the bar reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BoundSpell {
+    /// Spell 0, no item: a usable macro with no spell state (`0x5aa063`).
+    #[default]
+    None,
+    /// Spell -1: a chosen line that did not resolve, which the bar greys (`0x5aa175`).
+    Unresolved,
+    /// A spell id: the slot shows that spell's state.
+    Spell(u32),
+    /// An item id, which wins over the spell (`0x5a8070`): the slot shows that item's.
+    Item(u32),
+}
+
+impl BoundSpell {
+    fn of(r: &wrathplus_ui::script::MacroRecord) -> Self {
+        match (r.item, r.spell) {
+            (item, _) if item != 0 => Self::Item(item),
+            (_, spell) if spell > 0 => Self::Spell(spell as u32),
+            (_, 0) => Self::None,
+            _ => Self::Unresolved,
+        }
+    }
+}
 
 pub struct UiMacroPlugin;
 
@@ -49,7 +73,6 @@ impl Plugin for UiMacroPlugin {
                     // this frame reports its new spell's cooldown the same frame.
                     rebind_macro_spells
                         .in_set(crate::app_core::schedule::UiFeed)
-                        .after(crate::ui_chat::commands::build_slash_commands)
                         .before(crate::app_core::schedule::UnitFeed),
                     // In-world only: the per-character file needs the character.
                     load_macros
@@ -223,74 +246,25 @@ fn save_dirty_macros(script: Option<NonSendMut<UiScript>>, files: Res<MacroFiles
     }
 }
 
-/// Recompute every macro's bound spell when the macro table, a `SetMacroSpell`/`SetMacroItem` pair
-/// or the spell book changes: gated on the engine's two generations and on change detection over
-/// the action store.
+/// Re-read the records into the bar's view when the engine's records generation moves.
 fn rebind_macro_spells(
     script: Option<NonSendMut<UiScript>>,
-    actions: Res<crate::app_core::state::PlayerActions>,
-    table: Option<Res<crate::ui_chat::commands::SlashCommands>>,
     mut bound: ResMut<MacroBoundSpells>,
-    mut last_generation: Local<crate::app_core::vm_memo::VmMemo<Option<(u64, u64)>>>,
+    mut last_generation: Local<crate::app_core::vm_memo::VmMemo<Option<u64>>>,
 ) {
-    let (Some(mut script), Some(table)) = (script, table) else {
-        return;
-    };
+    let Some(script) = script else { return };
     // Per VM: a fresh VM restarts its generation at 0, which a bare memo would gate off for good.
     let last_generation = last_generation.get(&script);
-    let generation = (
-        script.macros_generation(),
-        script.macro_explicit_generation(),
-    );
-    if *last_generation == Some(generation) && !actions.is_changed() {
+    let generation = script.macro_records_generation();
+    if *last_generation == Some(generation) {
         return;
     }
     *last_generation = Some(generation);
-
-    let (macros, book) = (script.macros(), script.spellbook());
-    let mut fresh = std::collections::HashMap::new();
-    // By macro id, which the action words carry.
-    for m in macros.account.iter().chain(&macros.character) {
-        fresh.insert(m.id, run::bound_spell(&table, &m.body, &book));
-    }
-    // A `SetMacroSpell`/`SetMacroItem` pair replaces the body's (the record leaves the re-derive
-    // list, `0x565ad0`); the setters fire their slots' `ACTIONBAR_SLOT_CHANGED` (`0x5aa920`).
-    let explicit = script.macro_explicit_binds();
-    for (id, e) in &explicit {
-        if let Some(b) = fresh.get_mut(id) {
-            *b = run::explicit_bound(e);
-        }
-    }
-    // The engine's copy, for `GetActionAutocast`, re-pushed on every recompute so a fresh VM has
-    // it. The book flag is the player's unless a `SetMacroSpell` found the spell in the pet's.
-    script.set_macro_bindings(
-        fresh
-            .iter()
-            .map(|(&id, b)| {
-                let spell = match *b {
-                    BoundSpell::None | BoundSpell::Item(_) => 0,
-                    BoundSpell::Unresolved => -1,
-                    BoundSpell::Spell(id) => id as i32,
-                };
-                (
-                    id,
-                    wrathplus_ui::script::MacroBinding {
-                        spell,
-                        pet_book: explicit.get(&id).is_some_and(|e| e.pet_book),
-                    },
-                )
-            })
-            .collect(),
-    );
+    let fresh: std::collections::HashMap<u32, BoundSpell> = (script.macro_records().iter())
+        .map(|(&id, r)| (id, BoundSpell::of(r)))
+        .collect();
     if fresh != bound.0 {
-        let spells = fresh
-            .values()
-            .filter(|b| matches!(b, BoundSpell::Spell(_)))
-            .count();
-        debug!(
-            "ui_macro: {} macro(s), {spells} bound to a spell",
-            fresh.len()
-        );
+        debug!("ui_macro: {} macro record(s) bound", fresh.len());
         bound.0 = fresh;
     }
 }

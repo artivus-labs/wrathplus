@@ -84,9 +84,12 @@ pub struct SpellBookState {
 }
 
 impl super::UiScript {
-    /// Replace the book; the app fires `SPELLS_CHANGED` on its own diff.
+    /// Replace the book; the app fires `SPELLS_CHANGED` on its own diff, after the unresolved
+    /// macros are read again (`0x53cea3`). Labelled: on every push, which the rebuild's edge
+    /// narrows; a macro's result moves only with the book.
     pub fn set_spellbook(&mut self, state: SpellBookState) {
         self.model_mut().spellbook = state;
+        super::wrath_macro_reader::rerun_unresolved(&self.lua);
     }
 
     /// Replace the pet's book; the app fires `SPELLS_CHANGED`, which the reference fires for both

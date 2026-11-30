@@ -340,13 +340,14 @@ fn the_running_macro_and_its_button_are_answered_only_while_its_lines_run() {
         .unwrap());
 }
 
-/// A `SetMacroItem`/`SetMacroSpell` pair replaces the body's bound spell in the bar's map and in
-/// the engine's copy until the body is edited (`0x565ad0`'s unlink, `0x5aa920`'s refresh).
+/// A `SetMacroItem`/`SetMacroSpell` pair replaces the body's bound spell in the bar's view until
+/// the body is edited, which the view follows off the records generation.
 #[test]
-fn an_explicit_pair_rebinds_the_bar_until_the_body_changes() {
+fn a_setter_pair_rebinds_the_bar_until_the_body_changes() {
     use super::{BoundSpell, MacroBoundSpells};
     use bevy::prelude::*;
     let mut s = UiScript::new().unwrap();
+    s.run("SLASH_CAST1 = '/cast'").unwrap();
     s.set_macros(MacroState {
         account: vec![macro_view("Bolt", "/cast Fireball")],
         character: Vec::new(),
@@ -358,14 +359,8 @@ fn an_explicit_pair_rebinds_the_bar_until_the_body_changes() {
             ..Default::default()
         },
     );
-    let table = crate::ui_chat::commands::SlashCommands::build(
-        |name| (name == "SLASH_CAST1").then(|| "/cast".to_string()),
-        |_| None,
-    );
     let mut app = App::new();
-    app.init_resource::<crate::app_core::state::PlayerActions>()
-        .init_resource::<MacroBoundSpells>()
-        .insert_resource(table)
+    app.init_resource::<MacroBoundSpells>()
         .add_systems(Update, super::rebind_macro_spells);
     app.insert_non_send_resource(s);
     let bound = |app: &App| {
@@ -400,9 +395,5 @@ fn an_explicit_pair_rebinds_the_bar_until_the_body_changes() {
     );
     lua(&mut app, "EditMacro(1, nil, nil, '/say hi')");
     app.update();
-    assert_eq!(
-        bound(&app),
-        Some(BoundSpell::None),
-        "the body's derivation again"
-    );
+    assert_eq!(bound(&app), Some(BoundSpell::None), "the body's read again");
 }
