@@ -122,6 +122,25 @@ fn the_release_timer_arms_from_the_bits_and_answers_whole_seconds() {
     );
     assert_eq!(recovery_seconds(Some(130.9), 100.0), 30, "rounded down");
     assert_eq!(recovery_seconds(Some(99.0), 100.0), 0);
+
+    // `0x6dc0f0` arms on the health edge and releases at once only on a taxi flight.
+    let alive = Some((1, false, false));
+    assert_eq!(death_edge(alive, true, false, 0, 0x10_0000), Some(true));
+    assert_eq!(death_edge(alive, true, false, 0, 0), Some(false));
+    assert_eq!(
+        death_edge(alive, true, false, 0x20, 0x10_0000),
+        None,
+        "dynflag dead"
+    );
+    assert_eq!(
+        death_edge(None, true, false, 0, 0x10_0000),
+        Some(false),
+        "login"
+    );
+    assert_eq!(
+        death_edge(Some((1, true, false)), true, false, 0, 0x10_0000),
+        None
+    );
 }
 
 /// `0x6d1fc0`: within reach + 4 yd, inclusive; `0x6db010` keeps only a ghost's ask in range.
