@@ -202,9 +202,10 @@ fn the_parser_sets_its_flags_and_stops_as_12340() {
     assert_eq!(read(&mut s, "/cast Frostweave").target, 0);
 }
 
-/// `0x566160` after a book push: an unresolved record resolves and refreshes its slot.
+/// `0x566160` after a book push: an unresolved record resolves and refreshes its slot. After an
+/// item push the poll does the same for one on a bar (`0x5aa5c0`), firing once it binds an item.
 #[test]
-fn a_book_push_rereads_the_unresolved_records() {
+fn a_book_or_item_push_rereads_the_unresolved_records() {
     use crate::script::{macro_action_word, ActionSlot};
     let mut s = vm();
     assert_eq!(read(&mut s, "/cast Glimmer").spell, -1);
@@ -243,4 +244,17 @@ fn a_book_push_rereads_the_unresolved_records() {
     assert_eq!(book(&mut s), (0, 5001));
     s.run("SetMacroSpell(1, 'Nothingness')").unwrap();
     assert_eq!(book(&mut s), (501, 0));
+
+    s.run("EditMacro(1, nil, nil, '/use Glowing Shard') FIRED = ''")
+        .unwrap();
+    s.poll_macros();
+    let view = ItemTemplateView {
+        name: "Glowing Shard".into(),
+        ..Default::default()
+    };
+    s.set_item_template(5009, view);
+    assert_eq!(s.macro_records()[&1].item, 0, "not before the poll");
+    s.poll_macros();
+    assert_eq!(s.macro_records()[&1].item, 5009);
+    assert_eq!(s.eval::<String>("return FIRED").unwrap(), "7");
 }

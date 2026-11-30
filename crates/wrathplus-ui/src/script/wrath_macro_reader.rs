@@ -8,7 +8,7 @@
 //! dynamic records on a bar (`0x566660`). It runs Lua (the option handlers, `QueryCastSequence`)
 //! before it borrows the model to resolve, so no borrow is held across a call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use mlua::{Lua, Value};
@@ -114,6 +114,8 @@ pub struct MacroRecords {
     pub(crate) by_id: HashMap<u32, MacroRecord>,
     /// Bumped by every record write and every record added or dropped.
     pub(crate) generation: u64,
+    /// An item push since the last poll, as `0x5aa5c0`'s callers are the item-object updates.
+    pub(crate) items_moved: bool,
 }
 
 fn digit(c: char) -> bool {
@@ -335,10 +337,24 @@ pub(super) fn refresh_slots(lua: &Lua, id: u32) {
     }
 }
 
+/// Evaluate `ids` in order, refreshing a changed one's slots when `refresh` holds for its new
+/// record.
+fn rerun(lua: &Lua, ids: BTreeSet<u32>, refresh: fn(&MacroRecord) -> bool) {
+    for id in ids {
+        let fires = evaluate(lua, id) && {
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            model.macro_records.by_id.get(&id).is_some_and(refresh)
+        };
+        if fires {
+            refresh_slots(lua, id);
+        }
+    }
+}
+
 /// `0x566160`, after a spell-book rebuild (`0x53cea3`) and the file load (`0x567f8d`): every
 /// record still unresolved (`spell < 0`) again, refreshing a changed one's slots.
 pub(super) fn rerun_unresolved(lua: &Lua) {
-    let mut ids: Vec<u32> = {
+    let ids = {
         let model = lua.app_data_ref::<Model>().expect("model app_data");
         let records = &model.macro_records.by_id;
         records
@@ -347,15 +363,35 @@ pub(super) fn rerun_unresolved(lua: &Lua) {
             .map(|(&id, _)| id)
             .collect()
     };
-    ids.sort_unstable();
-    for id in ids {
-        if evaluate(lua, id) {
-            refresh_slots(lua, id);
-        }
-    }
+    rerun(lua, ids, |_| true);
 }
 
 impl super::UiScript {
+    /// The world's per-frame pass (`0x52b22e` → `0x566660`): every dynamic record on a bar, its
+    /// slots refreshed on a change. After an item push, first every unresolved record on a bar
+    /// (`0x5aa5c0`), whose slots refresh only once it binds an item: that walk's event keys on the
+    /// pushed item (`0x5aa63f`). Labelled: any item push re-runs it; which item moved is not kept.
+    pub fn poll_macros(&mut self) {
+        let (unresolved, dynamic) = {
+            let mut model = self.model_mut();
+            let items = std::mem::take(&mut model.macro_records.items_moved);
+            let records = &model.macro_records.by_id;
+            let on_bar = |want: fn(&MacroRecord) -> bool| -> BTreeSet<u32> {
+                let slots = model.actions.iter().filter(|(&a, _)| a <= 144);
+                let ids =
+                    slots.filter_map(|(_, s)| super::macros::macro_action_id(s.kind, s.action));
+                ids.filter(|id| records.get(id).is_some_and(want)).collect()
+            };
+            let unresolved = match items {
+                true => on_bar(|r| r.spell < 0),
+                false => BTreeSet::new(),
+            };
+            (unresolved, on_bar(|r| r.dynamic))
+        };
+        rerun(&self.lua, unresolved, |r| r.item != 0);
+        rerun(&self.lua, dynamic, |_| true);
+    }
+
     /// Every macro's record by macro id, for the app's view of the bar.
     pub fn macro_records(&self) -> HashMap<u32, MacroRecord> {
         self.model_mut().macro_records.by_id.clone()

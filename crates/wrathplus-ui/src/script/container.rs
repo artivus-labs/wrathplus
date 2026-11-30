@@ -142,6 +142,7 @@ impl super::UiScript {
     /// clock and are stored in seconds.
     pub fn set_container(&mut self, bag: i64, state: Option<ContainerState>) {
         let mut model = self.model_mut();
+        model.macro_records.items_moved = true;
         model.container_cooldowns.retain(|&(b, _), _| b != bag);
         match state {
             Some(s) => {

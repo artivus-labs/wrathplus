@@ -330,6 +330,7 @@ impl super::UiScript {
         {
             let mut model = self.model_mut();
             model.inventory_slots = slots;
+            model.macro_records.items_moved = true;
             recompute_inventory_alerts(&mut model);
         }
         // Fired on every push; `0x5e90d0` fires it only when a status changed, and the app pushes

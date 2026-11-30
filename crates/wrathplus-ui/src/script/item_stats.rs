@@ -219,9 +219,11 @@ pub struct ItemSetView {
 }
 
 impl super::UiScript {
-    /// Stores or replaces an item's template view, clearing its ask.
+    /// Stores or replaces an item's template view, clearing its ask; a macro's item name may
+    /// resolve now (the name cache's stand-in, `item_arg::name_id`).
     pub fn set_item_template(&mut self, item_id: u32, view: ItemTemplateView) {
         let mut model = self.model_mut();
+        model.macro_records.items_moved = true;
         model.item_stat_asks.remove(&item_id);
         model.item_templates.insert(item_id, view);
     }

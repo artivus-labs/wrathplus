@@ -303,8 +303,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // `GetMacroInfo(index or name)` (`0x566eb0`): name, texture and body; nothing for no macro.
-    // Labelled: the dynamic icon of a `INV_Misc_QuestionMark` macro (`0x566ac0`'s bound spell or
-    // item legs) is not modelled.
+    // Labelled: the icon resolver `0x566ac0` is not modelled, so neither its bound spell or item
+    // icon for `INV_Misc_QuestionMark` nor its evaluation of a dynamic macro off the bars.
     g.set(
         "GetMacroInfo",
         lua.create_function(|lua, args: MultiValue| {

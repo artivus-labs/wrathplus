@@ -86,7 +86,8 @@ pub struct SpellBookState {
 impl super::UiScript {
     /// Replace the book; the app fires `SPELLS_CHANGED` on its own diff, after the unresolved
     /// macros are read again (`0x53cea3`). Labelled: on every push, which the rebuild's edge
-    /// narrows; a macro's result moves only with the book.
+    /// narrows; a macro's result moves only with the book. Not modelled: the unlearn sweep
+    /// (`0x5aab90`), which re-reads and clears the slots bound to a removed spell, macros included.
     pub fn set_spellbook(&mut self, state: SpellBookState) {
         self.model_mut().spellbook = state;
         super::wrath_macro_reader::rerun_unresolved(&self.lua);

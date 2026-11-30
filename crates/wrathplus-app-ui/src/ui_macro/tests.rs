@@ -341,7 +341,8 @@ fn the_running_macro_and_its_button_are_answered_only_while_its_lines_run() {
 }
 
 /// A `SetMacroItem`/`SetMacroSpell` pair replaces the body's bound spell in the bar's view until
-/// the body is edited, which the view follows off the records generation.
+/// the body is edited, which the view follows off the records generation; a book push re-reads an
+/// unresolved macro, and the per-frame pass flips a `[mod]` macro on a bar.
 #[test]
 fn a_setter_pair_rebinds_the_bar_until_the_body_changes() {
     use super::{BoundSpell, MacroBoundSpells};
@@ -376,13 +377,24 @@ fn a_setter_pair_rebinds_the_bar_until_the_body_changes() {
         Some(BoundSpell::Unresolved),
         "no book: the /cast misses"
     );
-
-    let lua = |app: &mut App, chunk: &str| {
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .run(chunk)
-            .unwrap()
+    let book = wrathplus_ui::script::SpellBookState {
+        tabs: Vec::new(),
+        slots: [(133, "Fireball"), (901, "Glint")]
+            .map(|(spell_id, name)| wrathplus_ui::script::SpellSlotView {
+                spell_id,
+                name: name.into(),
+                ..Default::default()
+            })
+            .into(),
     };
+    fn vm(app: &mut App) -> Mut<'_, UiScript> {
+        app.world_mut().non_send_resource_mut::<UiScript>()
+    }
+    vm(&mut app).set_spellbook(book);
+    app.update();
+    assert_eq!(bound(&app), Some(BoundSpell::Spell(133)), "the book push");
+
+    let lua = |app: &mut App, chunk: &str| vm(app).run(chunk).unwrap();
     lua(&mut app, "SetMacroItem(1, 'Hearthstone')");
     app.update();
     assert_eq!(bound(&app), Some(BoundSpell::Item(6948)));
@@ -396,4 +408,26 @@ fn a_setter_pair_rebinds_the_bar_until_the_body_changes() {
     lua(&mut app, "EditMacro(1, nil, nil, '/say hi')");
     app.update();
     assert_eq!(bound(&app), Some(BoundSpell::None), "the body's read again");
+
+    let (kind, action) = wrathplus_ui::script::macro_action_word(1);
+    let on_bar = wrathplus_ui::script::ActionSlot {
+        kind,
+        action,
+        ..Default::default()
+    };
+    vm(&mut app).set_action(4, Some(on_bar));
+    lua(
+        &mut app,
+        "EditMacro(1, nil, nil, '/cast [mod:shift] Glint; Fireball') FIRED = 0 \
+         local f = CreateFrame('Frame') f:RegisterEvent('ACTIONBAR_SLOT_CHANGED') \
+         f:SetScript('OnEvent', function() FIRED = FIRED + 1 end)",
+    );
+    app.update();
+    assert_eq!(bound(&app), Some(BoundSpell::Spell(133)));
+    vm(&mut app).set_modifiers(true, false, false);
+    app.update();
+    app.update();
+    assert_eq!(bound(&app), Some(BoundSpell::Spell(901)), "shift held");
+    let fired = vm(&mut app).eval::<i64>("return FIRED").unwrap();
+    assert_eq!(fired, 1, "one ACTIONBAR_SLOT_CHANGED for the flip");
 }

@@ -70,9 +70,11 @@ impl Plugin for UiMacroPlugin {
                     // login builds a fresh VM.
                     load_icon_catalog.in_set(crate::app_core::schedule::UiFeed),
                     // Before the action feeds read it (they run in `UnitFeed`), so a macro edited
-                    // this frame reports its new spell's cooldown the same frame.
+                    // this frame reports its new spell's cooldown the same frame. In-world only:
+                    // the reader's per-frame walk runs from the world's idle handler.
                     rebind_macro_spells
                         .in_set(crate::app_core::schedule::UiFeed)
+                        .in_set(InWorldGated)
                         .before(crate::app_core::schedule::UnitFeed),
                     // In-world only: the per-character file needs the character.
                     load_macros
@@ -246,13 +248,15 @@ fn save_dirty_macros(script: Option<NonSendMut<UiScript>>, files: Res<MacroFiles
     }
 }
 
-/// Re-read the records into the bar's view when the engine's records generation moves.
+/// Run the reader's per-frame pass, then re-read the records into the bar's view when the
+/// engine's records generation moves.
 fn rebind_macro_spells(
     script: Option<NonSendMut<UiScript>>,
     mut bound: ResMut<MacroBoundSpells>,
     mut last_generation: Local<crate::app_core::vm_memo::VmMemo<Option<u64>>>,
 ) {
-    let Some(script) = script else { return };
+    let Some(mut script) = script else { return };
+    script.poll_macros();
     // Per VM: a fresh VM restarts its generation at 0, which a bare memo would gate off for good.
     let last_generation = last_generation.get(&script);
     let generation = script.macro_records_generation();
