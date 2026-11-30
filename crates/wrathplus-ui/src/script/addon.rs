@@ -75,14 +75,19 @@ const USAGE_LOAD: &str = "Usage: LoadAddOn(index or \"name\")"; // 0x842e98
 /// `IsAddOnLoaded 0x511b30`, `LoadAddOn 0x528920`). A numeric string is an index. An index out of
 /// range, or a non-string, raises through `luaL_error` (`0x84f280`), which does not return; a
 /// name passes unchecked, and each verb answers a miss its own way.
-enum AddonKey {
+pub(super) enum AddonKey {
     /// A bounds-checked 0-based position in the registry.
     Index(usize),
     Name(String),
 }
 
 /// The prologue; `usage` is the verb's own `.data` string.
-fn addon_key(lua: &Lua, model: &Model, key: &Value, usage: &'static str) -> mlua::Result<AddonKey> {
+pub(super) fn addon_key(
+    lua: &Lua,
+    model: &Model,
+    key: &Value,
+    usage: &'static str,
+) -> mlua::Result<AddonKey> {
     // `coerce_number` is `lua_isnumber` (`0x84df20`), numeric strings included.
     if let Some(n) = lua.coerce_number(key.clone())? {
         // A truncating `fistp` (`0x51126c`), minus one, compared unsigned: 0 raises like count + 1.
