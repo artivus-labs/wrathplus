@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Run the example agent on one of the Manager's agents: its headless client starts with it and
-// stops with it. Several at once is several terminals; `dashboard` shows them all on one page.
+// stops with it. Several at once is several terminals; `dashboard` serves the agent console, every
+// agent on one page (agents/console).
 //
 //   bun run agent add <name>          a realm account, control port and token for a new agent
 //   bun run agent list
@@ -13,7 +14,7 @@
 
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { serveDashboard } from "./dashboard.ts";
+import { ensureBuilt, serveDashboard } from "./dashboard.ts";
 import { claudeAuth, envFile, loadEnv } from "./env.ts";
 import { runAgent, type Config } from "./index.ts";
 import { sendNote } from "./outside.ts";
@@ -186,8 +187,9 @@ async function main(): Promise<void> {
       return;
     case "dashboard": {
       const { values } = parseArgs({ args: rest, options: { port: { type: "string" } } });
+      ensureBuilt();
       const server = serveDashboard(Number(values.port ?? 17900));
-      console.log(`Dashboard: ${server.url}`);
+      console.log(`Agent console: ${server.url}`);
       return;
     }
     default:

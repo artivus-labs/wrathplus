@@ -1,0 +1,26 @@
+{
+  "name": "@wrathplus/console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The agent console: every agent at a glance, drill into one. Built here, served by `bun run agent dashboard` (agents/example).",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource-variable/fraunces": "5.2.6",
+    "@fontsource-variable/inter": "5.2.6",
+    "@fontsource-variable/jetbrains-mono": "5.2.6",
+    "@solidjs/router": "0.15.3",
+    "solid-js": "1.9.9"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "typescript": "7.0.2",
+    "vite": "7.1.5",
+    "vite-plugin-solid": "2.11.8"
+  }
+}

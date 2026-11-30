@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { recentLines } from "../src/dashboard.ts";
+import { lastSaid, sessionLines } from "../src/dashboard.ts";
 import { claudeEnv, envFile, loadEnv, parseEnv, tokenFile } from "../src/env.ts";
 import { NO_FAST_TIER, SYSTEM_PROMPT, systemPrompt } from "../src/prompt.ts";
 import { accountFor, exitReason, findAgent, needsRestart, stuckReason } from "../src/manager.ts";
@@ -38,7 +38,7 @@ test("agent accounts are named as the Manager names them, and found by name or a
   expect(findAgent(agents, "two")).toBeUndefined();
 });
 
-test("the dashboard shows the planner's latest lines without the status suffix", () => {
+test("the console reads the session lines without the status suffix", () => {
   const notes = mkdtempSync(join(tmpdir(), "wp-notes-"));
   const sessions = join(notes, "sessions");
   mkdirSync(sessions);
@@ -47,8 +47,9 @@ test("the dashboard shows the planner's latest lines without the status suffix",
     join(sessions, "2026-11-03-a.jsonl"),
     [line("planner", "→ status {}"), line("result", "{...}"), line("events", "Game events:\n- You died.\n\n[Now: level 4]")].join("\n"),
   );
-  expect(recentLines(notes)).toEqual(["01:02:03 → status {}", "01:02:03 Game events:\n- You died.\n"]);
-  expect(recentLines(join(notes, "missing"))).toEqual([]);
+  expect(sessionLines(notes).map((l) => l.text)).toEqual(["→ status {}", "{...}", "Game events:\n- You died."]);
+  expect(lastSaid(notes)).toBeNull();
+  expect(sessionLines(join(notes, "missing"))).toEqual([]);
 });
 
 test("a client that exits at start says why, with a hint for an old build", () => {
