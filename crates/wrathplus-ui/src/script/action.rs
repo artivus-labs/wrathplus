@@ -142,6 +142,20 @@ impl super::UiScript {
     }
 }
 
+/// `0x5a8070`, the item of Lua action `slot`: an item slot's, or a macro record's `[rec+0x568]`
+/// while the macro exists (`0x5a7a40`); `None` for any other slot.
+pub(super) fn slot_item(model: &Model, slot: u32) -> Option<u32> {
+    let a = model.actions.get(&slot)?;
+    match super::macro_action_id(a.kind, a.action) {
+        Some(id) => model
+            .macros
+            .by_id(id)
+            .and(model.macro_records.by_id.get(&id))
+            .map(|r| r.item),
+        None => (a.kind == ACTION_KIND_ITEM).then_some(a.action),
+    }
+}
+
 /// `UseAction`'s flag test: `nil`, `false` and `0` are false, unlike Lua, where `0` is true.
 pub(super) fn truthy_nonzero(v: &Value) -> bool {
     match v {
@@ -286,6 +300,25 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             Ok(i64::from(model.bonus_bar_offset))
+        })?,
+    )?;
+
+    // IsStackableAction(slot) (`0x5a8720` → `0x5a8470`): 1 when slot 1-144's item (`0x5a8070`:
+    // an item slot's, or a macro record's `[rec+0x568]`) has a template stacking past one
+    // (`ActionButton.lua` then shows its count), else nil. Labelled: the native compares template
+    // `+0x5c`, taken as the stack size (`ItemTemplateView::stackable`).
+    g.set(
+        "IsStackableAction",
+        lua.create_function(|lua, slot: Value| {
+            let slot = super::binding_abi::ftol_arg(lua, slot, "Usage: IsStackableAction(slot)")?;
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let stacks = u32::try_from(slot)
+                .ok()
+                .filter(|s| (1..=144).contains(s))
+                .and_then(|s| slot_item(&model, s))
+                .and_then(|item| model.item_templates.get(&item))
+                .is_some_and(|t| t.stackable > 1);
+            Ok(stacks.then_some(1))
         })?,
     )?;
 
@@ -457,6 +490,54 @@ mod tests {
         assert_eq!(ask(&s, 1), (2, Some(1), Some(1)), "autocasting");
         let err = s.run("GetActionAutocast()").unwrap_err().to_string();
         assert!(err.contains("Usage: GetActionAutocast(slot)"), "{err}");
+    }
+
+    #[test]
+    fn a_stackable_action_is_an_item_slot_whose_template_stacks() {
+        use crate::script::{ActionSlot, ItemTemplateView};
+        let mut s = UiScript::new().unwrap();
+        let slot = |kind, action| {
+            Some(ActionSlot {
+                kind,
+                action,
+                ..Default::default()
+            })
+        };
+        s.set_action(1, slot(super::ACTION_KIND_ITEM, 4540));
+        s.set_action(2, slot(super::ACTION_KIND_ITEM, 2589));
+        s.set_action(3, slot(0, 133));
+        // A macro slot's item is its record's (`0x5a8070`).
+        let body = "/use item:4540".into();
+        let account = vec![crate::script::MacroView {
+            id: 1,
+            body,
+            ..Default::default()
+        }];
+        s.run("SLASH_USE1 = '/use'").unwrap();
+        s.set_macros(crate::script::MacroState {
+            account,
+            character: Vec::new(),
+        });
+        s.set_action(4, slot(super::ACTION_KIND_MACRO, 1));
+        let template = |stackable| ItemTemplateView {
+            stackable,
+            ..Default::default()
+        };
+        s.set_item_template(4540, template(20));
+        s.set_item_template(2589, template(1));
+        for check in [
+            "IsStackableAction(1) == 1 and IsStackableAction(1.9) == 1",
+            "IsStackableAction(2) == nil and IsStackableAction(3) == nil",
+            "IsStackableAction(145) == nil and IsStackableAction(0) == nil",
+            "IsStackableAction(4) == 1",
+        ] {
+            assert!(
+                s.eval::<bool>(&format!("return {check}")).unwrap(),
+                "{check}"
+            );
+        }
+        assert!(s.run("IsStackableAction('x')").is_err());
+        assert!(s.run("IsStackableAction()").is_err());
     }
 
     fn uses(s: &mut UiScript) -> Vec<(u32, bool)> {
