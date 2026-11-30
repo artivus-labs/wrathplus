@@ -292,8 +292,10 @@ fn an_unknown_entry_answers_once_and_settles() {
     );
 }
 
-/// `GetActionTexture`'s macro arm (`0x4e6bf9`) shows the macro's own icon, never the bound
-/// spell's; the macro-table generation, beside `dirty` and the template epoch, re-resolves it.
+/// `GetActionTexture`'s macro arm (`0x5a99ce` → `0x566ac0`) shows the macro's own icon, and the
+/// bound item's in place of the question mark, with its count; the macro-table and record
+/// generations, beside `dirty` and the template epoch, re-resolve it, and a record flip fires the
+/// slot once, its handler reading the new face.
 #[test]
 fn a_macro_slot_shows_the_macros_own_icon_and_follows_an_edit() {
     use wrathplus_protocol::types::ACTION_KIND_MACRO;
@@ -313,7 +315,12 @@ fn a_macro_slot_shows_the_macros_own_icon_and_follows_an_edit() {
         .buttons
         .insert(SLOT, button);
     let mut script = world.non_send_resource_mut::<UiScript>();
-    script.set_macro_spell_icons(vec!["Ability_Ambush".into(), "Spell_Fire_FlameBolt".into()]);
+    let icons = [
+        "Ability_Ambush",
+        "Spell_Fire_FlameBolt",
+        "INV_Misc_QuestionMark",
+    ];
+    script.set_macro_spell_icons(icons.map(String::from).into());
     script.set_macros(MacroState {
         account: vec![MacroView {
             name: "Ambush".into(),
@@ -393,6 +400,91 @@ fn a_macro_slot_shows_the_macros_own_icon_and_follows_an_edit() {
     // A frame with nothing moved fires nothing more.
     app.update();
     assert_eq!(events(&mut app), 1);
+
+    // The question mark over `/use`: the bound item's icon and carried count (`0x5aa976`).
+    const STONE: u32 = 6948;
+    const STONE_ICON: &str = "Interface\\Icons\\INV_Misc_Rune_01";
+    let world = app.world_mut();
+    let displays = [(JERKY_DISPLAY, JERKY_ICON), (7, STONE_ICON)].map(|(id, icon)| {
+        let icon = Some(icon.to_string());
+        (
+            id,
+            ItemDisplay {
+                icon,
+                ..Default::default()
+            },
+        )
+    });
+    world.insert_resource(ItemDisplays::icons_for_tests(
+        ItemDisplayCatalog::from_displays(HashMap::from(displays)),
+    ));
+    for (entry, name, display) in [(JERKY, "Tough Jerky", JERKY_DISPLAY), (STONE, "Stone", 7)] {
+        let mut info = test_template(name);
+        info.display_info_id = display;
+        world
+            .resource_mut::<Items>()
+            .insert_template(entry, Some(info));
+    }
+    let jerky = |n| {
+        ObjectFields::from_pairs(&[
+            (Field::ObjectEntry.index(), JERKY),
+            (Field::ItemStackCount.index(), n),
+        ])
+    };
+    let item = crate::items::test_spawn_item(world, 0xA1, jerky(4), false);
+    let pack = ObjectFields::from_pairs(&[(Field::PlayerPackSlot1.index(), 0xA1)]);
+    world.spawn((SelfPlayer, ObjectStore(pack)));
+    let face = |app: &mut App| {
+        let s = app.world_mut().non_send_resource::<UiScript>();
+        s.eval::<(Option<String>, u32)>(&format!(
+            "return GetActionTexture({ACTION}), GetActionCount({ACTION})"
+        ))
+        .unwrap()
+    };
+    let lua = |app: &mut App, chunk: &str| {
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(chunk)
+            .unwrap()
+    };
+    lua(
+        &mut app,
+        "SLASH_USE1 = '/use' EditMacro(1, nil, 3, '/use item:117')",
+    );
+    app.update();
+    assert_eq!(
+        face(&mut app),
+        (Some(JERKY_ICON.into()), 4),
+        "the bound item's face"
+    );
+    app.world_mut().get_mut::<ObjectStore>(item).unwrap().0 = jerky(3);
+    app.update();
+    assert_eq!(
+        face(&mut app),
+        (Some(JERKY_ICON.into()), 3),
+        "the count follows the stack"
+    );
+    assert_eq!(events(&mut app), 3, "the edit and the eaten one");
+
+    // A `[mod]` flip: the reader writes the record, then the feed fires the slot once.
+    lua(
+        &mut app,
+        "EditMacro(1, nil, nil, '/use [mod:shift] item:117; item:6948') \
+         local f = CreateFrame('Frame') f:RegisterEvent('ACTIONBAR_SLOT_CHANGED') \
+         f:SetScript('OnEvent', function(_, _, a) if a == 1 then SEEN = GetActionTexture(1) end end)",
+    );
+    app.update();
+    assert_eq!(face(&mut app), (Some(STONE_ICON.into()), 0));
+    let mut script = app.world_mut().non_send_resource_mut::<UiScript>();
+    script.set_modifiers(true, false, false);
+    script.poll_macros();
+    app.update();
+    assert_eq!(events(&mut app), 5, "one event for the flip");
+    let seen = app
+        .world_mut()
+        .non_send_resource::<UiScript>()
+        .eval::<String>("return SEEN");
+    assert_eq!(seen.unwrap(), JERKY_ICON, "the handler reads the new face");
 }
 
 /// `UiErrorTexts` end to end into the stock `UIErrorsFrame`: an `SMSG_NOTIFICATION` draws red,

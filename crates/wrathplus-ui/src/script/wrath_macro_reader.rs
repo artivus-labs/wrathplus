@@ -117,6 +117,10 @@ pub struct MacroRecords {
     pub(crate) generation: u64,
     /// An item push since the last poll, as `0x5aa5c0`'s callers are the item-object updates.
     pub(crate) items_moved: bool,
+    /// The host resolves a macro slot's face from the record and fires its
+    /// `ACTIONBAR_SLOT_CHANGED` once the face is pushed, which [`refresh_slots`] then leaves to it:
+    /// a handler run here would read the face of the record before.
+    pub(crate) hosted: bool,
 }
 
 fn digit(c: char) -> bool {
@@ -326,6 +330,9 @@ pub(super) fn forget(lua: &Lua, id: u32) {
 pub(super) fn refresh_slots(lua: &Lua, id: u32) {
     let mut slots: Vec<u32> = {
         let model = lua.app_data_ref::<Model>().expect("model app_data");
+        if model.macro_records.hosted {
+            return;
+        }
         let on = |(&a, s): (&u32, &super::ActionSlot)| {
             (a <= 144 && super::macros::macro_action_id(s.kind, s.action) == Some(id)).then_some(a)
         };
@@ -401,6 +408,12 @@ impl super::UiScript {
     /// Bumped by every record write; re-read [`Self::macro_records`] when it moves.
     pub fn macro_records_generation(&self) -> u64 {
         self.model_mut().macro_records.generation
+    }
+
+    /// The host pushes each macro slot's face and fires the slot's `ACTIONBAR_SLOT_CHANGED` when
+    /// its record or face moves, in place of the record writes' own refresh.
+    pub fn host_macro_faces(&mut self) {
+        self.model_mut().macro_records.hosted = true;
     }
 }
 

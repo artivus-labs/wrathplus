@@ -24,8 +24,8 @@ use super::errors::{
 };
 use super::weapon_icon::{auto_attack_icon, substitutes_weapon_icon};
 use super::{
-    cast_fail, show_messages, CastErrors, MessageSink, MountErrors, PetTameFailures, PlayerActions,
-    Shown, Spells, UiErrorKeys, UiErrorTexts,
+    cast_fail, macro_slot, show_messages, CastErrors, MessageSink, MountErrors, PetTameFailures,
+    PlayerActions, Shown, Spells, UiErrorKeys, UiErrorTexts,
 };
 use crate::spell::reagents::{has_reagents, reagent_casts};
 
@@ -46,6 +46,7 @@ pub(super) struct FeedMemory {
     /// The macro-table generation of the last resolve: a macro edit changes a bar icon while
     /// touching neither the action table nor any item template.
     macro_generation: u64,
+    macros: macro_slot::MacroFaces,
 }
 
 /// The DBC name tables the cast-fail argument arms read, as one parameter to stay within Bevy's
@@ -232,76 +233,97 @@ pub(super) fn feed_actions(
         script.fire_event("UPDATE_BONUS_ACTIONBAR", vec![]);
     }
 
-    // The identity resolve reruns on a new VM, a bar edit, a macro edit or a landed item
-    // template: a template is fetched ask-once, so a cold slot's first resolve only issues the
-    // query, and the epoch advance redisplays it, like the reference's cache callback.
+    // A spell or item slot's face. A reagent spell counts its casts (`0x5a9360`, `0x801770`); an
+    // item's icon is never nil, as `0x70a910` answers the question mark for a missing display
+    // (`0x70a9ef`) and the stock `ActionButton.lua:158` hides the icon on a nil texture. The item
+    // Count gate ([`ItemInfo::is_consumable`]) reads the icon's template, so it rides that push.
+    let face = |kind: u8, action: u32| -> macro_slot::Face {
+        match kind {
+            ACTION_KIND_SPELL => {
+                let def = spells.as_ref().and_then(|sp| sp.catalog.get(action));
+                let icon = spells.as_ref().and_then(|sp| {
+                    spell_action_icon(
+                        action,
+                        def?,
+                        sp,
+                        store,
+                        &objects,
+                        &items,
+                        icons.as_deref(),
+                        &commands,
+                    )
+                });
+                let consumable = def.is_some_and(has_reagents);
+                let casts = def.zip(store).filter(|_| consumable).map_or(0, |(d, s)| {
+                    reagent_casts(d, |id| {
+                        count_of(&s.0, &objects, id, InventoryScope::CARRIED)
+                    })
+                });
+                (icon, casts, consumable)
+            }
+            ACTION_KIND_ITEM => {
+                let template = items.template(action, 0, &commands).cloned();
+                let texture = template
+                    .as_ref()
+                    .and_then(|t| icons.as_ref()?.catalog.get(t.display_info_id)?.icon.clone())
+                    .unwrap_or_else(|| MISSING_ITEM_ICON.to_string());
+                let count = store
+                    .map(|s| count_of(&s.0, &objects, action, InventoryScope::CARRIED))
+                    .unwrap_or(0);
+                (
+                    Some(texture),
+                    count,
+                    template.is_some_and(|t| t.is_consumable()),
+                )
+            }
+            _ => (None, 0, false),
+        }
+    };
+    let weapon = |spell: u32| {
+        let sp = spells.as_deref()?;
+        let d = sp.catalog.get(spell)?;
+        auto_attack_icon(
+            d,
+            store,
+            &sp.forms,
+            &objects,
+            &items,
+            icons.as_deref(),
+            &commands,
+        )
+    };
+    let macro_id = |s: &ActionSlot| wrathplus_ui::script::macro_action_id(s.kind, s.action);
+
+    // The identity resolve reruns on a new VM, a bar edit, a macro edit, a moved macro record or a
+    // landed item template: a template is fetched ask-once, so a cold slot's first resolve only
+    // issues the query, and the epoch advance redisplays it, like the reference's cache callback.
+    if !memory.resolved {
+        script.host_macro_faces();
+    }
     let template_epoch = items.template_epoch();
     let macro_generation = script.macros_generation();
     let macros_moved = macro_generation != memory.macro_generation;
-    if !memory.resolved || actions.dirty || template_epoch != memory.template_epoch || macros_moved
+    let records_moved = memory.macros.sync(&script);
+    if !memory.resolved
+        || actions.dirty
+        || template_epoch != memory.template_epoch
+        || macros_moved
+        || !records_moved.is_empty()
     {
         actions.dirty = false;
         memory.resolved = true;
         memory.template_epoch = template_epoch;
         memory.macro_generation = macro_generation;
-        let macros = script.macros();
 
         // Each occupied slot's display, diffed against what the VM holds; a changed slot is
         // pushed and fires `ACTIONBAR_SLOT_CHANGED` with its Lua action id.
         let mut fresh: HashMap<u32, ActionSlot> = HashMap::new();
         for (slot, button) in &actions.buttons {
-            let (texture, count, consumable) = match button.kind {
-                ACTION_KIND_SPELL => {
-                    let def = spells.as_ref().and_then(|sp| sp.catalog.get(button.action));
-                    let icon = spells.as_ref().and_then(|sp| {
-                        let d = def?;
-                        spell_action_icon(
-                            button.action,
-                            d,
-                            sp,
-                            store,
-                            &objects,
-                            &items,
-                            icons.as_deref(),
-                            &commands,
-                        )
-                    });
-                    // A reagent spell counts its casts (`0x5a9360`, `0x7ffa30`).
-                    let consumable = def.is_some_and(has_reagents);
-                    let casts = def.zip(store).filter(|_| consumable).map_or(0, |(d, s)| {
-                        reagent_casts(d, |id| {
-                            count_of(&s.0, &objects, id, InventoryScope::CARRIED)
-                        })
-                    });
-                    (icon, casts, consumable)
-                }
-                ACTION_KIND_ITEM => {
-                    // Never nil: the reference's resolver `0x5d88b0` returns the question mark,
-                    // and the stock `ActionButton.lua:158` hides the icon on a nil texture.
-                    let template = items.template(button.action, 0, &commands).cloned();
-                    let texture = template
-                        .as_ref()
-                        .and_then(|t| icons.as_ref()?.catalog.get(t.display_info_id)?.icon.clone())
-                        .unwrap_or_else(|| MISSING_ITEM_ICON.to_string());
-                    let count = store
-                        .map(|s| count_of(&s.0, &objects, button.action, InventoryScope::CARRIED))
-                        .unwrap_or(0);
-                    // The Count gate (`0x4e5250`, [`ItemInfo::is_consumable`]) reads the icon's
-                    // template, so it rides the same push.
-                    let consumable = template.as_ref().is_some_and(|t| t.is_consumable());
-                    (Some(texture), count, consumable)
-                }
-                // A macro slot shows the macro's own icon (`0x4e6bf9` calls `0x4f0fd0`), never its
-                // bound spell's, though its state follows the bound spell.
-                kind if wrathplus_ui::script::macro_action_id(kind, button.action).is_some() => (
-                    wrathplus_ui::script::macro_action_id(kind, button.action)
-                        .and_then(|id| macros.by_id(id))
-                        .and_then(|m| m.texture.clone()),
-                    0,
-                    false,
-                ),
-                _ => (None, 0, false),
-            };
+            let (texture, count, consumable) =
+                match wrathplus_ui::script::macro_action_id(button.kind, button.action) {
+                    Some(id) => memory.macros.face(id, face, weapon),
+                    None => face(button.kind, button.action),
+                };
             fresh.insert(
                 u32::from(*slot) + 1,
                 ActionSlot {
@@ -314,7 +336,7 @@ pub(super) fn feed_actions(
             );
         }
         // A macro rename changes the name line (`GetActionText`) but not the slot value, so a
-        // macro edit re-fires every macro slot.
+        // macro edit re-fires every macro slot; a record write re-fires its macro's (`0x5aa920`).
         let changed: Vec<u32> = fresh
             .keys()
             .chain(memory.pushed.keys())
@@ -323,10 +345,10 @@ pub(super) fn feed_actions(
             .into_iter()
             .filter(|a| {
                 fresh.get(a) != memory.pushed.get(a)
-                    || (macros_moved
-                        && fresh.get(a).is_some_and(|s| {
-                            wrathplus_ui::script::macro_action_id(s.kind, s.action).is_some()
-                        }))
+                    || fresh
+                        .get(a)
+                        .and_then(macro_id)
+                        .is_some_and(|id| macros_moved || records_moved.contains(&id))
             })
             .collect();
         for &action in &changed {
@@ -349,7 +371,8 @@ pub(super) fn feed_actions(
     // An item slot's count and a live icon change without an action-table edit (eating a stack
     // sends no `SMSG_ACTION_BUTTONS`), so the pushed slots refresh every frame.
     if let Some(store) = store {
-        for (&action, slot) in memory.pushed.iter_mut() {
+        let FeedMemory { pushed, macros, .. } = &mut *memory;
+        for (&action, slot) in pushed.iter_mut() {
             let changed = match slot.kind {
                 ACTION_KIND_ITEM => {
                     let fresh = count_of(&store.0, &objects, slot.action, InventoryScope::CARRIED);
@@ -359,8 +382,8 @@ pub(super) fn feed_actions(
                     }
                     changed
                 }
-                // Live icons: a weapon face follows the equipped weapon and form (Attack's
-                // `0x4e6870`), and a toggle's `ActiveIconID` follows its own aura (`0x4e6bbd`).
+                // Live icons: a weapon face follows the equipped weapon and form (`0x5a84d0`),
+                // and a toggle's `ActiveIconID` follows its own aura (`0x5a995c`).
                 ACTION_KIND_SPELL => {
                     let def = spells.as_ref().and_then(|s| s.catalog.get(slot.action));
                     // A reagent spell's casts follow its reagents' counts (`0x5aa5c0`).
@@ -397,7 +420,20 @@ pub(super) fn feed_actions(
                             _ => false,
                         }
                 }
-                _ => false,
+                // A macro slot's bound count, weapon and active faces move as a slot's do.
+                _ => match macro_id(slot) {
+                    Some(id) => {
+                        let (texture, count, consumable) = macros.face(id, face, weapon);
+                        let fresh = ActionSlot {
+                            texture,
+                            count,
+                            consumable,
+                            ..slot.clone()
+                        };
+                        std::mem::replace(slot, fresh) != *slot
+                    }
+                    None => false,
+                },
             };
             if changed {
                 script.set_action(action, Some(slot.clone()));
