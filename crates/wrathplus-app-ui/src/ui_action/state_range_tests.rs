@@ -8,17 +8,30 @@ use wrathplus_protocol::{
 };
 
 fn verdict(flags: u32, friendly: bool, talent: bool, distance: f32) -> i64 {
+    aimed_verdict(flags, friendly, talent, distance, false)
+}
+
+/// With `macro_aim`, the button is a macro casting the spell at its record's target (guid 8, at
+/// `distance`), the selection standing 1000 yards off.
+fn aimed_verdict(flags: u32, friendly: bool, talent: bool, distance: f32, macro_aim: bool) -> i64 {
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut app = App::new();
     let mut actions = PlayerActions::default();
+    let (action, kind) = match macro_aim {
+        true => (1, wrathplus_protocol::types::ACTION_KIND_MACRO),
+        false => (133, ACTION_KIND_SPELL),
+    };
     actions.buttons.insert(
         0,
         ActionButton {
             slot: 0,
-            action: 133,
-            kind: ACTION_KIND_SPELL,
+            action,
+            kind,
         },
     );
+    let mut bound = crate::ui_macro::MacroBoundSpells::default();
+    bound.0.insert(1, crate::ui_macro::BoundSpell::Spell(133));
+    bound.1.insert(1, 8);
     let mut spells = Spells::empty_for_tests();
     spells.catalog = SpellCatalog::from_displays(
         [(
@@ -54,7 +67,7 @@ fn verdict(flags: u32, friendly: bool, talent: bool, distance: f32) -> i64 {
     app.insert_resource(actions)
         .insert_resource(spells)
         .insert_resource(mods)
-        .init_resource::<crate::ui_macro::MacroBoundSpells>()
+        .insert_resource(bound)
         .init_resource::<Cooldowns>()
         .init_resource::<crate::net::wrath_combo_points::NativeComboPoints>()
         .init_resource::<crate::app_core::ui_flags::UiClock>()
@@ -99,13 +112,18 @@ fn verdict(flags: u32, friendly: bool, talent: bool, distance: f32) -> i64 {
             store(if friendly { 1 } else { 2 }),
         ))
         .id();
-    app.world_mut()
-        .resource_mut::<crate::net::GuidIndex>()
-        .0
-        .insert(7, target);
+    let far = (app.world_mut())
+        .spawn((Transform::from_xyz(1000.0, 0.0, 0.0), store(2)))
+        .id();
+    let (aimed, selected) = match macro_aim {
+        true => ((8, target), (7, far)),
+        false => ((9, far), (7, target)),
+    };
+    let mut index = app.world_mut().resource_mut::<crate::net::GuidIndex>();
+    index.0.extend([aimed, selected]);
     app.insert_resource(Selection {
-        target: Some(target),
-        guid: Some(7),
+        target: Some(selected.1),
+        guid: Some(selected.0),
         last: None,
     });
     app.insert_non_send_resource(UiScript::new().unwrap());
@@ -118,6 +136,18 @@ fn verdict(flags: u32, friendly: bool, talent: bool, distance: f32) -> i64 {
     script
         .eval::<i64>("return IsActionInRange(1) or -1")
         .unwrap()
+}
+
+/// `IsActionInRange` with no unit aims a macro slot at its record's target (`0x5a954d`), as a
+/// `[@focus]` clause sets it: the focus in range, the selection out of it.
+#[test]
+fn a_macro_slot_ranges_against_its_records_target() {
+    assert_eq!(
+        aimed_verdict(0, false, false, 32.5, true),
+        1,
+        "the target, in range"
+    );
+    assert_eq!(aimed_verdict(0, false, false, 33.5, true), 0);
 }
 
 #[test]
