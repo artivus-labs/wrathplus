@@ -45,9 +45,8 @@ pub struct SpellSlotView {
     /// `SPELL_ATTR_PASSIVE`: grays the name and refuses `CastSpell` and `CastSpellByName`, never
     /// a pickup (the reference does not block one).
     pub passive: bool,
-    /// `IsCurrentCast`, the checked ring: the reference (`0x4b3600`) answers it only for a
-    /// shapeshift into the player's current form or the open trade-skill window's spell, never an
-    /// ordinary cast.
+    /// `IsSelectedSpell`'s checked ring (`0x5412c0`): a shapeshift into the player's current form
+    /// or the open trade-skill window's spell, never an ordinary cast.
     pub current: bool,
     /// `(start_ms on the GetTime clock, duration_ms, enabled)`, the triple the action bar carries;
     /// `None` is cold. The start is absolute, so a running cooldown never churns the book diff.
@@ -385,26 +384,6 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         }
     })?;
 
-    // IsCurrentCast(id, bookType) (`0x4b4370`) reads back the app's per-slot verdict,
-    // `SpellSlotView::current`. It and IsSpellPassive are 1.12 globals build 12340 does not
-    // register (its names are IsSelectedSpell and IsPassiveSpell); they share its resolver here.
-    set_slot_verb(lua, "IsCurrentCast", |lua, id, book_type| {
-        let model = lua.app_data_ref::<Model>().expect("model app_data");
-        let current = book_slot(&model, id, book_type).is_some_and(|s| s.current);
-        // 1 or nil, never false, as the reference's bindings answer.
-        match current {
-            true => Ok(Value::Integer(1)),
-            false => Ok(Value::Nil),
-        }
-    })?;
-
-    set_slot_verb(lua, "IsSpellPassive", |lua, id, book_type| {
-        let model = lua.app_data_ref::<Model>().expect("model app_data");
-        Ok(flag(
-            book_slot(&model, id, book_type).is_some_and(|s| s.passive),
-        ))
-    })?;
-
     // CastSpell(id, bookType [, onSelf]), the plain click, queues the slot's spell unless it is
     // passive. The third argument goes through `GetBoolOrDefault(L, 3, 0)` (`0x4b4333`-`0x4b433c`),
     // and a nonzero one swaps the target guid for the active player's (`0x4b4345`) before the
@@ -646,28 +625,31 @@ mod tests {
         }
     }
 
+    /// Build 12340 registers neither 1.12 name; `IsSelectedSpell` reads the slot verdict.
     #[test]
-    fn is_current_cast_reads_the_slot_verdict() {
+    fn is_selected_spell_reads_the_slot_verdict() {
         let mut s = UiScript::new().unwrap();
+        s.run("assert(IsCurrentCast == nil and IsSpellPassive == nil)")
+            .unwrap();
         assert!(s
-            .eval::<bool>("return IsCurrentCast(1, BOOKTYPE_SPELL) == nil")
+            .eval::<bool>("return IsSelectedSpell(1, BOOKTYPE_SPELL) == nil")
             .unwrap());
         let mut b = book();
         b.slots[0].current = true;
         s.set_spellbook(b);
         assert_eq!(
-            s.eval::<i64>("return IsCurrentCast(1, BOOKTYPE_SPELL)")
+            s.eval::<i64>("return IsSelectedSpell(1, BOOKTYPE_SPELL)")
                 .unwrap(),
             1
         );
         assert!(s
-            .eval::<bool>("return IsCurrentCast(2, BOOKTYPE_SPELL) == nil")
+            .eval::<bool>("return IsSelectedSpell(2, BOOKTYPE_SPELL) == nil")
             .unwrap());
         assert!(s
-            .eval::<bool>("return IsCurrentCast(1, BOOKTYPE_PET) == nil")
+            .eval::<bool>("return IsSelectedSpell(1, BOOKTYPE_PET) == nil")
             .unwrap());
         assert!(s
-            .eval::<bool>("return IsCurrentCast(99, BOOKTYPE_SPELL) == nil")
+            .eval::<bool>("return IsSelectedSpell(99, BOOKTYPE_SPELL) == nil")
             .unwrap());
     }
 
@@ -864,10 +846,10 @@ mod tests {
         assert!(s.take_spell_casts().is_empty());
 
         assert!(s
-            .eval::<bool>(r#"return IsSpellPassive(2, BOOKTYPE_SPELL)"#)
+            .eval::<bool>(r#"return IsPassiveSpell(2, BOOKTYPE_SPELL)"#)
             .unwrap());
         assert!(!s
-            .eval::<bool>(r#"return IsSpellPassive(1, BOOKTYPE_SPELL)"#)
+            .eval::<bool>(r#"return IsPassiveSpell(1, BOOKTYPE_SPELL)"#)
             .unwrap());
     }
 
@@ -949,7 +931,7 @@ mod tests {
             .eval::<bool>(r#"return GetSpellTexture(1, BOOKTYPE_PET) == nil"#)
             .unwrap());
         assert!(!s
-            .eval::<bool>(r#"return IsSpellPassive(1, BOOKTYPE_PET)"#)
+            .eval::<bool>(r#"return IsPassiveSpell(1, BOOKTYPE_PET)"#)
             .unwrap());
         assert!(s
             .eval::<bool>(r#"local n, t = HasPetSpells() return n == nil and t == nil"#)

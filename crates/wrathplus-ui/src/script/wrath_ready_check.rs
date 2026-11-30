@@ -207,7 +207,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.take_party_requests(), vec![PartyRequest::ReadyCheckStart]);
-        assert!(s.take_ready_check_lines().is_empty());
+        assert!(s.take_system_lines().is_empty());
         assert!(!s.model_ref().wrath_ready_check.active);
     }
 }

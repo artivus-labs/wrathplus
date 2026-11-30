@@ -28,6 +28,8 @@ struct DeathFeedState {
     release: Option<ReleaseTimer>,
     /// World-scoped: the healer whose ask stood (`0xc9eb10`), which 12340 never clears.
     healer: Option<u64>,
+    /// This frame: the death edge's own release, for the drain to send through `RepopMe`'s gate.
+    release_now: bool,
     /// This frame: a ghost within [`healer_in_range`] of [`Self::healer`], `AcceptXPLoss`'s gate.
     xp_loss_ready: bool,
     /// VM-scoped: the announce latches.
@@ -76,6 +78,22 @@ fn arm_release(bits: u8, player_flags: u32, now: f64) -> ReleaseTimer {
     } else {
         ReleaseTimer::NoTimer
     }
+}
+
+/// `0x6dc0f0`, the active player's side of the alive-to-dead health edge (`0x73f3fa` through
+/// `0x729220`): `None` with no edge, or under `UNIT_DYNFLAG_DEAD` (`0x6dc105`); else whether it
+/// releases at once, `RepopMe` (`0x6d2950(0)`) on a taxi flight (`UNIT_FLAG_TAXI_FLIGHT`,
+/// `0x6dc19e`). Logging in dead arms the timer, labelled, but is no health edge and never releases.
+fn death_edge(
+    prev: Option<(u64, bool, bool)>,
+    dead: bool,
+    ghost: bool,
+    dynamic_flags: u32,
+    unit_flags: u32,
+) -> Option<bool> {
+    let edge = matches!(prev, Some((_, false, false)) | None) && dead && !ghost;
+    (edge && dynamic_flags & wrathplus_protocol::field::UNIT_DYNFLAG_DEAD == 0)
+        .then_some(prev.is_some() && unit_flags & crate::player::UNIT_FLAG_TAXI_FLIGHT != 0)
 }
 
 /// `GetCorpseRecoveryDelay` (`0x516280`): whole seconds, rounded down, 0 once past.
@@ -149,10 +167,11 @@ fn feed_death(
 
     // ── The snapshot, set before the events fire so their handlers read current values ──
     let prev = feed.mirror.filter(|&(g, ..)| g == guid);
-    // Alive to dead arms it (`0x6dc165`); logging in dead too, labelled: that edge is not read.
-    if matches!(prev, Some((_, false, false)) | None) && dead && !ghost {
+    let (dynamic, flags) = (store.0.unit_dynamic_flags(), store.0.unit_flags());
+    if let Some(release) = death_edge(prev, dead, ghost, dynamic, flags) {
         let bits = store.0.player_release_bits();
         feed.release = Some(arm_release(bits, store.0.player_flags(), now));
+        feed.release_now |= release;
     }
     let in_range = |npc: u64| {
         let reach = objects.object(npc).map(|o| o.unit_combat_reach());
@@ -443,7 +462,7 @@ fn resurrection_blocked(
 fn drain_death(
     script: Option<NonSendMut<UiScript>>,
     mut death_net: ResMut<DeathNet>,
-    feed: Res<DeathFeedState>,
+    mut feed: ResMut<DeathFeedState>,
     net: Res<NetCommands>,
     targeting: crate::spell::cast_target::CastTargeting,
     mut ladder: crate::spell::CastLadder,
@@ -477,7 +496,8 @@ fn drain_death(
         }
         n.is_some()
     };
-    for action in script.take_death_actions() {
+    let edge = std::mem::take(&mut feed.release_now).then_some(DeathAction::Repop);
+    for action in edge.into_iter().chain(script.take_death_actions()) {
         let _ = match action {
             // `0x6d2950`: `CMSG_REPOP_REQUEST` with a 0 byte.
             DeathAction::Repop if blocked(&script, &mut ui_errors, &ladder) => Ok(()),
@@ -581,7 +601,10 @@ impl Plugin for UiDeathPlugin {
             Update,
             (
                 feed_death.in_set(UiFeed),
-                drain_death.after(UiInput),
+                // Gated: the death edge's release is a one-shot the drain takes.
+                drain_death
+                    .after(UiInput)
+                    .run_if(crate::app_core::ui_state::ingame_ui_up),
                 // Before the feed, so the frame a session ends carries no memory of it.
                 end_session_death_feed.before(feed_death),
             ),

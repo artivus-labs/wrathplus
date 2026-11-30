@@ -118,27 +118,27 @@ impl PetPress<'_, '_> {
         }
         let possessing = possessing(Some(store), self.pet.self_guid.0);
         let mut target_guid = target.or(self.selection.guid).unwrap_or(0);
-        // Labelled: 12340's Attack (`0x5d4210`) sends the guid or the selection as is and tests it
-        // with `0x72bdb0`; ours runs the 1.12 actor ladder and nearest-enemy pick (`0x6131a0`).
-        // A failed test only skips raising the latch (`0x5d4509`): with it already up, 12340 still
-        // fires `PET_BAR_UPDATE` (`0x5d4530`) and sends (`0x5d4556`).
+        // 12340's Attack (`0x5d44c7`-`0x5d4556`) asks `0x72bdb0` with the pet as actor and errors
+        // off: a pass raises the latch (`0x5d4509`), and with it down nothing follows
+        // (`0x5d4524`); up, a failed press still repaints and sends at the rewritten guid.
+        // Labelled: one pet, not every unit we control (`[0xc234fc]`), and `PetAttack`'s unit
+        // argument (`0x5d561a`, which skips the pick) is not read.
         if kind == 7 && id == PET_COMMAND_ATTACK {
-            if crate::ui_action::attack_actor_refusal(
-                Some(store),
-                self.pet.self_guid.0,
-                &mut self.ui_errors,
-            ) {
+            let spells = self.spells.as_deref();
+            let has_spell = |id| spells.is_some_and(|s| s.catalog.get(id).is_some());
+            let me = self.pet.self_guid.0;
+            let passes =
+                !crate::target::attack_gate::pet_attack_actor_refused(store, me, has_spell)
+                    && self.pick.pet_target(
+                        store,
+                        &mut target_guid,
+                        &mut self.selection,
+                        &mut self.seam,
+                    );
+            self.bar.attacking |= passes;
+            if !self.bar.attacking {
                 return;
             }
-            let Some(guid) = self.pick.target(
-                target,
-                &mut self.selection,
-                &mut self.seam,
-                &mut self.ui_errors,
-            ) else {
-                return;
-            };
-            target_guid = guid;
         }
         apply_native_order(&mut self.bar, kind, id);
         if let Some(display) = display.filter(|_| is_spell) {
