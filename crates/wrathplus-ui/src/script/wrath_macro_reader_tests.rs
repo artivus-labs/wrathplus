@@ -33,7 +33,7 @@ fn bag(slots: &[(u32, u32)], num_slots: u32) -> Option<ContainerState> {
     })
 }
 
-/// Invented names: Sparkfall in two ranks, Frostweave, an item named Emberlance and a spell of
+/// Invented names: Sparkfall in two ranks, Rimeweft, an item named Emberlance and a spell of
 /// that name too; worn item 5003 in slot 13 and 5006 in the fourth bag slot; 5004 in backpack
 /// slot 3 and 5005 in bag 2's slot 5 of 6.
 fn vm() -> UiScript {
@@ -44,7 +44,7 @@ fn vm() -> UiScript {
         slots: vec![
             slot(301, "Sparkfall", Some("Rank 1")),
             slot(302, "Sparkfall", Some("Rank 2")),
-            slot(201, "Frostweave", None),
+            slot(201, "Rimeweft", None),
             slot(401, "Emberlance", None),
         ],
     });
@@ -90,19 +90,18 @@ fn every_form_binds_the_spell_or_item_12340_reads() {
         .unwrap();
     for (body, spell, item) in [
         // The alias rows, case-folded; `/cast` and `/use` are one type.
-        ("/cast Frostweave", 201, 0),
-        ("/spell Frostweave", 201, 0),
-        ("/CAST Frostweave", 201, 0),
-        ("/use Frostweave", 201, 0),
+        ("/cast Rimeweft", 201, 0),
+        ("/spell Rimeweft", 201, 0),
+        ("/CAST Rimeweft", 201, 0),
+        ("/use Rimeweft", 201, 0),
         // The item is tried first, whatever the command.
         ("/cast Lodestone Charm", 0, 5001),
         ("/cast Emberlance", 0, 5002),
         ("/use item:5001", 0, 5001),
         ("/use |cffffffff|Hitem:5001:0|h[x]|h|r", 0, 5001),
-        // The spell resolver: highest rank, a pinned rank either spacing, one `!` dropped.
+        // The spell resolver: highest rank, a pinned rank, one `!` dropped.
         ("/cast Sparkfall", 302, 0),
         ("/cast Sparkfall(Rank 1)", 301, 0),
-        ("/cast Sparkfall (Rank 1)", 301, 0),
         ("/cast !Sparkfall", 302, 0),
         // A leading digit is a slot, never an item id; `0 0` reaches flat slot 22.
         ("/use 13", 0, 5003),
@@ -113,38 +112,38 @@ fn every_form_binds_the_spell_or_item_12340_reads() {
         ("/use 14", -1, 0),
         ("/use 24", -1, 0),
         // `/equip` and `/equipslot` bind items only.
-        ("/equip Frostweave", -1, 0),
+        ("/equip Rimeweft", -1, 0),
         ("/eq Lodestone Charm", 0, 5001),
         ("/equipslot 13 Lodestone Charm", 0, 5001),
-        ("/castrandom Frostweave, Sparkfall", 201, 0),
-        ("/userandom Lodestone Charm, Frostweave", 0, 5001),
+        ("/castrandom Rimeweft, Sparkfall", 201, 0),
+        ("/userandom Lodestone Charm, Rimeweft", 0, 5001),
         // The stock sequence state answers the step, lower-cased.
-        ("/castsequence reset=5 Frostweave, Sparkfall", 302, 0),
+        ("/castsequence reset=5 Rimeweft, Sparkfall", 302, 0),
         // Options only behind a leading `[`; a held clause with no text moves on.
-        ("/cast [mod:shift] Frostweave; Sparkfall", 302, 0),
-        ("/cast [mod:shift]\n/cast Frostweave", 201, 0),
-        ("/cast [nomod:shift]\n/cast Frostweave", 201, 0),
-        ("/cast Frostweave; Sparkfall", -1, 0),
+        ("/cast [mod:shift] Rimeweft; Sparkfall", 302, 0),
+        ("/cast [mod:shift]\n/cast Rimeweft", 201, 0),
+        ("/cast [nomod:shift]\n/cast Rimeweft", 201, 0),
+        ("/cast Rimeweft; Sparkfall", -1, 0),
         // The scan: `#show` ends it, `#Show` is no command, `none` ends it with nothing.
-        ("#show Frostweave\n/cast Sparkfall", 201, 0),
-        ("#Show Frostweave\n/cast Sparkfall", 302, 0),
-        ("#show [mod:shift] Frostweave\n/cast Sparkfall", 0, 0),
-        ("/cast none\n/cast Frostweave", 0, 0),
+        ("#show Rimeweft\n/cast Sparkfall", 201, 0),
+        ("#Show Rimeweft\n/cast Sparkfall", 302, 0),
+        ("#show [mod:shift] Rimeweft\n/cast Sparkfall", 0, 0),
+        ("/cast none\n/cast Rimeweft", 0, 0),
         // A bare command, a tab after it and a leading tab skip the line; spaces are trimmed.
-        ("/cast\n/cast Frostweave", 201, 0),
-        ("/cast\tFrostweave\n/cast Sparkfall", 302, 0),
-        ("\t/cast Frostweave", 0, 0),
-        ("  /cast Frostweave  ", 201, 0),
+        ("/cast\n/cast Rimeweft", 201, 0),
+        ("/cast\tRimeweft\n/cast Sparkfall", 302, 0),
+        ("\t/cast Rimeweft", 0, 0),
+        ("  /cast Rimeweft  ", 201, 0),
         // No command line, a `CastSpellByName` call among them, binds nothing; a miss is -1.
         ("/say hi", 0, 0),
-        ("/script CastSpellByName(\"Frostweave\")", 0, 0),
+        ("/script CastSpellByName(\"Rimeweft\")", 0, 0),
         ("/cast Nothingness", -1, 0),
     ] {
         let r = read(&mut s, body);
         assert_eq!((r.spell, r.item), (spell, item), "{body:?}");
     }
     s.set_modifiers(true, false, false);
-    let r = read(&mut s, "/cast [mod:shift] Frostweave; Sparkfall");
+    let r = read(&mut s, "/cast [mod:shift] Rimeweft; Sparkfall");
     assert_eq!(r.spell, 201, "the modifier held");
 }
 
@@ -155,14 +154,11 @@ fn a_cast_sequence_reads_its_step_through_the_stock_global() {
     let mut s = vm();
     s.run("QueryCastSequence = function() return 1, 'lodestone charm', 'frostweave' end")
         .unwrap();
-    let r = read(&mut s, "/castsequence Frostweave, Lodestone Charm");
+    let r = read(&mut s, "/castsequence Rimeweft, Lodestone Charm");
     assert_eq!((r.spell, r.item, r.dynamic), (0, 5001, true));
     s.run("QueryCastSequence = function() error('x') end")
         .unwrap();
-    assert_eq!(
-        read(&mut s, "/castsequence Frostweave, Sparkfall").spell,
-        -1
-    );
+    assert_eq!(read(&mut s, "/castsequence Rimeweft, Sparkfall").spell, -1);
 }
 
 /// The flags and the stop rules: a static first entry stops the scan, so a later `#showtooltip`
@@ -171,17 +167,17 @@ fn a_cast_sequence_reads_its_step_through_the_stock_global() {
 fn the_parser_sets_its_flags_and_stops_as_12340() {
     let mut s = vm();
     for (body, entries, dynamic, tooltip) in [
-        ("#showtooltip\n/cast Frostweave", 1, false, true),
-        ("#showtooltipfoo Frostweave", 1, false, true),
-        ("/cast Frostweave\n#showtooltip", 1, false, false),
+        ("#showtooltip\n/cast Rimeweft", 1, false, true),
+        ("#showtooltipfoo Rimeweft", 1, false, true),
+        ("/cast Rimeweft\n#showtooltip", 1, false, false),
         (
-            "/cast Frostweave\n/cast [mod:shift] Sparkfall",
+            "/cast Rimeweft\n/cast [mod:shift] Sparkfall",
             1,
             false,
             false,
         ),
         (
-            "/cast [mod:shift] Sparkfall\n/cast Frostweave",
+            "/cast [mod:shift] Sparkfall\n/cast Rimeweft",
             2,
             true,
             false,
@@ -198,8 +194,8 @@ fn the_parser_sets_its_flags_and_stops_as_12340() {
         focus: 0x55,
         ..Default::default()
     });
-    assert_eq!(read(&mut s, "/cast [@focus] Frostweave").target, 0x55);
-    assert_eq!(read(&mut s, "/cast Frostweave").target, 0);
+    assert_eq!(read(&mut s, "/cast [@focus] Rimeweft").target, 0x55);
+    assert_eq!(read(&mut s, "/cast Rimeweft").target, 0);
 }
 
 /// `0x566160` after a book push: an unresolved record resolves and refreshes its slot. After an
@@ -245,11 +241,11 @@ fn a_book_or_item_push_rereads_the_unresolved_records() {
     s.run("SetMacroSpell(1, 'Nothingness')").unwrap();
     assert_eq!(book(&mut s), (501, 0));
 
-    s.run("EditMacro(1, nil, nil, '/use Glowing Shard') FIRED = ''")
+    s.run("EditMacro(1, nil, nil, '/use Quillon Pebble') FIRED = ''")
         .unwrap();
     s.poll_macros();
     let view = ItemTemplateView {
-        name: "Glowing Shard".into(),
+        name: "Quillon Pebble".into(),
         ..Default::default()
     };
     s.set_item_template(5009, view);

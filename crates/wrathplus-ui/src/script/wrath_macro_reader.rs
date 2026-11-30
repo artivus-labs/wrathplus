@@ -69,7 +69,8 @@ impl MacroRecord {
         let mut rec = Self::default();
         let mut entries = Vec::new();
         // Split on `\n` only (`0x565cba`), each line and word trimmed of spaces alone
-        // (`0x5eea40`): a `\r` from a Lua-set body stays in its line, as 12340's does.
+        // (`0x5eea40`), so a `\r` from a Lua-set body stays in its argument. Labelled: the spell
+        // resolver trims it, where 12340's lookup likely misses.
         for line in body.split('\n').map(|l| l.trim_matches(' ')) {
             let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
             let kind = match word.as_bytes().first() {
