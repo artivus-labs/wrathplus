@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ModuleVersions } from "../src/modules.ts";
-import { sharedRule } from "../src/notes.ts";
+import { Notes, sharedRule } from "../src/notes.ts";
 import type { Decision, HoldDecision, TimeShares } from "../src/policy.ts";
 import { costFromReflections, GUIDANCE, KEEP, NO_RULES, OLDER_THAN_RECORD, Reflection, STALL_GUIDANCE, stalled, unusedTrade, type ReflectOptions, type Score } from "../src/reflect.ts";
 
@@ -347,4 +347,59 @@ test("without the scorecard, a rule's cost comes from the reflection windows log
   ].join("\n");
   expect(costFromReflections(log, Date.parse("2026-11-26T14:10:00Z"))).toEqual({ hours: 1, xp: 20, quests: 0, deaths: 1 });
   expect(costFromReflections(log, Date.parse("2026-11-27T00:00:00Z"))).toBeUndefined();
+});
+
+test("replay: a ban rewritten and kept every review for 30 h shows its whole history and asks for the case against it", () => {
+  // A synthetic rules.json shaped like a stalled agent's: one restriction revised every 5 h as a
+  // new record (each dropped "revised as"), a keep at every 30-minute review, and a rule never kept.
+  const H = 3_600_000;
+  const T0 = Date.UTC(2026, 10, 28, 1, 22);
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const records: Record<string, unknown>[] = [];
+  for (let i = 0; i < 6; i++) {
+    const at = T0 + i * 5 * H;
+    const keeps = Array.from({ length: 10 }, (_, k) => at + (k + 1) * 0.5 * H).map((t, k) => ({
+      at: iso(t),
+      because: `the ledge is still too dangerous (version ${i + 1}, keep ${k + 1})`,
+      ...(k === 9 ? { drop_if: `a level-16 group forms (version ${i + 1})` } : {}),
+    }));
+    records.push({
+      id: i + 1,
+      rule: `stay off the ledge road (version ${i + 1})`,
+      why: "two deaths on the ledge",
+      set_at: iso(at),
+      ...(i ? { replaces: i } : {}),
+      keeps,
+      ...(i < 5 ? { dropped: { at: iso(at + 5 * H), why: `revised as: stay off the ledge road (version ${i + 2})` } } : {}),
+    });
+  }
+  records.push({ id: 7, rule: "no fishing", why: "boring", set_at: iso(T0 + H) });
+  const home = mkdtempSync(join(tmpdir(), "wp-replay-"));
+  writeFileSync(join(home, "rules.json"), JSON.stringify(records, null, 2));
+  const notes = new Notes(home);
+  const clock = { now: T0 };
+  const r = new Reflection({
+    now: () => clock.now,
+    onReflect: () => {},
+    rules: () => notes.sharedRules(),
+    memory: () => "- Ledge road: two deaths.\nkeep: because I will try the north road at the next review\n",
+    measure: () => (from) => ({ hours: (clock.now - from) / H, xp: 0, quests: 0, deaths: 0 }),
+  });
+  let text = "";
+  for (let n = 0; n < 61; n++) text = window(clock, r);
+  expect(clock.now).toBe(T0 + 30.5 * H);
+  expect(text).toContain(
+    '- #6 rule "stay off the ledge road (version 6)" (first set 2026-11-28 01:22Z as #1, revised 5 times; why: two deaths on the ledge) · since first set: 0 XP over 30.5 h, 0 quests, 0 deaths · kept 60 times, last 2026-11-29 07:22Z because the ledge is still too dangerous (version 6, keep 10) (drop if: a level-16 group forms (version 6))',
+  );
+  const decision = text.slice(text.indexOf("STALL: no experience in your last 61 reviews"));
+  expect(decision).toContain("Rules you have kept or rewritten again and again since this stall began (2026-11-28 01:22Z):");
+  expect(decision).toContain(
+    '- #6 "stay off the ledge road (version 6)": kept 60 times and rewritten 5 times during this stall, over 30.0 h. Your last reasons: "the ledge is still too dangerous (version 6, keep 9)" (2026-11-29 06:52Z); "the ledge is still too dangerous (version 6, keep 10)" (2026-11-29 07:22Z). You said you would drop it if: "a level-16 group forms (version 6)". Is that true now?',
+  );
+  expect(decision).toContain("write the strongest case for dropping or loosening it");
+  expect(decision).toContain("If your own rules are the cause, changing them is the concrete change");
+  expect(decision).toContain('Last stall review you said: "keep: because I will try the north road at the next review".');
+  // The rule never kept is not in the history block.
+  expect(decision).not.toContain('"no fishing"');
+  rmSync(home, { recursive: true });
 });

@@ -98,3 +98,18 @@ test("a rule line counts from set: (when made), else from recorded:, and a stall
   expect(new Reviewer({}, T0 + 100 * MIN).review(play(T0, 120, 0, 100), [only], T0 + 120 * MIN).note).toBeUndefined();
   expect(new Reviewer({ xpWindows: 1 }, T0 + 100 * MIN).review(play(T0, 120, 0, 100), [made], T0 + 120 * MIN).note).toBeUndefined();
 });
+
+test("the stall's decision expects a change and asks a keep for an argument; no history block without a store", () => {
+  const rule = { rule: "skip Westfall", set: "2026-11-27T12:00Z", setAt: T0, kept: { at: "2026-11-27 13:00", because: "the road kills" } };
+  const reviewer = new Reviewer({ xpWindows: 2 }, T0);
+  let samples = play(T0, 20, 0, 100);
+  reviewer.review(samples, [rule], T0 + 20 * MIN);
+  samples = [...samples, ...play(T0 + 20 * MIN, 20, 0, 100)];
+  const decision = reviewer.review(samples, [rule], T0 + 40 * MIN).decision!;
+  expect(decision).toContain("the expected answer is one concrete change that could end the stall: make it now, and name it.");
+  expect(decision).toContain("If your own rules are the cause, changing them is the concrete change");
+  expect(decision).toContain(`Keeping things as they are is the exception, and it takes an argument: ${KEEP}.`);
+  // Only a single `kept:` per rule here: no history, so no "kept again and again" block.
+  expect(decision).not.toContain("again and again");
+  expect(decision).not.toContain("strongest case");
+});
