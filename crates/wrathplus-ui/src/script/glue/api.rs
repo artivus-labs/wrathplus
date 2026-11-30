@@ -273,6 +273,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             none()
         })
     };
+    // SelectCharacter(index): the 1-based row of the character list (`GetCharacterInfo(index)`'s
+    // order), not a guid; `EnterWorld()` then enters as it. Agents: `Character.enter(name)`.
     index_request("SelectCharacter", GlueRequest::SelectCharacter)?;
     index_request("DeleteCharacter", GlueRequest::DeleteCharacter)?;
     for (name, r) in [

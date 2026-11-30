@@ -90,14 +90,17 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         values(out)
     })?;
 
-    // GetSelectedRace() (`0x4e09f0`): the 1-based list index.
+    // GetSelectedRace() (`0x4e09f0`): the selected race's 1-based position in the create list
+    // (`GetAvailableRaces` order), not its ChrRaces id: 3 is the list's third race, a Night Elf
+    // on 12340's list, although the Dwarf's id is 3. Agents: `Character.races()` pairs the two.
     set(lua, "GetSelectedRace", |lua, _| {
         let i = state(lua, |s| s.race_index().map_or(0, |i| i + 1));
         values(vec![Value::Number(i as f64)])
     })?;
 
-    // GetSelectedClass() (`0x4e0a60`): name, fileString, the 1-based row, and the three role
-    // bits; nothing for a class with no row.
+    // GetSelectedClass() (`0x4e0a60`): name, fileString, the 1-based `ChrClasses` row (not the
+    // class id: the Druid is row 10, id 11), and the three role bits; nothing for a class with no
+    // row.
     set(lua, "GetSelectedClass", |lua, _| {
         let row = state(lua, |s| {
             let sex = usize::from(s.selection.sex.min(1));
@@ -130,8 +133,12 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         values(vec![Value::Integer(SEX_VALUES[usize::from(sex)])])
     })?;
 
-    // SetSelectedRace(index) (`0x4e2470`): the 1-based list index; one past the list selects
-    // nothing (`0x4e20b0` with an out-of-range index, labelled).
+    // SetSelectedRace(index) (`0x4e2470`): the race's 1-based position in the create list
+    // (`GetAvailableRaces` order), not its ChrRaces id: `SetSelectedRace(3)` selects the list's
+    // third race (a Night Elf on 12340's list), not the Dwarf (id 3). The class stays if the new
+    // race can be it, else becomes the race's first class, silently. One past the list selects
+    // nothing (`0x4e20b0` with an out-of-range index, labelled). Agents: use
+    // `Character.create{ name, race, class }`, which takes names or ids.
     set(lua, "SetSelectedRace", |lua, args| {
         let i = index(lua, &args, 0).ok_or_else(|| usage("Usage: SetSelectedRace(index)"))?;
         state(lua, |s| {
@@ -146,8 +153,10 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         values(vec![])
     })?;
 
-    // SetSelectedClass(index) (`0x4e1ac0`): the 1-based `ChrClasses` row; a class the race
-    // cannot be is refused (labelled: the native screen's rule).
+    // SetSelectedClass(index) (`0x4e1ac0`): the 1-based `ChrClasses` row, not the class id (the
+    // Druid is row 10, id 11). A class the selected race cannot be (or a disabled one) is refused
+    // silently: no error, and the old class stays selected, so read `GetSelectedClass()` back
+    // (labelled: the native screen's rule). Agents: use `Character.create{ name, race, class }`.
     set(lua, "SetSelectedClass", |lua, args| {
         let i = index(lua, &args, 0).ok_or_else(|| usage("Usage: SetSelectedClass(index)"))?;
         state(lua, |s| {
@@ -173,8 +182,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         values(vec![])
     })?;
 
-    // GetFactionForRace(index) (`0x4e06f0`): the faction group's localized and internal names,
-    // or two nils.
+    // GetFactionForRace(index) (`0x4e06f0`): for the race at 1-based create-list position `index`
+    // (not the ChrRaces id), the faction group's localized and internal names, or two nils.
     set(lua, "GetFactionForRace", |lua, args| {
         let i = index(lua, &args, 0).ok_or_else(|| usage("Usage: GetFactionForRace(index)"))?;
         let faction = state(lua, |s| {
@@ -203,7 +212,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
 
     // IsRaceClassValid(raceIndex, classIndex) (`0x4e0d00`): 1 or nil; no class row answers
-    // nothing.
+    // nothing. `raceIndex` is the create-list position (not the ChrRaces id), `classIndex` the
+    // `ChrClasses` row (not the class id: the Druid is row 10, id 11), as the setters take them.
     set(lua, "IsRaceClassValid", |lua, args| {
         let (Some(r), Some(c)) = (index(lua, &args, 0), index(lua, &args, 1)) else {
             return Err(usage("Usage: IsRaceClassValid(raceIndex, classIndex)"));

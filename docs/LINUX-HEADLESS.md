@@ -81,8 +81,10 @@ curl -s -H "$auth" -o frame.jpg 'http://127.0.0.1:17980/screenshot?format=jpeg'
 `GetZoneText()` is not empty before acting on a screenshot.
 
 **No character yet:** leave out `--character` and `--enter-world`, wait for
-`"state":"CharSelect","ui_ready":true`, then `POST /lua` `SetGlueScreen("charcreate")`, then
-`SetSelectedRace(1) SetSelectedClass(1) CreateCharacter("Myname")`, then `EnterWorld()`. A new
+`"state":"CharSelect","ui_ready":true`, then `POST /lua`
+`return Character.create{ name = "Myname", race = "Human", class = "Warrior" }` (names, or the
+ChrRaces/ChrClasses ids; never list positions), wait until `Character.list()` names it, then
+`return Character.enter("Myname")`. A new
 character starts in its intro cinematic; `StopCinematic()` ends it.
 
 **In a container:** the port listens on 127.0.0.1 only, so run the agent (or the MCP server) in
