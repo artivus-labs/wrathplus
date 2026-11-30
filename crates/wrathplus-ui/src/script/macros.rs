@@ -9,8 +9,7 @@
 //! the account macros fill slots 1..=36 and the character macros 37..=72, each scope sorted by
 //! name, case-insensitively (`0x564a80`). So a create or a rename can move the other macros'
 //! indices, and what holds a macro across that (the cursor, an action button) holds its id.
-//! A macro's bound spell (`0x4e5a50`'s macro arm) is the app's to derive: it needs the spell
-//! catalog and the player's book.
+//! Each body is read into its record by `wrath_macro_reader`.
 
 use mlua::{Lua, MultiValue, Value};
 
@@ -47,16 +46,6 @@ pub struct MacroView {
     pub texture: Option<String>,
     /// The macro's lines, `\n`-separated.
     pub body: String,
-}
-
-/// A macro record's cached cast, the reference's `([rec+0x564], [rec+0x568])` pair (`0x4efe00`):
-/// the bound spell and the book it resolved from, which the app derives.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MacroBinding {
-    /// The bound spell id; 0 for none, -1 for a `/cast` that did not resolve.
-    pub spell: i32,
-    /// The spell came from the pet's book (`0x4b3b51` writes 1), not the player's.
-    pub pet_book: bool,
 }
 
 /// The macro table: the account and character lists, each sorted by name.
@@ -175,11 +164,15 @@ fn clamp_chars(s: &str, max: usize) -> String {
 
 impl super::UiScript {
     /// Seed the whole table from the app's load, sorted as the slot rebuild sorts it, with each
-    /// scope's id counter at its highest id (`0x567c10`). It does not mark the table dirty, or the
-    /// load would trigger a save.
+    /// scope's id counter at its highest id (`0x567c10`), and read each body (`0x567f2e`). It does
+    /// not mark the table dirty, or the load would trigger a save.
     pub fn set_macros(&mut self, mut state: MacroState) {
         state.sort();
+        let bodies: Vec<(u32, String)> = (state.account.iter().chain(&state.character))
+            .map(|m| (m.id, m.body.clone()))
+            .collect();
         let mut model = self.model_mut();
+        model.macro_records.by_id.clear();
         model.macro_counters = [
             state.account.iter().map(|m| m.id).max().unwrap_or(0),
             state
@@ -193,16 +186,15 @@ impl super::UiScript {
         model.macros = state;
         model.macros_dirty = false;
         model.macros_generation += 1;
+        drop(model);
+        for (id, body) in bodies {
+            super::wrath_macro_reader::set_body(&self.lua, id, &body);
+        }
     }
 
     /// The live table, for the app's save.
     pub fn macros(&self) -> MacroState {
         self.model_mut().macros.clone()
-    }
-
-    /// Push every macro's cached cast by macro id, replacing the last push.
-    pub fn set_macro_bindings(&mut self, bindings: std::collections::HashMap<u32, MacroBinding>) {
-        self.model_mut().macro_bindings = bindings;
     }
 
     /// Whether a script changed the table since the last call; the app then saves it and fires
@@ -311,8 +303,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // `GetMacroInfo(index or name)` (`0x566eb0`): name, texture and body; nothing for no macro.
-    // Labelled: the dynamic icon of a `INV_Misc_QuestionMark` macro (`0x566ac0`'s bound spell or
-    // item legs) is not modelled.
+    // Labelled: the icon resolver `0x566ac0` is not modelled, so neither its bound spell or item
+    // icon for `INV_Misc_QuestionMark` nor its evaluation of a dynamic macro off the bars.
     g.set(
         "GetMacroInfo",
         lua.create_function(|lua, args: MultiValue| {
@@ -366,7 +358,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let per_character = flag(a.get(3));
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
             match create_macro(&mut model, &name, texture, &body, per_character) {
-                Some(i) => Ok(i as i64),
+                Some(i) => {
+                    let m = model.macros.get(i).map(|m| (m.id, m.body.clone()));
+                    drop(model);
+                    if let Some((id, body)) = m {
+                        super::wrath_macro_reader::set_body(lua, id, &body);
+                    }
+                    Ok(i as i64)
+                }
                 // The count is the constant 36 for either scope (`0x56823d push 0x24`).
                 None => Err(mlua::Error::runtime(
                     "CreateMacro() failed, already have 36 macros",
@@ -404,12 +403,18 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if icon.is_some() {
                 m.texture = icon;
             }
-            if let Some(body) = body {
-                super::wrath_macro_api::forget_explicit(lua, id);
-                m.body = clamp_chars(&body, MAX_MACRO_BODY);
-            }
+            // A rename or an icon alone does not re-read the body (`0x566d1a`).
+            let body = body.map(|b| {
+                m.body = clamp_chars(&b, MAX_MACRO_BODY);
+                m.body.clone()
+            });
             changed(&mut model);
-            Ok(model.macros.index_of_id(id).map_or(0, |i| i as i64))
+            let index = model.macros.index_of_id(id).map_or(0, |i| i as i64);
+            drop(model);
+            if let Some(body) = body {
+                super::wrath_macro_reader::set_body(lua, id, &body);
+            }
+            Ok(index)
         })?,
     )?;
 
@@ -420,10 +425,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, args: MultiValue| {
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
             if let Some(id) = macro_arg(&model, args.front()) {
-                super::wrath_macro_api::forget_explicit(lua, id);
                 model.macros.account.retain(|m| m.id != id);
                 model.macros.character.retain(|m| m.id != id);
                 changed(&mut model);
+                drop(model);
+                super::wrath_macro_reader::forget(lua, id);
             }
             Ok(())
         })?,

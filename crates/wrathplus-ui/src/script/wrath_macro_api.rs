@@ -1,34 +1,17 @@
 //! Build 12340's macro queries and setters beside `macros.rs`'s table: a macro's body, its bound
 //! spell or item, the running macro, and the cursor's macro mode.
 //!
-//! A record carries a bound spell (`[rec+0x564]`, with its book at `[rec+0x56c]`) and a bound item
-//! (`[rec+0x568]`). The body's derivation is the app's ([`super::MacroBinding`]);
-//! `SetMacroSpell`/`SetMacroItem` write the pair explicitly and take the record off the re-derive
-//! list (`[rec+0x574]` cleared, `0x565ad0`), so an explicit pair overrides the derived one until
-//! the body is edited or the macro deleted (inferred from that unlink: the body setter `0x5663a0`
-//! is not decompiled). The `[,target]` argument is the unit whose guid the reference stores at
-//! `[rec+0x578]` (`0x60abf0`); nothing reads it but the setters' change tests and the re-derive's
-//! (`0x5650c0`), so it is kept for the tests alone.
-
-use std::collections::HashMap;
+//! The queries read the record `wrath_macro_reader` keeps. `SetMacroSpell`/`SetMacroItem` write
+//! it and take it off the per-frame walk (`[rec+0x574]` cleared, `0x565ad0`), so their pair holds
+//! until a body edit, or while unresolved until a book rebuild or an item push re-evaluates it.
+//! The `[,target]` guid (`[rec+0x578]`, `0x60abf0`) is what `IsActionInRange` (`0x5a954d`) and the
+//! usable compute (`0x5aa1b4`) read.
 
 use mlua::{Lua, MultiValue, Value};
 
 use super::cursor::CursorPayload;
+use super::wrath_macro_reader::MacroRecord;
 use super::Model;
-
-/// An explicit pair a setter wrote: `spell` 0 for none, -1 for a name that did not resolve, and
-/// whether it came from the pet's book; `item` 0 for none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ExplicitMacroBind {
-    pub spell: i32,
-    pub pet_book: bool,
-    pub item: u32,
-    /// The `[,target]` unit's guid (`[rec+0x578]`), 0 for none.
-    pub target: u64,
-}
-
-type Explicit = ExplicitMacroBind;
 
 /// The macro running now (`[0xbeaf4c]`, the record) and the button it was run with
 /// (`[0xbeaf48]`), as `0x564db0` saves and restores them around a run.
@@ -41,9 +24,6 @@ pub struct RunningMacro {
 
 #[derive(Default)]
 struct State {
-    explicit: HashMap<u32, Explicit>,
-    /// Bumped by every setter call: the app's signal to re-derive the bar's bound spells.
-    generation: u64,
     running: RunningMacro,
 }
 
@@ -63,11 +43,6 @@ pub(super) fn running_button(lua: &Lua) -> Option<String> {
         .and_then(|s| s.running.button.clone())
 }
 
-/// Drop macro `id`'s explicit pair: its body changed or it was deleted.
-pub(super) fn forget_explicit(lua: &Lua, id: u32) {
-    state(lua).explicit.remove(&id);
-}
-
 impl super::UiScript {
     /// Mark a macro run as `0x564db0` does before its lines: answer the previous run, which
     /// [`Self::end_running_macro`] restores, so a nested run unwinds to its caller's.
@@ -79,31 +54,16 @@ impl super::UiScript {
     pub fn end_running_macro(&mut self, previous: RunningMacro) {
         state(&self.lua).running = previous;
     }
-
-    /// The pairs `SetMacroSpell`/`SetMacroItem` wrote, by macro id, which override the body's
-    /// derived spell.
-    pub fn macro_explicit_binds(&self) -> HashMap<u32, ExplicitMacroBind> {
-        state(&self.lua).explicit.clone()
-    }
-
-    /// Bumped by every `SetMacroSpell`/`SetMacroItem` call; re-derive the bound spells when it
-    /// moves.
-    pub fn macro_explicit_generation(&self) -> u64 {
-        state(&self.lua).generation
-    }
 }
 
-/// The record's `(spell, item)`: the explicit pair, else the body's derived spell and no item.
-fn bound(lua: &Lua, model: &Model, id: u32) -> Explicit {
-    if let Some(e) = state(lua).explicit.get(&id) {
-        return *e;
-    }
-    let b = model.macro_bindings.get(&id).copied().unwrap_or_default();
-    Explicit {
-        spell: b.spell,
-        pet_book: b.pet_book,
-        ..Explicit::default()
-    }
+/// Macro `id`'s record; a macro the reader has not seen reads as nothing bound.
+fn bound(model: &Model, id: u32) -> MacroRecord {
+    model
+        .macro_records
+        .by_id
+        .get(&id)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The `[,target]` argument's guid (`0x60abf0` with no default): a unit token the resolver knows,
@@ -161,34 +121,23 @@ fn carried_link(model: &Model, item: u32) -> Option<String> {
     })
 }
 
-/// The setters' tail (`0x567320`, `0x5670d0`): write the pair and, when `changed` (the setter's
-/// own test: the other field was set, or its own field or the target moved), refresh the bar's
-/// slots that show the macro (`0x5aa920`), each firing `ACTIONBAR_SLOT_CHANGED` with its action id
-/// in slot order within the call; the app re-derives the bound spells off the generation. Answer
-/// 1 when the setter's own field resolved (`0 < id`), else nil.
-fn set(lua: &Lua, id: u32, pair: Explicit, changed: bool, resolved: i64) -> Value {
+/// The setters' tail (`0x567320`, `0x5670d0`): only when `moved` holds for the old record (the
+/// setter's own test: the other field was set, or its own field or the target moved) write
+/// `(spell, item, target)` and refresh the slots that show the macro (`0x5aa920`); either way take
+/// the record off the per-frame walk. Answer 1 when the setter's own field resolved (`0 < id`).
+fn set(lua: &Lua, id: u32, pair: (i32, u32, u64), moved: bool, resolved: i32) -> Value {
     {
-        let mut st = state(lua);
-        st.explicit.insert(id, pair);
-        st.generation += 1;
-    }
-    if changed {
-        let mut slots: Vec<u32> = {
-            let model = lua.app_data_ref::<Model>().expect("model app_data");
-            model
-                .actions
-                .iter()
-                .filter(|(&a, s)| {
-                    a <= 144 && super::macros::macro_action_id(s.kind, s.action) == Some(id)
-                })
-                .map(|(&a, _)| a)
-                .collect()
-        };
-        slots.sort_unstable();
-        for a in slots {
-            let arg = super::ScriptValue::Int(i64::from(a));
-            super::event::fire_global(lua, "ACTIONBAR_SLOT_CHANGED", &[arg]);
+        let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+        let records = &mut model.macro_records;
+        let r = records.by_id.entry(id).or_default();
+        r.dynamic = false;
+        if moved {
+            (r.spell, r.item, r.target) = pair;
+            records.generation += 1;
         }
+    }
+    if moved {
+        super::wrath_macro_reader::refresh_slots(lua, id);
     }
     super::binding_abi::flag(resolved > 0)
 }
@@ -220,7 +169,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new());
             };
             let model = lua.app_data_ref::<Model>().expect("model app_data");
-            let row = u32::try_from(bound(lua, &model, id).spell)
+            let row = u32::try_from(bound(&model, id).spell)
                 .ok()
                 .and_then(|spell| model.spell_catalog.get(&spell));
             let (name, rank) = match row {
@@ -246,7 +195,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok(MultiValue::new());
                 };
                 let model = lua.app_data_ref::<Model>().expect("model app_data");
-                let item = bound(lua, &model, id).item;
+                let item = bound(&model, id).item;
                 (item, carried_link(&model, item))
             };
             if item == 0 {
@@ -267,10 +216,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // `SetMacroSpell(macro, spell [,target])` (`0x567320`): bind the spell the player's book
-    // resolves (`0x540200`, a leading `!` dropped), -1 for none, and clear the item. Answers 1 for
-    // a resolved spell, else nil; nothing for no macro. `0x540200` writes the book it found the
-    // spell in to `[rec+0x56c]`; inferred: the player's book is searched before the pet's.
+    // `SetMacroSpell(macro, spell [,target])` (`0x567320`): bind the spell `0x540200` resolves,
+    // -1 for none, and clear the item. Answers 1 for a resolved spell, else nil; nothing for no
+    // macro. `0x540200` writes the book it found the spell in to `[rec+0x56c]` unconditionally.
     g.set(
         "SetMacroSpell",
         lua.create_function(|lua, args: MultiValue| {
@@ -283,38 +231,24 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new());
             };
             let query = text(lua, args.get(1))?;
-            let query = query.strip_prefix('!').unwrap_or(&query);
-            let (pair, changed) = {
-                let model = lua.app_data_ref::<Model>().expect("model app_data");
-                let pets = super::SpellBookState {
-                    tabs: Vec::new(),
-                    slots: model.pet_book.slots.clone(),
-                };
-                let found = |book| super::spellbook::resolve_spell_by_name(book, query);
-                let (spell, pet_book) = match (found(&model.spellbook), found(&pets)) {
-                    (Some(s), _) => (s.spell_id as i32, false),
-                    (None, Some(s)) => (s.spell_id as i32, true),
-                    (None, None) => (-1, false),
-                };
-                let pair = Explicit {
-                    spell,
-                    pet_book,
-                    item: 0,
-                    target: target(lua, &model, &args),
-                };
-                let old = bound(lua, &model, id);
-                let changed = old.item > 0 || old.spell != spell || old.target != pair.target;
-                (pair, changed)
+            let (spell, target, moved) = {
+                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+                let (spell, pet_book) =
+                    super::wrath_macro_reader::spell_by_name(&model, &query).unwrap_or((-1, false));
+                let target = target(lua, &model, &args);
+                let old = model.macro_records.by_id.entry(id).or_default();
+                old.pet_book = pet_book;
+                let moved = old.item as i32 > 0 || old.spell != spell || old.target != target;
+                (spell, target, moved)
             };
-            let spell = pair.spell;
-            let answer = set(lua, id, pair, changed, spell.into());
+            let answer = set(lua, id, (spell, 0, target), moved, spell);
             Ok(MultiValue::from_vec(vec![answer]))
         })?,
     )?;
 
     // `SetMacroItem(macro, item [,target])` (`0x5670d0`): bind the item (`0x709de0`) and set the
-    // spell to 0 for a found item, -1 for none. Answers 1 for a found item, else nil; nothing for
-    // no macro.
+    // spell to 0 for a found item, -1 for none; the book flag is left. Answers 1 for a found item,
+    // else nil; nothing for no macro.
     g.set(
         "SetMacroItem",
         lua.create_function(|lua, args: MultiValue| {
@@ -327,21 +261,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new());
             };
             let query = text(lua, args.get(1))?;
-            let (pair, changed) = {
+            let (item, target, moved) = {
                 let model = lua.app_data_ref::<Model>().expect("model app_data");
                 let item = super::item_arg::item_string_id(&model, &query);
-                let pair = Explicit {
-                    spell: if item != 0 { 0 } else { -1 },
-                    pet_book: false,
+                let target = target(lua, &model, &args);
+                let old = bound(&model, id);
+                // The new spell is no part of the test (`0x56714c`): on a bare record a missed
+                // item leaves the spell at 0.
+                (
                     item,
-                    target: target(lua, &model, &args),
-                };
-                let old = bound(lua, &model, id);
-                let changed = old.spell > 0 || old.item != item || old.target != pair.target;
-                (pair, changed)
+                    target,
+                    old.spell > 0 || old.item != item || old.target != target,
+                )
             };
-            let item = pair.item;
-            let answer = set(lua, id, pair, changed, item.into());
+            let pair = (if item != 0 { 0 } else { -1 }, item, target);
+            let answer = set(lua, id, pair, moved, item as i32);
             Ok(MultiValue::from_vec(vec![answer]))
         })?,
     )?;

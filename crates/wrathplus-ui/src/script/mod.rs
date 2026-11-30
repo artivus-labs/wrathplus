@@ -225,7 +225,9 @@ mod wrath_input_sides;
 mod wrath_macro_api;
 mod wrath_modifiers;
 pub use wrath_input_sides::ModifierKeys;
-pub use wrath_macro_api::{ExplicitMacroBind, RunningMacro};
+pub use wrath_macro_api::RunningMacro;
+mod wrath_macro_reader;
+pub use wrath_macro_reader::{MacroCommand, MacroRecord};
 mod wrath_worldmap;
 pub use tooltip_links::{GlyphLinkCatalog, QuestLinkView, TalentLinkView};
 pub use wrath_achievements::{
@@ -410,7 +412,7 @@ pub use loot_roll::wrath::{
 };
 pub use loot_roll::{LootRollEntry, LootRollsState};
 pub use macros::{
-    macro_action_id, macro_action_word, MacroBinding, MacroState, MacroView, CHARACTER_MACRO_BASE,
+    macro_action_id, macro_action_word, MacroState, MacroView, CHARACTER_MACRO_BASE,
     MAX_ACCOUNT_MACROS, MAX_CHARACTER_MACROS, MAX_MACRO_BODY, MAX_MACRO_NAME,
 };
 pub use mail::wrath::{

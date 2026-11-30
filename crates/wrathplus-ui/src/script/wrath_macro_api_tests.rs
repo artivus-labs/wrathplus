@@ -1,7 +1,6 @@
 use super::RunningMacro;
 use crate::script::{
-    ItemTemplateView, MacroBinding, MacroState, MacroView, SpellBookState, SpellInfoView,
-    SpellSlotView, UiScript,
+    ItemTemplateView, MacroState, MacroView, SpellBookState, SpellInfoView, SpellSlotView, UiScript,
 };
 
 fn macro_view(id: u32, name: &str, body: &str) -> MacroView {
@@ -14,9 +13,10 @@ fn macro_view(id: u32, name: &str, body: &str) -> MacroView {
 }
 
 /// Two account macros, a spell catalog with Fireball and Frost Nova, Fireball in the book, and a
-/// cached Hearthstone.
+/// cached Hearthstone. The book lands after the table, so macro 1 resolves on the book push.
 fn seeded() -> UiScript {
     let mut s = UiScript::new().unwrap();
+    s.run("SLASH_CAST1 = '/cast'").unwrap();
     s.set_macros(MacroState {
         account: vec![
             macro_view(1, "Bolt", "/cast Fireball"),
@@ -54,13 +54,6 @@ fn seeded() -> UiScript {
             ..Default::default()
         },
     );
-    s.set_macro_bindings(std::collections::HashMap::from([(
-        1,
-        MacroBinding {
-            spell: 133,
-            pet_book: false,
-        },
-    )]));
     s
 }
 
@@ -74,7 +67,7 @@ fn answers(s: &UiScript, call: &str) -> String {
 }
 
 #[test]
-fn the_body_and_the_derived_spell_answer_by_index_or_name() {
+fn the_body_and_the_read_spell_answer_by_index_or_name() {
     let s = seeded();
     assert_eq!(answers(&s, "GetMacroBody(1)"), "1:/cast Fireball");
     assert_eq!(answers(&s, "GetMacroBody('plain')"), "1:/say hi");
@@ -118,8 +111,12 @@ fn the_setters_override_the_derived_pair_until_the_body_changes() {
     assert!(answers(&s, "GetMacroItem(2)").starts_with("2:Hearthstone,"));
     assert_eq!(answers(&s, "SetMacroItem(2, 'Nothing')"), "1:nil");
     assert_eq!(answers(&s, "GetMacroItem(2)"), "0:");
+    // A missed item on a record with no spell, item or target writes nothing (`0x56714c`).
+    s.run("EditMacro(2, nil, nil, '/say hi') SetMacroItem(2, 'Nothing')")
+        .unwrap();
+    assert_eq!(s.macro_records()[&2].spell, 0, "usable, not grey");
 
-    // Editing the body drops the explicit pair: the derived spell answers again.
+    // Editing the body reads it again: the body's spell answers again.
     s.run("EditMacro(1, nil, nil, '/cast Fireball')").unwrap();
     assert_eq!(answers(&s, "GetMacroSpell(1)"), "2:Fireball,Rank 1");
     assert_eq!(answers(&s, "GetMacroItem(1)"), "0:");
@@ -217,20 +214,12 @@ fn set_macro_spell_falls_back_to_the_pets_book() {
     });
     assert_eq!(answers(&s, "SetMacroSpell(2, 'Frost Nova')"), "1:1");
     assert_eq!(answers(&s, "GetMacroSpell(2)"), "2:Frost Nova,");
-    let explicit = s.macro_explicit_binds();
-    assert_eq!(
-        explicit.get(&2),
-        Some(&super::ExplicitMacroBind {
-            spell: 122,
-            pet_book: true,
-            item: 0,
-            target: 0,
-        })
-    );
-    let before = s.macro_explicit_generation();
-    s.run("SetMacroSpell(1, 'Fireball')").unwrap();
-    assert!(s.macro_explicit_generation() > before, "the bar re-derives");
-    assert!(!s.macro_explicit_binds()[&1].pet_book);
+    let r = &s.macro_records()[&2];
+    assert_eq!((r.spell, r.pet_book, r.item, r.target), (122, true, 0, 0));
+    let before = s.macro_records_generation();
+    s.run("SetMacroSpell(2, 'Fireball')").unwrap();
+    assert!(s.macro_records_generation() > before, "the bar re-reads");
+    assert!(!s.macro_records()[&2].pet_book);
 }
 
 /// A setter refreshes only the bar slots that show its macro, each firing `ACTIONBAR_SLOT_CHANGED`
@@ -260,9 +249,9 @@ fn a_setter_fires_slot_changed_for_its_macros_slots_on_a_change() {
         s.eval::<String>("local t = table.concat(FIRED, ',') FIRED = {} return t")
             .unwrap()
     };
-    // Macro 1 derives Fireball from its body: binding it again is no change.
+    // Macro 1 reads Fireball from its body: binding it again is no change.
     s.run("SetMacroSpell(1, 'Fireball')").unwrap();
-    assert_eq!(fired(&s), "", "the derived pair already holds the spell");
+    assert_eq!(fired(&s), "", "the record already holds the spell");
     s.run("SetMacroSpell(1, 'Frost Nova')").unwrap();
     assert_eq!(fired(&s), "2,30", "macro 1's slots, in slot order");
     s.run("SetMacroSpell(1, 'Frost Nova', 'player')").unwrap();

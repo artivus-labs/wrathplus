@@ -165,16 +165,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetActionAutocast(slot) (`0x4e6f90`) → autoCastAllowed, autoCastEnabled: 1 or nil each,
-    // always two values. Only a pet spell has them: the slot resolver (`0x4e5a50`) writes its
-    // book flag 0 for a spell or an item and a macro's `[rec+0x568]`, and only a set flag looks the
-    // spell up in the pet's words (`0x4bd160`, low 16 bits), reading bits 31 and 30. An empty,
-    // out-of-range or missing-macro slot leaves the flag unwritten, and the stale non-zero local
-    // looks up spell 0, which no pet word carries. A non-number raises.
+    // GetActionAutocast(slot) (`0x5a9290`) → autoCastAllowed, autoCastEnabled: 1 or nil each,
+    // always two values. Only a pet spell has them: the slot's spell (`0x5a8c30`) writes its book
+    // flag 0 for a spell slot and a macro's `[rec+0x56c]` (`0x5a8a3d`), and only a set flag looks
+    // the spell up in the pet's words (`0x5d3410`), reading bits 31 and 30. An empty, out-of-range
+    // or missing-macro slot leaves the flag unwritten, and the stale non-zero local looks up spell
+    // 0, which no pet word carries; so does an item macro's use spell. A non-number raises.
     g.set(
         "GetActionAutocast",
         lua.create_function(|lua, slot: Value| {
-            let slot = super::binding_abi::number_arg(lua, slot, "Usage: GetActionAutocast(slot)")?;
+            let slot = super::binding_abi::ftol_arg(lua, slot, "Usage: GetActionAutocast(slot)")?;
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             // `(spell, pet_book)` as the resolver leaves them.
             let resolved = u32::try_from(slot)
@@ -183,8 +183,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .and_then(|s| model.actions.get(&s))
                 .and_then(|a| match super::macro_action_id(a.kind, a.action) {
                     Some(id) => model.macros.by_id(id).map(|_| {
-                        let b = model.macro_bindings.get(&id).copied().unwrap_or_default();
-                        (b.spell as u32, b.pet_book)
+                        let r = model.macro_records.by_id.get(&id);
+                        r.map_or((0, false), |r| (r.spell as u32, r.pet_book))
                     }),
                     None => Some((a.action, false)),
                 })
@@ -395,12 +395,15 @@ mod tests {
     /// book (`0x4e6fcb`), never for a spell slot of the same id, and always two values.
     #[test]
     fn action_autocast_reads_a_pet_book_macro_only() {
-        use crate::script::{MacroBinding, MacroState, MacroView, PetBookState, SpellSlotView};
+        use crate::script::{MacroState, MacroView, PetBookState, SpellSlotView};
         let mut s = UiScript::new().unwrap();
+        s.run("SLASH_CAST1 = '/cast'").unwrap();
+        // Read from the pet's book alone, so the record's book flag is set (`0x540200`).
         s.set_pet_book(PetBookState {
             token: Some("PET".into()),
             slots: vec![SpellSlotView {
-                spell_id: 3009, // Claw
+                spell_id: 3009,
+                name: "Claw".into(),
                 autocast: Some((true, false)),
                 ..Default::default()
             }],
@@ -422,22 +425,6 @@ mod tests {
             ],
             character: Vec::new(),
         });
-        s.set_macro_bindings(std::collections::HashMap::from([
-            (
-                1,
-                MacroBinding {
-                    spell: 3009,
-                    pet_book: true,
-                },
-            ),
-            (
-                2,
-                MacroBinding {
-                    spell: 133,
-                    pet_book: false,
-                },
-            ),
-        ]));
         let slot = |kind, action| ActionSlot {
             kind,
             action,
