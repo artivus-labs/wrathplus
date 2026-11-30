@@ -223,6 +223,7 @@ mod wrath_equipment;
 mod wrath_frame_queries;
 mod wrath_input_sides;
 mod wrath_macro_api;
+mod wrath_macro_icon;
 mod wrath_modifiers;
 pub use wrath_input_sides::ModifierKeys;
 pub use wrath_macro_api::RunningMacro;
