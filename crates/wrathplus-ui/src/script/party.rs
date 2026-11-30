@@ -207,12 +207,6 @@ impl super::UiScript {
         }
     }
 
-    /// Drain the ready-check lines composed since the last call; the reference prints each as a
-    /// `CHAT_MSG_SYSTEM` line (`0x49a870(text, 10)`).
-    pub fn take_ready_check_lines(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.model_mut().ready_check.lines)
-    }
-
     /// Drain the party/loot intents queued since the last call.
     pub fn take_party_requests(&mut self) -> Vec<PartyRequest> {
         std::mem::take(&mut self.model_mut().party_requests)
@@ -524,14 +518,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 /// The ready-check deadline, `0x7530` ms after the arm (`0x4ba535`, `0x4bb2b6`).
 const READY_CHECK_SECONDS: f64 = 30.0;
 
-/// The ready-check state: the armed deadline (`[0xb713f4]`), the members whose pending flag
-/// (`[entry+0x158]`) is set, and summary lines not yet pushed to chat. Outside [`PartyState`]
-/// because a roster push replaces that and this survives it.
+/// The ready-check state: the armed deadline (`[0xb713f4]`) and the members whose pending flag
+/// (`[entry+0x158]`) is set. Outside [`PartyState`] because a roster push replaces that and this
+/// survives it.
 #[derive(Debug, Default)]
 pub(crate) struct ReadyCheckState {
     pub(crate) deadline: Option<f64>,
     pub(crate) unanswered: Vec<u64>,
-    pub(crate) lines: Vec<String>,
 }
 
 /// `GetTime()`'s clock, the session seconds `UiScript::tick` advances.
@@ -566,7 +559,8 @@ fn ready_check_tick(lua: &Lua, model: &mut Model, now: f64) {
     } else {
         raw("RAID_MEMBERS_AFK").replacen("%s", &names.join(", "), 1)
     };
-    model.ready_check.lines.push(text);
+    // A `CHAT_MSG_SYSTEM` line (`0x49a870(text, 10)`) on the shared system-line queue.
+    super::ui_errors::system_line(lua, text);
 }
 
 /// The `0x322` handler's close test (`0x4ba498`-`0x4ba4cc`): a member holds the check open only
@@ -1309,7 +1303,8 @@ mod tests {
 
     // ── The ready-check timeout ─────────────────────────────────────────────
 
-    /// A member's client arms the deadline, never clears it, and never prints.
+    /// A member's client arms the deadline, never clears it, and never prints; the leader's
+    /// force-close prints on the shared system-line queue.
     #[test]
     fn the_tick_is_inert_for_a_non_leader() {
         let mut s = UiScript::new().unwrap();
@@ -1320,7 +1315,12 @@ mod tests {
         s.ready_check_request(false);
         s.set_now(130.0);
         s.run("CheckReadyCheckTime()").unwrap();
-        assert!(s.take_ready_check_lines().is_empty());
+        assert!(s.take_system_lines().is_empty());
         assert_eq!(s.model_mut().ready_check.deadline, Some(130.0));
+        s.set_party(PartyState {
+            own_guid: 0xA11CE,
+            ..two_member_party()
+        });
+        assert_eq!(s.take_system_lines(), ["No players are AFK"]);
     }
 }
