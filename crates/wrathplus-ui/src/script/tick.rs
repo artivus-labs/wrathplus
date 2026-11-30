@@ -46,6 +46,9 @@ pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
                 .get(event)
                 .and_then(|l| l.first().copied())
         };
+        if at.is_some() {
+            super::wrath_secure::count_event_fire(lua);
+        }
         while let Some(h) = at {
             let mut model = model_mut();
             // A saved next that the previous handler unregistered ends the walk.

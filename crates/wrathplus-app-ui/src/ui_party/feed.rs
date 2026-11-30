@@ -195,21 +195,12 @@ pub(super) fn feed_party(
         Option<Res<crate::ui_calendar::CalendarCatalog>>,
     ),
     mut fed: Local<crate::app_core::vm_memo::VmMemo<FedParty>>,
-    mut chat: ResMut<crate::app_core::chat::ChatLog>,
 ) {
     let Some(mut script) = script else {
         return;
     };
     let (fed, vm_reset) = fed.get_reset(&script);
     let edges = FieldEdges::collect(&mut edges);
-    // The ready-check summary lines the timeout tick composed, pushed as system chat ahead of the
-    // gate: the tick runs on the frame clock, which the gate does not watch.
-    for line in script.take_ready_check_lines() {
-        chat.push_event(crate::app_core::chat::ChatEvent::text_only(
-            crate::app_core::chat::ChatEventKind::System,
-            line,
-        ));
-    }
     let chr = tables.classes();
     let types = tables.types(&names);
     // The gate also opens on a despawn, which `Changed` misses. Solo, it almost always stays shut.

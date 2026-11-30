@@ -1,8 +1,9 @@
 //! Wrath secure-template and bar globals (`SecureTemplates.lua`, `TotemFrame.lua`,
 //! `MainMenuBar.lua`), from build 12340's bindings: `CastSpellByID` (`0x53e060`), `RunMacro`
 //! (`0x566e80`), `RunMacroText` (`0x566400`), `UnitCanAssist` (`0x60d690`),
-//! `AllowAttributeChanges` (`0x49f210`), `DestroyTotem` (`0x51d520`) and the addon memory pair
-//! (`0x511530`/`0x511510`). The calls that act ride [`ScriptCall`] in call order.
+//! `AllowAttributeChanges` (`0x49f210`), `DestroyTotem` (`0x51d520`), the addon memory pair
+//! (`0x511530`/`0x511510`) and the CPU profiler beside it. The calls that act ride [`ScriptCall`]
+//! in call order.
 
 use mlua::{Lua, MultiValue, Value};
 
@@ -189,6 +190,97 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "UpdateAddOnMemoryUsage",
         lua.create_function(|_, _: MultiValue| Ok(()))?,
     )?;
+    install_cpu_usage(lua)
+}
+
+/// `GetEventCPUUsage`'s count: `0x81aa00` adds one per dispatch at `+0x48` (`0x81aa37`) whatever
+/// `scriptProfile` says, and `ResetCPUUsage` zeroes it (`0x81a4fe`).
+#[derive(Default)]
+struct EventFires(u32);
+
+/// A dispatch to an event a frame registered for; `0x81ac90` leaves before `0x81aa00` when its
+/// list is empty (`0x81acc3`). Labelled: the `RegisterAllEvents` frames' share is not traced.
+pub(super) fn count_event_fire(lua: &Lua) {
+    if let Some(mut n) = lua.app_data_mut::<EventFires>() {
+        n.0 = n.0.wrapping_add(1);
+    }
+}
+
+/// The CPU profiler (`0x511610`-`0x511830`, `0x517890`) with `scriptProfile` off: the times
+/// accumulate only under its flag (`[0xd3f798]` at `0x81a281`, the function profile's at
+/// `0x84eea2`), so they read 0, and so does every function and frame count (`0x84ef12`).
+fn install_cpu_usage(lua: &Lua) -> mlua::Result<()> {
+    lua.set_app_data(EventFires::default());
+    let g = lua.globals();
+    g.set(
+        "GetScriptCPUUsage",
+        lua.create_function(|_, _: MultiValue| Ok(0))?,
+    )?;
+    g.set(
+        "UpdateAddOnCPUUsage",
+        lua.create_function(|_, _: MultiValue| Ok(()))?,
+    )?;
+    // `GetAddOnMemoryUsage`'s prologue; a name is not checked and a miss reads 0 (`0x85b5c2`).
+    g.set(
+        "GetAddOnCPUUsage",
+        lua.create_function(|lua, key: Value| {
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            super::addon::addon_key(
+                lua,
+                &model,
+                &key,
+                "Usage: GetAddOnCPUUsage(index or \"name\")",
+            )?;
+            Ok(0)
+        })?,
+    )?;
+    // `time, count`: `lua_type(1) == LUA_TFUNCTION` (`0x511735`), else its usage line.
+    g.set(
+        "GetFunctionCPUUsage",
+        lua.create_function(|_, args: MultiValue| match args.front() {
+            Some(Value::Function(_)) => Ok((0, 0)),
+            _ => Err(mlua::Error::runtime(
+                "Usage: GetFunctionCPUUsage(function[, includeSubroutines])",
+            )),
+        })?,
+    )?;
+    // `time, count` over the frame's script handlers (`0x816870`): a table (`0x5178a5`), its
+    // `[0]` object (`0x5178ce`), a frame (`0x51790d`).
+    g.set(
+        "GetFrameCPUUsage",
+        lua.create_function(|lua, args: MultiValue| {
+            let Some(Value::Table(t)) = args.front() else {
+                return Err(mlua::Error::runtime(
+                    "Usage: GetFrameCPUUsage(frame[, includeChildren])",
+                ));
+            };
+            if super::object::decode_id(t).is_err() {
+                return Err(mlua::Error::runtime(
+                    "GetFrameCPUUsage(): Couldn't find 'this' in frame object",
+                ));
+            }
+            if super::object::frame_handle_of(lua, t).is_err() {
+                return Err(mlua::Error::runtime(
+                    "GetFrameCPUUsage(): Wrong object type, expected frame",
+                ));
+            }
+            Ok((0, 0))
+        })?,
+    )?;
+    // `time, count` summed over every event (`0x81a450`), which never reads its argument.
+    g.set(
+        "GetEventCPUUsage",
+        lua.create_function(|lua, _: MultiValue| {
+            Ok((0, lua.app_data_ref::<EventFires>().map_or(0, |n| n.0)))
+        })?,
+    )?;
+    g.set(
+        "ResetCPUUsage",
+        lua.create_function(|lua, _: MultiValue| {
+            lua.set_app_data(EventFires::default());
+            Ok(())
+        })?,
+    )?;
     Ok(())
 }
 
@@ -213,6 +305,32 @@ mod tests {
             assert(GetAddOnMemoryUsage("Blizzard_TimeManager") == 0)"#,
         )
         .unwrap();
+        // The CPU profiler with `scriptProfile` off: times read 0, the event count moves.
+        s.run(
+            r##"local n = function(...) return select("#", ...) end
+            local f = CreateFrame("Frame") f:RegisterEvent("BAG_UPDATE")
+            assert(n(GetScriptCPUUsage()) == 1 and n(UpdateAddOnCPUUsage()) == 0)
+            assert(n(ResetCPUUsage()) == 0 and GetAddOnCPUUsage("Nope") == 0)
+            assert(n(GetFunctionCPUUsage(print, true)) == 2 and n(GetFrameCPUUsage(f)) == 2)
+            local ok, e = pcall(GetFunctionCPUUsage)
+            assert(not ok and e:find("Usage: GetFunctionCPUUsage(function[, includeSubroutines])", 1, true))
+            ok, e = pcall(GetFrameCPUUsage, {})
+            assert(e:find("GetFrameCPUUsage(): Couldn't find 'this' in frame object", 1, true))
+            ok, e = pcall(GetFrameCPUUsage, f:CreateTexture())
+            assert(e:find("GetFrameCPUUsage(): Wrong object type, expected frame", 1, true))
+            ok, e = pcall(GetAddOnCPUUsage, 1)
+            assert(e:find("AddOn index must be in the range of 1 to 0", 1, true))"##,
+        )
+        .unwrap();
+        s.fire_event("BAG_UPDATE", vec![]);
+        s.fire_event("UNREGISTERED_EVENT", vec![]);
+        let count = r#"return select(2, GetEventCPUUsage("UNREGISTERED_EVENT"))"#;
+        assert_eq!(s.eval::<i64>(count).unwrap(), 1);
+        s.run("ResetCPUUsage()").unwrap();
+        assert_eq!(
+            s.eval::<(i64, i64)>("return GetEventCPUUsage()").unwrap(),
+            (0, 0)
+        );
         assert_eq!(
             s.take_script_calls(),
             [
