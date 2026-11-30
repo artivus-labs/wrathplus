@@ -21,6 +21,7 @@ mod errors;
 mod feed;
 #[cfg(test)]
 mod feed_tests;
+mod macro_slot;
 mod net;
 mod range;
 mod ranks;

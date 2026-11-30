@@ -182,6 +182,14 @@ fn the_parser_sets_its_flags_and_stops_as_12340() {
             true,
             false,
         ),
+        // The stop test reads the record's flag (`0x565ffe`): past a dynamic line a static one
+        // no longer ends the scan.
+        (
+            "/cast [mod:shift] Sparkfall\n/cast Rimeweft\n#showtooltip\n/cast Glimmer",
+            3,
+            true,
+            true,
+        ),
         ("/use 13", 1, true, false),
         ("/equipslot 13 Lodestone Charm", 1, false, false),
         ("/equipslot 13 2 4", 1, true, false),

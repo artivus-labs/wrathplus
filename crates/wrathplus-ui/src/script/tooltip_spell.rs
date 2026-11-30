@@ -736,55 +736,6 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             set_reward_spell(lua, &this, id)
         })?,
     )?;
-    // GameTooltip:SetAction(slot): the action-bar hover by payload kind (`0x5322a0`): a spell
-    // (0x00) to the spell builder `0x52e610`, an item (0x80) to the item builder `0x52b650`, a
-    // macro (0x40) to `0x52b040`, which fetches it (`0x4f0f40`) and renders only its name, white
-    // (`0x5303b0` in colour `0xc0cf60`), or hides with none; 1.12 has no `#showtooltip`.
-    m.set(
-        "SetAction",
-        lua.create_function(|lua, (this, slot): (Table, u32)| {
-            let action = {
-                let model = lua.app_data_mut::<Model>().expect("model app_data");
-                model.actions.get(&slot).cloned()
-            };
-            let Some(a) = action else { return Ok(()) };
-            match a.kind {
-                0x00 => set_spell_by_id(
-                    lua,
-                    &this,
-                    a.action,
-                    None,
-                    SpellRenderOpts {
-                        show_rank: true,
-                        ..Default::default()
-                    },
-                    None,
-                ),
-                0x80 => super::tooltip_item::render_by_id(lua, &this, a.action, None, None),
-                0x40 => {
-                    let h = frame_handle_of(lua, &this)?;
-                    let name = {
-                        let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-                        clear_content(&mut model, h);
-                        // The same id lookup as `GetActionText` and the bar icon, so the
-                        // three agree on a slot's macro.
-                        super::macro_action_id(a.kind, a.action)
-                            .and_then(|id| model.macros.by_id(id))
-                            .map(|m| m.name.clone())
-                    };
-                    fire_cleared(lua, h);
-                    if let Some(name) = name {
-                        append_line(lua, &this, (name, WHITE), None, false)?;
-                    }
-                    // A macro's name line is no spell: labelled, no content script.
-                    super::tooltip::show_or_hide_empty(lua, h);
-                    Ok(())
-                }
-                _ => Ok(()),
-            }
-        })?,
-    )?;
-
     m.set(
         "SetTrainerService",
         lua.create_function(|lua, (this, index): (Table, usize)| {

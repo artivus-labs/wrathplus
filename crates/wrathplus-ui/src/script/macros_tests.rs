@@ -8,6 +8,7 @@ fn seeded() -> UiScript {
         "Ability_Ambush".into(),
         "Ability_BackStab".into(),
         "Spell_Fire_FlameBolt".into(),
+        "INV_Misc_QuestionMark".into(),
     ]);
     s
 }
@@ -133,6 +134,63 @@ fn edit_macro_leaves_omitted_fields_and_an_out_of_range_icon_alone() {
         ),
         "a body save touches neither the name nor the icon"
     );
+
+    // `0x566ac0`: the question mark shows the record's spell or item, and a dynamic macro on no
+    // bar is read again by the call itself; on a bar, only the frame walk reads it.
+    let mut s = s;
+    let book = [(501, "Glimmer"), (502, "Emberwhirl")];
+    let slots = book.map(|(spell_id, name)| crate::script::SpellSlotView {
+        spell_id,
+        name: name.into(),
+        ..Default::default()
+    });
+    s.set_spellbook(crate::script::SpellBookState {
+        tabs: Vec::new(),
+        slots: slots.into(),
+    });
+    s.set_spell_catalog(book.map(|(spell_id, name)| crate::script::SpellInfoView {
+        spell_id,
+        texture: Some(format!("Interface\\Icons\\{name}")),
+        ..Default::default()
+    }));
+    let view = crate::script::ItemTemplateView {
+        icon: Some("Interface\\Icons\\INV_Stone_01".into()),
+        ..Default::default()
+    };
+    s.set_item_template(5001, view);
+    let icon = |s: &UiScript| {
+        s.eval::<String>("return (select(2, GetMacroInfo(1)))")
+            .unwrap()
+    };
+    s.run("SLASH_CAST1 = '/cast' SLASH_USE1 = '/use' EditMacro(1, nil, 4, '/use item:5001')")
+        .unwrap();
+    assert_eq!(icon(&s), "Interface\\Icons\\INV_Stone_01");
+    s.run("EditMacro(1, nil, nil, '/cast [mod:shift] Glimmer; Emberwhirl')")
+        .unwrap();
+    assert_eq!(icon(&s), "Interface\\Icons\\Emberwhirl");
+    s.set_modifiers(true, false, false);
+    assert_eq!(
+        icon(&s),
+        "Interface\\Icons\\Glimmer",
+        "read again, off the bars"
+    );
+    let (kind, action) = macro_action_word(1);
+    s.set_action(
+        5,
+        Some(crate::script::ActionSlot {
+            kind,
+            action,
+            ..Default::default()
+        }),
+    );
+    s.set_modifiers(false, false, false);
+    assert_eq!(
+        icon(&s),
+        "Interface\\Icons\\Glimmer",
+        "a bar's macro waits for the walk"
+    );
+    s.poll_macros();
+    assert_eq!(icon(&s), "Interface\\Icons\\Emberwhirl");
 }
 
 /// The usage and failure errors (`0x568160`) and the scope caps (`0xa0f82c`: 36 and 18).

@@ -162,30 +162,36 @@ pub(super) fn feed_action_state(
     .collect();
     let caster = range_units.caster();
     let self_pos = me.map(|(_, t, _, _)| t.translation);
-    // The target's reach, motion and squared distance (the reference tests dx²+dy²+dz²,
-    // `0x6e47b0`).
-    let target_entity = selection.guid.and_then(|g| objects.entity(g));
-    let target = target_entity.and_then(|e| units.get(e).ok());
-    let target_unit = target_entity
-        .filter(|_| target.is_some())
-        .and_then(|e| range_units.unit(e));
-    let friendly_target = crate::target::can_assist(
-        target.map(|(s, _)| s),
-        factions.as_deref(),
-        &reputations,
-        me.map(|(s, _, _, _)| s),
-        relations.context(),
-    );
+    // The aimed unit's store, reach and motion, assist relation and squared distance (the
+    // reference tests dx²+dy²+dz², `0x6e47b0`): the selection's, or a macro record's target.
+    let aim = |guid: Option<u64>| {
+        let entity = guid.and_then(|g| objects.entity(g));
+        let target = entity.and_then(|e| units.get(e).ok());
+        let unit = entity.filter(|_| target.is_some());
+        let friendly = crate::target::can_assist(
+            target.map(|(s, _)| s),
+            factions.as_deref(),
+            &reputations,
+            me.map(|(s, _, _, _)| s),
+            relations.context(),
+        );
+        let dist_sq = self_pos
+            .zip(target)
+            .map(|(a, (_, t))| a.distance_squared(t.translation));
+        (
+            target,
+            unit.and_then(|e| range_units.unit(e)),
+            friendly,
+            dist_sq,
+        )
+    };
+    let selected = aim(selection.guid);
     let ranged_mod = me
         .and_then(|(s, _, _, _)| s.0.player_inv_slot(17))
         .and_then(|g| objects.object(g))
         .and_then(|o| o.object_entry())
         .and_then(|entry| items.template_cached(entry))
         .map(|t| t.ranged_mod_range);
-    let dist_sq = match (self_pos, target) {
-        (Some(a), Some((_, t))) => Some(a.distance_squared(t.translation)),
-        _ => None,
-    };
 
     let mut fresh: HashMap<u32, ActionState> = HashMap::new();
     for (&slot, button) in &actions.buttons {
@@ -195,6 +201,11 @@ pub(super) fn feed_action_state(
             cooldown: Some((0, 0, false)),
             ..Default::default()
         };
+        // A macro's target guid, when set, stands in for the selection (`0x5a954d`, `0x5aa1b4`).
+        let aimed = wrathplus_ui::script::macro_action_id(button.kind, button.action)
+            .and_then(|id| bound.1.get(&id));
+        let (target, target_unit, friendly_target, dist_sq) =
+            aimed.map_or(selected, |&g| aim(Some(g)));
         let (kind, id) = match resolve_through_macro(button.kind, button.action, bound) {
             SlotResolve::Action(kind, id) => (kind, id),
             SlotResolve::BareMacro => {

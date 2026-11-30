@@ -302,18 +302,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // `GetMacroInfo(index or name)` (`0x566eb0`): name, texture and body; nothing for no macro.
-    // Labelled: the icon resolver `0x566ac0` is not modelled, so neither its bound spell or item
-    // icon for `INV_Misc_QuestionMark` nor its evaluation of a dynamic macro off the bars.
+    // `GetMacroInfo(index or name)` (`0x566eb0`): name, texture through the icon resolver
+    // `0x566ac0` (which may read the record again) and body; nothing for no macro.
     g.set(
         "GetMacroInfo",
         lua.create_function(|lua, args: MultiValue| {
+            let id = {
+                let model = lua.app_data_ref::<Model>().expect("model app_data");
+                macro_arg(&model, args.front())
+            };
+            let texture = id.and_then(|id| super::wrath_macro_icon::macro_icon(lua, id));
             let model = lua.app_data_ref::<Model>().expect("model app_data");
-            let Some(m) = macro_arg(&model, args.front()).and_then(|id| model.macros.by_id(id))
-            else {
+            let Some(m) = id.and_then(|id| model.macros.by_id(id)) else {
                 return Ok(MultiValue::new());
             };
-            let texture = match &m.texture {
+            let texture = match &texture {
                 Some(t) => Value::String(lua.create_string(t)?),
                 None => Value::Nil,
             };

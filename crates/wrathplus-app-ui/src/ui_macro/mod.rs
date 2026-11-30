@@ -27,10 +27,14 @@ pub(crate) struct MacroFiles {
 }
 
 /// Macro id to what its record binds (`[rec+0x564]`, `[rec+0x568]`), which an action-bar macro
-/// slot's state reads through (`0x5a8070`, `0x5a8c30`). A missing entry names no macro, which the
-/// usable compute greys, unlike a macro that casts nothing.
+/// slot's state reads through (`0x5a8070`, `0x5a8c30`), and to its target guid (`[rec+0x578]`),
+/// when set, which the slot's range and usable tests aim at (`0x5a954d`, `0x5aa1b4`). A missing
+/// binding names no macro, which the usable compute greys, unlike a macro that casts nothing.
 #[derive(Resource, Default)]
-pub(crate) struct MacroBoundSpells(pub(crate) std::collections::HashMap<u32, BoundSpell>);
+pub(crate) struct MacroBoundSpells(
+    pub(crate) std::collections::HashMap<u32, BoundSpell>,
+    pub(crate) std::collections::HashMap<u32, u64>,
+);
 
 /// A record's binding as the bar reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,12 +268,15 @@ fn rebind_macro_spells(
         return;
     }
     *last_generation = Some(generation);
-    let fresh: std::collections::HashMap<u32, BoundSpell> = (script.macro_records().iter())
+    let records = script.macro_records();
+    let fresh: std::collections::HashMap<u32, BoundSpell> = (records.iter())
         .map(|(&id, r)| (id, BoundSpell::of(r)))
         .collect();
-    if fresh != bound.0 {
+    let aims = records.iter().filter(|(_, r)| r.target != 0);
+    let aims = aims.map(|(&id, r)| (id, r.target)).collect();
+    if fresh != bound.0 || aims != bound.1 {
         debug!("ui_macro: {} macro record(s) bound", fresh.len());
-        bound.0 = fresh;
+        *bound = MacroBoundSpells(fresh, aims);
     }
 }
 

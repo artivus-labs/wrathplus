@@ -422,24 +422,6 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    // IsStackableAction(slot) (`0x5a8720` → `0x5a8470`): 1 when slot 1-144 holds an item whose
-    // template stacks past one (`ActionButton.lua` then shows its count), else nil. Labelled: the
-    // native compares template `+0x5c`, taken as the stack size (`ItemTemplateView::stackable`).
-    g.set(
-        "IsStackableAction",
-        lua.create_function(|lua, slot: Value| {
-            let slot = super::binding_abi::ftol_arg(lua, slot, "Usage: IsStackableAction(slot)")?;
-            let model = lua.app_data_ref::<Model>().expect("model app_data");
-            let stacks = u32::try_from(slot)
-                .ok()
-                .filter(|s| (1..=144).contains(s))
-                .and_then(|s| model.actions.get(&s))
-                .filter(|a| a.kind == super::action::ACTION_KIND_ITEM)
-                .and_then(|a| model.item_templates.get(&a.action))
-                .is_some_and(|t| t.stackable > 1);
-            Ok(stacks.then_some(1))
-        })?,
-    )?;
     // GetQuestResetTime(): the reset less `time(NULL)`, the local wall clock.
     g.set(
         "GetQuestResetTime",
@@ -847,44 +829,6 @@ mod tests {
         assert_eq!((moved.src_bag, moved.src_slot, moved.dst_slot), (0, 3, 17));
         assert!(s.run("EquipItemByName(1201, 20)").is_err());
         assert!(s.run("SpellTargetItem({})").is_err());
-    }
-
-    #[test]
-    fn a_stackable_action_is_an_item_slot_whose_template_stacks() {
-        use crate::script::{ActionSlot, ItemTemplateView};
-        let mut s = vm();
-        let item = |id| ActionSlot {
-            kind: super::super::action::ACTION_KIND_ITEM,
-            action: id,
-            ..Default::default()
-        };
-        s.set_action(1, Some(item(4540)));
-        s.set_action(2, Some(item(2589)));
-        let template = |stackable| ItemTemplateView {
-            stackable,
-            ..Default::default()
-        };
-        s.set_action(
-            3,
-            Some(ActionSlot {
-                action: 133,
-                ..Default::default()
-            }),
-        );
-        s.set_item_template(4540, template(20));
-        s.set_item_template(2589, template(1));
-        for check in [
-            "IsStackableAction(1) == 1 and IsStackableAction(1.9) == 1",
-            "IsStackableAction(2) == nil and IsStackableAction(3) == nil",
-            "IsStackableAction(145) == nil and IsStackableAction(0) == nil",
-        ] {
-            assert!(
-                s.eval::<bool>(&format!("return {check}")).unwrap(),
-                "{check}"
-            );
-        }
-        assert!(s.run("IsStackableAction('x')").is_err());
-        assert!(s.run("IsStackableAction()").is_err());
     }
 
     #[test]

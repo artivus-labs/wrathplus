@@ -430,4 +430,23 @@ fn a_setter_pair_rebinds_the_bar_until_the_body_changes() {
     assert_eq!(bound(&app), Some(BoundSpell::Spell(901)), "shift held");
     let fired = vm(&mut app).eval::<i64>("return FIRED").unwrap();
     assert_eq!(fired, 1, "one ACTIONBAR_SLOT_CHANGED for the flip");
+
+    // The record's `[@focus]` guid reaches the bar's aim (`[rec+0x578]`).
+    let focus = wrathplus_ui::script::UnitGuids {
+        focus: 0x55,
+        ..Default::default()
+    };
+    vm(&mut app).set_unit_guids(&focus);
+    lua(
+        &mut app,
+        "EditMacro(1, nil, nil, '/cast [@focus] Fireball')",
+    );
+    app.update();
+    let aim = app
+        .world()
+        .resource::<MacroBoundSpells>()
+        .1
+        .get(&1)
+        .copied();
+    assert_eq!(aim, Some(0x55));
 }
