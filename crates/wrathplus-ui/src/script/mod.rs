@@ -193,6 +193,7 @@ mod tooltip;
 mod tooltip_gather;
 mod tooltip_item;
 mod tooltip_links;
+mod tooltip_macro;
 mod tooltip_spell;
 mod tooltip_unit;
 pub mod tooltip_unit_looters;

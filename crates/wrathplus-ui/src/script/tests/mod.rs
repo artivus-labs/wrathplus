@@ -55,6 +55,7 @@ mod tooltip;
 mod tooltip_aura_search;
 mod tooltip_get_spell;
 mod tooltip_item;
+mod tooltip_macro;
 mod tooltip_owner;
 mod tooltip_spell;
 mod tooltip_spell_lines;
