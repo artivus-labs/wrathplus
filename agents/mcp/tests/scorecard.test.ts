@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gaps, NEEDS } from "../src/needs.ts";
-import { characterKey, needGap, type SamplePort, SampleStore, Sampler, score, scorecard, WATCHED, xpGained } from "../src/scorecard.ts";
+import { characterKey, needGap, QUEST_ROWS_LUA, SAMPLE_LUA, type SamplePort, SampleStore, Sampler, score, scorecard, WATCHED, xpGained } from "../src/scorecard.ts";
 import { sample, scratch } from "./fixtures.ts";
 
 const MIN = 60_000;
@@ -183,4 +183,12 @@ describe("scorecard", () => {
     expect(card.trends.last_15m!.new_subzones).toBe(1);
     expect(card.needs.map((n) => n.need)).toEqual(["gear", "gold"]);
   });
+});
+
+test("the sample reads the whole quest log, folded headers included (quest_rows.lua, run by crates/wrathplus-agent)", () => {
+  expect(SAMPLE_LUA).toContain(QUEST_ROWS_LUA);
+  expect(SAMPLE_LUA).toContain("out.quests = quest_states()");
+  expect(QUEST_ROWS_LUA).toContain("local function quest_rows()");
+  // The visible rows alone (GetNumQuestLogEntries' first return) miss the quests under a collapsed header.
+  expect(SAMPLE_LUA).not.toMatch(/for i = 1, \(GetNumQuestLogEntries\(\) or 0\) do/);
 });

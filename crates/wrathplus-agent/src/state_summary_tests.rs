@@ -28,7 +28,7 @@ fn quest(quest_id: u32, title: &str, complete: i32, folded_under: u32) -> QuestL
 
 /// Two zones of two quests each; `fold` collapses the given headers (1-based among headers), their
 /// quests moved after the visible rows as the client stores them.
-fn log(fold: &[u32]) -> QuestLogState {
+pub(super) fn log(fold: &[u32]) -> QuestLogState {
     let zones = [
         (
             "Elwynn Forest",

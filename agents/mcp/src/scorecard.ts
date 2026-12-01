@@ -29,8 +29,15 @@ const PROFESSIONS = [
   "Leatherworking", "Mining", "Skinning", "Tailoring", "Cooking", "First Aid", "Fishing",
 ];
 
-/** One read of the character, as Lua tables. Equipped slots: 1-18 without the shirt (4). */
+/** The quest log read whole, folded headers included (`quest_rows.lua`, which
+ *  crates/wrathplus-agent's scorecard_quests_tests run against the client's real quest-log
+ *  bindings): `quest_rows()` and `quest_states()`. */
+export const QUEST_ROWS_LUA = readFileSync(new URL("./quest_rows.lua", import.meta.url), "utf8");
+
+/** One read of the character, as Lua tables. Equipped slots: 1-18 without the shirt (4). The
+ *  quests are every quest in the log: collapsing a header does not change them. */
 export const SAMPLE_LUA = `
+${QUEST_ROWS_LUA}
 local out = { fns = {} }
 for _, n in ipairs({ ${WATCHED.map((n) => JSON.stringify(n)).join(", ")} }) do out.fns[n] = tostring(rawget(_G, n)) end
 out.name, out.realm = UnitName("player"), GetRealmName and GetRealmName() or ""
@@ -66,11 +73,7 @@ for i = 1, (GetNumSkillLines() or 0) do
 end
 out.spells = 0
 for i = 1, (GetNumSpellTabs() or 0) do out.spells = out.spells + (select(4, GetSpellTabInfo(i)) or 0) end
-out.quests = {}
-for i = 1, (GetNumQuestLogEntries() or 0) do
-  local title, _, _, _, header, _, complete, _, id = GetQuestLogTitle(i)
-  if title and not header and id then out.quests[tostring(id)] = complete == 1 end
-end
+out.quests = quest_states()
 return out`;
 
 export interface Sample {
