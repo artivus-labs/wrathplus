@@ -120,7 +120,7 @@ fn go(
     let plan = route_to(nav, me, to, any_height, Purpose::Walk { ticket })?;
     click_to_move(lua);
     match plan {
-        Plan::Ready(route) => {
+        Plan::Ready(route) | Plan::Held(route, _) => {
             start(lua, nav, &route, to, then_interact, ticket);
             Ok((Some(route), to))
         }
@@ -149,8 +149,16 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
             });
             match plan {
                 Ok((Plan::Ready(route), _)) => Ok((Some(route_table(lua, &route, false)?), None)),
-                // The realm was asked: AGENT_PATH_READY fires when it answers, and the next call
-                // for the same place returns the route.
+                // The realm's answer from a few yards back (or a while ago), while a fresh one
+                // is asked for: marked, with where it starts.
+                Ok((Plan::Held(route, from), _)) => {
+                    let t = route_table(lua, &route, false)?;
+                    t.set("stale", true)?;
+                    t.set("from", vec![from[0], from[1], from[2]])?;
+                    Ok((Some(t), None))
+                }
+                // The realm was asked: AGENT_PATH_READY fires when it answers, and later calls
+                // for the same place return the route.
                 Ok((Plan::Asked, to)) => Ok((Some(pending_table(lua, to)?), None)),
                 Err(e) => Ok((None, Some(e))),
             }
@@ -240,6 +248,11 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
             }
             Ok(count)
         })?,
+    )?;
+    let n = nav.clone();
+    g.set(
+        "AgentNavSource",
+        lua.create_function(move |_, ()| Ok(status(&n)["source"].as_str().map(str::to_string)))?,
     )?;
     let n = nav.clone();
     g.set(

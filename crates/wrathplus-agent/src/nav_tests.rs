@@ -105,7 +105,7 @@ impl Plan {
     fn ready(self) -> Route {
         match self {
             Plan::Ready(route) => route,
-            Plan::Asked => panic!("asked the realm, with local mmaps set"),
+            Plan::Asked | Plan::Held(..) => panic!("asked the realm, with local mmaps set"),
         }
     }
 }

@@ -210,7 +210,7 @@ mod goals_runner_tests;
 mod goals_safety_tests;
 #[cfg(test)]
 #[path = "goals_tests.rs"]
-mod goals_tests;
+pub(crate) mod goals_tests;
 #[cfg(test)]
 #[path = "hand_in_tests.rs"]
 mod hand_in_tests;

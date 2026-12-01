@@ -5,9 +5,12 @@
 //! The transport is two plain ends, so tests drive it without a server: lines to send collect in
 //! [`Remote::outbox`], and lines from the realm are handed to [`Remote::receive`].
 //!
-//! One request is in flight at a time and requests leave at least [`SPACING`] apart; a newer ask
-//! of the same kind replaces one still waiting (a chase asks again as its target moves), so a
-//! client never sends more than four a second.
+//! One request is in flight at a time and requests leave at least [`SPACING`] apart, so a client
+//! never sends more than four a second (the realm allows 5 a second and 240 a minute). A newer
+//! walk replaces one still waiting (a chase asks again as its target moves); `AgentPath` asks wait
+//! side by side, one per target ([`PATHS_WAITING`] at most), a second ask for the same target
+//! joining the first. Every ask ends in an [`Outcome`]: one replaced, or not sent within
+//! [`QUEUE_TIMEOUT`], is [`Outcome::Dropped`] with the reason.
 
 use wrathplus_nav::remote::{self, services, Assembler, Limits, Reply, Request};
 use wrathplus_nav::Route;
@@ -20,6 +23,14 @@ pub(crate) const PROBES: u8 = 3;
 pub(crate) const REPLY_TIMEOUT: f64 = 8.0;
 /// The least time between two requests.
 pub(crate) const SPACING: f64 = 0.25;
+/// How long an ask may wait to be sent, once the realm answers route requests.
+pub(crate) const QUEUE_TIMEOUT: f64 = REPLY_TIMEOUT;
+/// How many `AgentPath` asks (each for its own target) may wait to be sent.
+pub(crate) const PATHS_WAITING: usize = 4;
+/// An ask waiting this long goes before newer walks: the oldest first.
+const OVERDUE: f64 = 1.0;
+/// Within this many yards two asks are for the same target.
+const SAME_TARGET: f32 = 1.0;
 /// Why services cannot be asked of this realm.
 pub(crate) const NO_SERVICES: &str =
     "this realm does not say where services are (it has no mod-agent-nav)";
@@ -98,6 +109,33 @@ pub(crate) enum Outcome {
         ask: Ask,
         places: Vec<services::Place>,
     },
+    /// The realm never answered this ask: replaced by a newer one, not sent in time, not answered
+    /// in time, or the client left the world. Nothing is known of the route.
+    Dropped {
+        ask: Ask,
+        note: String,
+    },
+}
+
+/// An ask not sent yet, and since when it waits.
+struct Waiting {
+    ask: Ask,
+    since: f64,
+}
+
+impl Ask {
+    /// Whether `other` asks the same of the realm: an `AgentPath` for the same target (from
+    /// wherever), a walk, or services for the same kinds.
+    fn same(&self, other: &Ask) -> bool {
+        match (self.purpose, other.purpose) {
+            (Purpose::Path, Purpose::Path) => {
+                level(self.to, other.to) < SAME_TARGET && self.any_height == other.any_height
+            }
+            (Purpose::Walk { .. }, Purpose::Walk { .. }) => true,
+            (Purpose::Services, Purpose::Services) => self.kinds == other.kinds,
+            _ => false,
+        }
+    }
 }
 
 struct Flight {
@@ -116,9 +154,12 @@ pub(crate) struct Remote {
     in_world: bool,
     next_id: u16,
     flight: Option<Flight>,
-    /// Asks not sent yet: at most one per kind of purpose (services: per kinds asked).
-    waiting: Vec<Ask>,
+    /// Asks not sent yet, oldest first: one walk, one `AgentPath` per target, one services
+    /// question per kinds asked.
+    waiting: Vec<Waiting>,
     last_sent: f64,
+    /// Asks dropped while asking, handed out on the next [`Remote::tick`].
+    dropped: Vec<Outcome>,
 }
 
 fn level(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -135,6 +176,7 @@ impl Remote {
             flight: None,
             waiting: Vec::new(),
             last_sent: f64::NEG_INFINITY,
+            dropped: Vec::new(),
         }
     }
 
@@ -156,14 +198,17 @@ impl Remote {
             self.realm = Realm::Unknown;
         }
         let asked = self.flight.take().map(|f| f.ask);
-        asked
-            .into_iter()
-            .chain(std::mem::take(&mut self.waiting))
-            .map(|ask| Outcome::Failed {
-                ask,
-                note: "left the world before the realm's route arrived".into(),
-            })
-            .collect()
+        let mut out = std::mem::take(&mut self.dropped);
+        out.extend(
+            asked
+                .into_iter()
+                .chain(std::mem::take(&mut self.waiting).into_iter().map(|w| w.ask))
+                .map(|ask| Outcome::Dropped {
+                    ask,
+                    note: "left the world before the realm's route arrived".into(),
+                }),
+        );
+        out
     }
 
     /// Why there is no route, given what is wrong with the local navmesh (`None`: none is set).
@@ -180,20 +225,44 @@ impl Remote {
         format!("no navmesh: {realm}, and {local}")
     }
 
-    /// Queue a route request, replacing one of the same kind still waiting (a services question:
-    /// one for the same kinds, so `wp.services`' and `wp.notice`'s portal questions both go out).
+    /// Queue a request. An `AgentPath` or services ask the same as the one in flight joins it (its
+    /// answer serves both), and one the same as a waiting ask takes its place in the queue. A newer
+    /// walk replaces the walk waiting. Past [`PATHS_WAITING`] `AgentPath` asks, the oldest is
+    /// dropped, with the reason (services questions for other kinds wait side by side, so
+    /// `wp.services`' and `wp.notice`'s portal questions both go out).
     pub(crate) fn ask(&mut self, ask: Ask, now: f64) {
-        let kind = std::mem::discriminant(&ask.purpose);
-        self.waiting.retain(|w| {
-            std::mem::discriminant(&w.purpose) != kind
-                || (ask.purpose == Purpose::Services && w.kinds != ask.kinds)
-        });
-        self.waiting.push(ask);
+        let walk = matches!(ask.purpose, Purpose::Walk { .. });
+        if !walk && self.flight.as_ref().is_some_and(|f| f.ask.same(&ask)) {
+            return;
+        }
+        if let Some(w) = self.waiting.iter_mut().find(|w| w.ask.same(&ask)) {
+            let old = std::mem::replace(&mut w.ask, ask);
+            if walk {
+                w.since = now;
+                self.dropped.push(Outcome::Dropped {
+                    ask: old,
+                    note: "replaced by a newer walk".into(),
+                });
+            }
+        } else {
+            self.waiting.push(Waiting { ask, since: now });
+        }
+        let path = |w: &Waiting| w.ask.purpose == Purpose::Path;
+        if self.waiting.iter().filter(|w| path(w)).count() > PATHS_WAITING {
+            let at = self.waiting.iter().position(path).expect("counted above");
+            self.dropped.push(Outcome::Dropped {
+                ask: self.waiting.remove(at).ask,
+                note: format!(
+                    "replaced by a newer AgentPath (at most {PATHS_WAITING} wait to be sent)"
+                ),
+            });
+        }
         self.flush(now);
     }
 
     /// Send the next waiting ask, when the realm is known, nothing is in flight and the last
-    /// request is [`SPACING`] old. Walks go before `AgentPath`.
+    /// request is [`SPACING`] old. Walks go before `AgentPath`, unless an ask has waited
+    /// [`OVERDUE`]: then the oldest goes.
     fn flush(&mut self, now: f64) {
         let Realm::Available(limits) = self.realm else {
             return;
@@ -201,12 +270,16 @@ impl Remote {
         if self.flight.is_some() || now - self.last_sent < SPACING || self.waiting.is_empty() {
             return;
         }
-        let at = self
-            .waiting
-            .iter()
-            .position(|w| matches!(w.purpose, Purpose::Walk { .. }))
-            .unwrap_or(0);
-        let ask = self.waiting.remove(at);
+        let overdue = (self.waiting.iter().enumerate())
+            .filter(|(_, w)| now - w.since >= OVERDUE)
+            .min_by(|(_, a), (_, b)| a.since.total_cmp(&b.since));
+        let at = overdue.map(|(at, _)| at).unwrap_or_else(|| {
+            self.waiting
+                .iter()
+                .position(|w| matches!(w.ask.purpose, Purpose::Walk { .. }))
+                .unwrap_or(0)
+        });
+        let ask = self.waiting.remove(at).ask;
         self.next_id = if self.next_id == u16::MAX {
             1
         } else {
@@ -272,6 +345,7 @@ impl Remote {
         let note = self.no_navmesh(None);
         std::mem::take(&mut self.waiting)
             .into_iter()
+            .map(|w| w.ask)
             .map(|ask| Outcome::Failed {
                 note: match ask.purpose {
                     Purpose::Services => NO_SERVICES.to_string(),
@@ -286,7 +360,13 @@ impl Remote {
     pub(crate) fn receive(&mut self, payload: &str, now: f64) -> Vec<Outcome> {
         let mut out = Vec::new();
         match remote::decode(payload) {
-            Ok(Reply::Hello(limits)) => self.realm = Realm::Available(limits),
+            Ok(Reply::Hello(limits)) => {
+                // Asks waiting on the probe have their time to be sent from now.
+                if !matches!(self.realm, Realm::Available(_)) {
+                    self.waiting.iter_mut().for_each(|w| w.since = now);
+                }
+                self.realm = Realm::Available(limits);
+            }
             // Our own line delivered back: nobody on the realm answers these.
             Ok(Reply::Echo) => {
                 if !matches!(self.realm, Realm::Available(_)) {
@@ -366,13 +446,25 @@ impl Remote {
             }
             _ => {}
         }
+        out.append(&mut self.dropped);
         if let Some(flight) = self.flight.take_if(|f| now - f.sent > REPLY_TIMEOUT) {
-            out.push(Outcome::Failed {
+            out.push(Outcome::Dropped {
                 ask: flight.ask,
                 note: format!(
                     "the realm did not answer the route request within {REPLY_TIMEOUT:.0} s"
                 ),
             });
+        }
+        // While the probe is out, waiting asks wait on it (and fail with it).
+        if matches!(self.realm, Realm::Available(_)) {
+            let (late, keep) = std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|w| now - w.since > QUEUE_TIMEOUT);
+            self.waiting = keep;
+            out.extend(late.into_iter().map(|w: Waiting| Outcome::Dropped {
+                ask: w.ask,
+                note: format!("timed out waiting to be sent ({QUEUE_TIMEOUT:.0} s)"),
+            }));
         }
         self.flush(now);
         out

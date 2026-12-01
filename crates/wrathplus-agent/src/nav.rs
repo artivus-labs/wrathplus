@@ -11,7 +11,10 @@
 //!
 //! Lua (`api`): `AgentPath(x, y[, z] | guid)` → `{complete, length, points = {{x, y, z}, ...}}`
 //! (without `z` the floor is looked for: the player's height first, then others, see `heights`;
-//! a realm asked for the route runs the same search); `AgentMoveTo(x, y[, z] | guid)` starts
+//! a realm asked for the route runs the same search; its answer comes as `AGENT_PATH_READY(ok,
+//! complete | why, x, y[, z])` and is kept per target, returned `stale` with its `from` once the
+//! player has moved on, see [`PATH_KEEP`]); `AgentNavSource()` says where routes come from
+//! (`local`, `realm`, `none`); `AgentMoveTo(x, y[, z] | guid)` starts
 //! walking; `AgentInteract(guid)` from farther than a few
 //! yards walks the route, then interacts; `AgentStop()`; `AgentWalk()` → `{status,
 //! remaining, goal, note, route, interact}` (`route`: the corners still ahead; `interact`: the
@@ -96,7 +99,7 @@ pub(crate) struct Walk {
     pushing: Option<f64>,
 }
 
-/// `AgentPath`'s last answer from the realm, kept for the call that reads it.
+/// One of `AgentPath`'s answers from the realm, kept for the calls that read it.
 struct PathAnswer {
     from: [f32; 3],
     to: [f32; 3],
@@ -112,7 +115,10 @@ pub(crate) struct Mesh {
     /// `AgentAvoid`'s circles, WoW `[x, y, radius]`, applied to each route.
     avoid: Vec<[f32; 3]>,
     remote: Remote,
-    path: Option<PathAnswer>,
+    /// `AgentPath`'s answers from the realm, one per target, the last read first
+    /// ([`PATH_ANSWERS`] at most), and the map they are on.
+    paths: VecDeque<PathAnswer>,
+    paths_map: Option<u32>,
     /// `AgentServices`: the question out and the last answer.
     services: services::State,
     /// The observation contract kept to (`contract`): no realm routes, services or path queries.
@@ -153,7 +159,8 @@ pub(crate) fn link(
             missing: None,
             avoid: Vec::new(),
             remote: Remote::new(),
-            path: None,
+            paths: VecDeque::new(),
+            paths_map: None,
             services: services::State::default(),
             contract: None,
         })),
@@ -218,13 +225,76 @@ fn level(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[derive(Debug)]
 pub(crate) enum Plan {
     Ready(Route),
+    /// `AgentPath` only: the realm's answer for this target, from a while ago or from `from`, a
+    /// few yards back; a fresh one has been asked for.
+    Held(Route, [f32; 3]),
     Asked,
 }
 
-/// How long `AgentPath` may read the realm's answer to its last question, and how far (yards) the
-/// player may have moved meanwhile.
+/// How long `AgentPath`'s answer from the realm is fresh, and how far (yards) the player may have
+/// moved from where it was asked. Past either it is still returned, marked `stale`, while a fresh
+/// one is asked for (no more often than every [`PATH_REASK`] seconds).
 const PATH_FRESH: f64 = 30.0;
 const PATH_NEAR: f32 = 5.0;
+const PATH_REASK: f64 = 2.0;
+/// How far (yards) from where it was asked an answer is kept: the realm's `AgentNav.MaxStartDistance`
+/// (`mod-agent-nav`'s default, 100; the probe's answer does not carry it), past which a route
+/// starts too far from the character to be walked.
+const PATH_KEEP: f32 = 100.0;
+/// How many targets' answers are kept, the least recently read dropped first.
+const PATH_ANSWERS: usize = 12;
+
+/// What is known for `AgentPath` to `to` from `at`.
+enum Held {
+    /// Nothing: ask the realm.
+    None,
+    Fresh(Result<Route, String>),
+    /// An answer from `from`, or older than [`PATH_FRESH`]; `reask`: time to ask again.
+    Stale {
+        result: Result<Route, String>,
+        from: [f32; 3],
+        reask: bool,
+    },
+}
+
+impl Mesh {
+    /// The answer kept for `to`, made the most recently read; answers past [`PATH_KEEP`] from
+    /// `at`'s are forgotten, all of them on another map.
+    fn held_path(&mut self, map: u32, at: [f32; 3], to: [f32; 3], now: f64) -> Held {
+        if self.paths_map != Some(map) {
+            self.paths.clear();
+            self.paths_map = Some(map);
+        }
+        self.paths.retain(|p| level(p.from, at) <= PATH_KEEP);
+        let Some(i) = self.paths.iter().position(|p| level(p.to, to) < 1.0) else {
+            return Held::None;
+        };
+        let answer = self.paths.remove(i).expect("found above");
+        let result = answer.result.clone();
+        let (from, age) = (answer.from, now - answer.at);
+        self.paths.push_front(answer);
+        if age < PATH_FRESH && level(from, at) < PATH_NEAR {
+            return Held::Fresh(result);
+        }
+        Held::Stale {
+            result,
+            from,
+            reask: age >= PATH_REASK,
+        }
+    }
+
+    /// Keep `AgentPath`'s answer for `ask.to`, in place of an older one.
+    fn keep_path(&mut self, ask: &realm::Ask, at: f64, result: Result<Route, String>) {
+        self.paths.retain(|p| level(p.to, ask.to) >= 1.0);
+        self.paths.push_front(PathAnswer {
+            from: ask.from,
+            to: ask.to,
+            at,
+            result,
+        });
+        self.paths.truncate(PATH_ANSWERS);
+    }
+}
 
 impl Mesh {
     /// Open the local navmesh for `map`; `Err` says why there is none (`None`: no folder set).
@@ -301,13 +371,24 @@ fn route_in(
     if realm::choose(false, &mesh.remote.realm) != Source::Realm {
         return Err(mesh.remote.no_navmesh(why.as_deref()));
     }
-    // `AgentPath` asked before: the answer, while it is fresh and we have not moved on.
+    // `AgentPath` asked before: the answer, fresh, or stale while a fresh one is on its way (a
+    // character walking or fighting has moved on by the time the realm answers).
+    let mut held = None;
     if purpose == Purpose::Path {
-        let fits = |p: &PathAnswer| {
-            now - p.at < PATH_FRESH && level(p.to, to) < 1.0 && level(p.from, me.pos) < PATH_NEAR
-        };
-        if let Some(answer) = mesh.path.take_if(|p| fits(p)) {
-            return answer.result.map(Plan::Ready);
+        match mesh.held_path(me.map, me.pos, to, now) {
+            Held::None => {}
+            Held::Fresh(result) => return result.map(Plan::Ready),
+            Held::Stale {
+                result,
+                from,
+                reask,
+            } => {
+                let plan = result.map(|route| Plan::Held(route, from));
+                if !reask {
+                    return plan;
+                }
+                held = Some(plan);
+            }
         }
     }
     let from = me.pos;
@@ -323,7 +404,7 @@ fn route_in(
         },
         now,
     );
-    Ok(Plan::Asked)
+    held.unwrap_or(Ok(Plan::Asked))
 }
 
 /// Why there is no route under a contract: the realm is never asked, and the local mmaps are
@@ -435,28 +516,42 @@ fn routing_to(nav: &Handles, goal: [f32; 3], then_interact: Option<u64>) -> bool
     })
 }
 
-/// Put the realm's answer where it was wanted: the waiting walk, or `AgentPath`'s next call.
+/// `AGENT_PATH_READY`'s arguments: `ok`, then `complete` (a route) or why not, then the target
+/// asked for, `x, y[, z]` (`z` when it was given), so a caller asking for several can tell them
+/// apart.
+fn path_ready(ask: &realm::Ask, ok: bool, said: impl Into<serde_json::Value>) -> serde_json::Value {
+    let mut args = vec![ok.into(), said.into(), ask.to[0].into(), ask.to[1].into()];
+    if !ask.any_height {
+        args.push(ask.to[2].into());
+    }
+    serde_json::Value::Array(args)
+}
+
+/// Put the realm's answer where it was wanted: the waiting walk, or `AgentPath`'s next calls.
 fn apply(nav: &Handles, outcome: Outcome) {
     let (ask, result, leg) = match outcome {
         Outcome::Services { ask, places } => return services::answered(nav, ask, Ok(places)),
         Outcome::Failed { ask, note } if ask.purpose == Purpose::Services => {
             return services::answered(nav, ask, Err(note));
         }
+        Outcome::Dropped { ask, note } if ask.purpose == Purpose::Services => {
+            return services::answered(nav, ask, Err(note));
+        }
         Outcome::Route { ask, route, leg } => (ask, Ok(route), leg),
         Outcome::Failed { ask, note } => (ask, Err(note), false),
+        // Never answered: an `AgentPath` caller hears why, and keeps what it held for the target.
+        Outcome::Dropped { ask, note } if ask.purpose == Purpose::Path => {
+            return nav.announce("AGENT_PATH_READY", path_ready(&ask, false, note));
+        }
+        Outcome::Dropped { ask, note } => (ask, Err(note), false),
     };
     let Purpose::Walk { ticket } = ask.purpose else {
         let said = match &result {
-            Ok(route) => serde_json::json!([true, route.complete]),
-            Err(note) => serde_json::json!([false, note]),
+            Ok(route) => path_ready(&ask, true, route.complete),
+            Err(note) => path_ready(&ask, false, note.as_str()),
         };
         if let Ok(mut mesh) = nav.mesh.lock() {
-            mesh.path = Some(PathAnswer {
-                from: ask.from,
-                to: ask.to,
-                at: nav.now(),
-                result,
-            });
+            mesh.keep_path(&ask, nav.now(), result);
         }
         return nav.announce("AGENT_PATH_READY", said);
     };
@@ -499,6 +594,9 @@ fn apply(nav: &Handles, outcome: Outcome) {
 #[cfg(test)]
 #[path = "nav_contract_tests.rs"]
 mod contract_tests;
+#[cfg(test)]
+#[path = "nav_path_tests.rs"]
+mod path_tests;
 #[cfg(test)]
 #[path = "nav_rig_tests.rs"]
 mod rig;

@@ -236,8 +236,14 @@ realm's `mod-agent-nav`; no extra port, no extra credentials).
   walk ends `failed` and `AgentWalk().note` says why.
 - Given as `x, y` alone, the target's floor is looked for on other levels too (a quest area in a
   town on several levels), by the realm as by a local search.
-- `AgentPath(x, y[, z])` also returns `{pending = true}` the first time. `AGENT_PATH_READY`
-  fires when the answer is in, and the next call for the same place returns the route.
+- `AgentPath(x, y[, z])` also returns `{pending = true}` the first time. `AGENT_PATH_READY(ok,
+  complete or why, x, y[, z])` fires when the answer is in, naming the target asked for, and
+  later calls for the same place return the route. The answer is kept per target: once you have
+  moved on (5 yards, or 30 seconds) it comes back with `stale = true` and `from` (where it
+  starts) while a fresh one is asked for, until you are 100 yards from its start (the realm's
+  start limit). A request that never reaches the realm (more than four targets waiting, or not
+  sent within 8 seconds) fires `AGENT_PATH_READY(false, why, x, y[, z])` too.
+  `AgentNavSource()` says where routes come from (`local`, `realm` or `none`).
 - The realm limits each character: 5 requests a second and 240 a minute, 1500 yards a request
   (the client walks farther goals a leg at a time), 256 corners, 64 circles to avoid. The client
   keeps within them by itself; a refusal names the limit.

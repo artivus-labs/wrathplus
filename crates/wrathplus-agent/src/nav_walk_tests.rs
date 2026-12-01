@@ -242,13 +242,20 @@ fn agent_path_asks_the_realm_and_the_next_call_reads_the_answer() {
     assert_eq!(first, (Some(true), None, None, None));
     assert_eq!(rig.realm(&[]), ["P 1 - 100.0 200.0 30.0 150.0 260.0 31.0"]);
     rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,10"]);
-    assert_eq!(rig.events(), ["AGENT_PATH_READY [true,true]"]);
+    assert_eq!(
+        rig.events(),
+        ["AGENT_PATH_READY [true,true,150.0,260.0,31.0]"]
+    );
     let second: Answer = rig.lua.load(ask).eval().unwrap();
     assert_eq!(second, (None, Some(78.1), Some(true), None));
     // A walk is not started by asking for a path.
     assert_eq!(rig.status(), "idle");
-    // A refusal is read the same way.
-    rig.later(1.0);
+    // Read again while fresh, without asking; once old, asked again, and a refusal is read the
+    // same way.
+    let third: Answer = rig.lua.load(ask).eval().unwrap();
+    assert_eq!(third, second);
+    assert!(rig.realm(&[]).is_empty());
+    rig.later(PATH_FRESH + 1.0);
     let _: Answer = rig.lua.load(ask).eval().unwrap();
     rig.realm(&[]);
     rig.realm(&["e 2 far 1500"]);

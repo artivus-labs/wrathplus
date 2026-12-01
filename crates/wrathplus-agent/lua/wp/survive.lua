@@ -523,8 +523,9 @@ function S.can_escape(a)
 end
 
 -- Where to run: `run_yards` off, away from the attackers and clear of every other hostile's
--- aggro, on a route the navmesh has (AgentPath) when it can say (in contract mode it cannot:
--- AgentPath is off, and any point clear of them will do).
+-- aggro, on a route the navmesh has (AgentPath) when a local one can say at once (in contract
+-- mode AgentPath is off, and with the realm routing the answer takes a round trip: any point
+-- clear of them will do).
 function S.escape_point(foes, list)
   local me = AgentPosition and AgentPosition()
   if not me then return nil end
@@ -540,6 +541,11 @@ function S.escape_point(foes, list)
     cx, cy = cx / n, cy / n
     away = math.atan2(me.y - cy, me.x - cx)
   end
+  -- A route is checked where the navmesh is local; a realm route takes a round trip, so its
+  -- answer cannot come within this tick (and asking for every candidate would crowd out every
+  -- other caller's requests): any point clear of them will do, as in contract mode.
+  local unsaid = not AgentPath or (AgentContract and AgentContract())
+    or (AgentNavSource and AgentNavSource() ~= "local")
   local best, best_score
   for i = 0, 15 do
     local angle = i * math.pi / 8
@@ -560,7 +566,6 @@ function S.escape_point(foes, list)
       score = score + 20 * math.cos(turn)
     end
     if not best_score or score > best_score then
-      local unsaid = not AgentPath or (AgentContract and AgentContract())
       local route = not unsaid and AgentPath(p.x, p.y)
       if unsaid or (route and route.complete and (route.length or 0) < S.run_yards * 2) then
         best, best_score = p, score

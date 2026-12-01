@@ -150,7 +150,12 @@ fn one_request_flies_at_a_time_and_only_the_newest_ask_of_a_kind_waits() {
     // The answer lands at once, but the next request keeps its distance from the last.
     let out = remote.receive("r 1 1 1 c 1000,2000,300 100,0,0", 1.05);
     assert!(matches!(&out[..], [Outcome::Route { ask, .. }] if ask.purpose == walk(1)));
-    assert!(remote.tick(1.2).is_empty());
+    // Walk 2 was replaced: it ends, so whoever waits on it hears.
+    let out = remote.tick(1.2);
+    assert!(
+        matches!(&out[..], [Outcome::Dropped { ask, note }] if ask.purpose == walk(2) && note == "replaced by a newer walk"),
+        "{out:?}"
+    );
     assert_eq!(remote.outbox.len(), 1);
     remote.tick(1.0 + SPACING);
     // The newest walk goes before the path question; walk 2 was replaced.
@@ -172,7 +177,7 @@ fn an_unanswered_request_times_out_with_a_clear_note() {
     remote.ask(ask(walk(1), [110.0, 200.0, 30.0]), 1.0);
     assert!(remote.tick(1.0 + REPLY_TIMEOUT - 0.1).is_empty());
     let out = remote.tick(1.1 + REPLY_TIMEOUT);
-    let [Outcome::Failed { note, .. }] = &out[..] else {
+    let [Outcome::Dropped { note, .. }] = &out[..] else {
         panic!("{out:?}");
     };
     assert_eq!(
@@ -230,7 +235,7 @@ fn leaving_the_world_ends_what_was_asked() {
     assert_eq!(out.len(), 2);
     assert!(out
         .iter()
-        .all(|o| matches!(o, Outcome::Failed { note, .. } if note.contains("left the world"))));
+        .all(|o| matches!(o, Outcome::Dropped { note, .. } if note.contains("left the world"))));
     assert!(remote.outbox.is_empty());
 }
 
