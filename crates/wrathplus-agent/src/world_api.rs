@@ -1,11 +1,13 @@
 //! The Lua side of the world snapshot (`world`): `AgentNearby`, `AgentFindNpc`, `AgentPosition`,
-//! `AgentCorpse`, `AgentCinematic`, `AgentFace`, `AgentTarget` and `AgentInteract`.
+//! `AgentCorpse`, `AgentCinematic`, `AgentFace`, `AgentTarget` and `AgentInteract`; and the same
+//! objects as JSON for the console's `GET /nearby` ([`seen_json`]).
 
 use super::{guid_text, parse_guid, Handles, Order, Seen, CINEMATIC_NOTE};
 use crate::npc::SERVICES;
 use mlua::{Lua, Table};
+use serde_json::{json, Map, Value};
 
-fn seen_table(lua: &Lua, s: &Seen) -> mlua::Result<Table> {
+pub(crate) fn seen_table(lua: &Lua, s: &Seen) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("guid", guid_text(s.guid))?;
     t.set("kind", s.kind)?;
@@ -48,6 +50,58 @@ fn seen_table(lua: &Lua, s: &Seen) -> mlua::Result<Table> {
         t.set("quests", quests)?;
     }
     Ok(t)
+}
+
+/// [`seen_table`] as JSON, for the console's `GET /nearby` (`console`): the same fields, absent
+/// where the Lua table has nil.
+pub(crate) fn seen_json(s: &Seen) -> Value {
+    let mut t = Map::new();
+    let mut set = |k: &str, v: Value| {
+        if !v.is_null() {
+            t.insert(k.into(), v);
+        }
+    };
+    set("guid", json!(guid_text(s.guid)));
+    set("kind", json!(s.kind));
+    set("name", json!(s.name));
+    set("title", json!(s.title));
+    set("creature_type", json!(s.creature_type));
+    set("entry", json!(s.entry));
+    set("x", json!(s.pos[0]));
+    set("y", json!(s.pos[1]));
+    set("z", json!(s.pos[2]));
+    set("distance", json!((s.distance * 10.0).round() / 10.0));
+    set("level", json!(s.level));
+    set("health", json!(s.health));
+    set("health_max", json!(s.health_max));
+    set("dead", json!(s.dead));
+    set("reaction", json!(s.reaction));
+    set("in_combat", json!(s.in_combat));
+    set("lootable", json!(s.lootable));
+    set("tapped", json!(s.tapped));
+    set("tapped_by_me", json!(s.tapped_by_me));
+    set("target", json!(s.target.map(guid_text)));
+    if !s.npc.is_empty() {
+        set("npc", json!(s.npc));
+    }
+    set("quest", json!(s.quest));
+    set("classification", json!(s.classification));
+    set("critter", json!(s.critter.then_some(true)));
+    set("go_type", json!(s.go_type));
+    set("lock", json!(s.lock));
+    set(
+        "taxi",
+        json!(s.taxi.map(|k| if k { "known" } else { "unknown" })),
+    );
+    if !s.quests.is_empty() {
+        let quests: Vec<Value> = s
+            .quests
+            .iter()
+            .map(|&(id, complete)| json!({"id": id, "complete": complete}))
+            .collect();
+        set("quests", Value::Array(quests));
+    }
+    Value::Object(t)
 }
 
 /// Install the world functions into this VM.

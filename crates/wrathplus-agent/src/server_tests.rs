@@ -45,6 +45,14 @@ fn port() -> (std::net::SocketAddr, Arc<EventLog>) {
 fn port_keeping(
     contract: Option<crate::contract::AgentContract>,
 ) -> (std::net::SocketAddr, Arc<EventLog>) {
+    port_seeing(contract, Default::default())
+}
+
+/// [`port_keeping`], with `world` as its world snapshot.
+fn port_seeing(
+    contract: Option<crate::contract::AgentContract>,
+    world: Arc<Mutex<crate::world::Snapshot>>,
+) -> (std::net::SocketAddr, Arc<EventLog>) {
     let (jobs, queue) = crossbeam_channel::unbounded::<Job>();
     let events = Arc::new(EventLog::new());
     let address = start(
@@ -56,6 +64,7 @@ fn port_keeping(
             scripts: std::env::temp_dir()
                 .join(format!("wp-agent-port-test-{}", std::process::id())),
             contract,
+            world,
         },
     )
     .unwrap();
@@ -71,6 +80,9 @@ fn port_keeping(
                 }
                 Job::Status { reply } => {
                     let _ = reply.send(json!({"state": "Login"}));
+                }
+                Job::Quests { reply } => {
+                    let _ = reply.send(json!({"count": 0, "quests": []}));
                 }
                 Job::Globals { reply } => {
                     let _ = reply.send(json!(["GetTime", "UnitName", "UnitNameUnmodified"]));
@@ -344,6 +356,7 @@ fn globals_failures_are_not_successful_empty_searches_or_missing_docs() {
         events: Arc::new(EventLog::new()),
         scripts: std::env::temp_dir().join("wp-no-such-discovery-folder"),
         contract: None,
+        world: Default::default(),
     };
     // Keep the game queue open without responding; exercise the actual timeout logic cheaply.
     assert_eq!(
@@ -383,6 +396,7 @@ fn dropped_and_malformed_globals_replies_are_distinct_errors() {
             events: Arc::new(EventLog::new()),
             scripts: std::env::temp_dir(),
             contract: None,
+            world: Default::default(),
         };
         let worker = std::thread::spawn(move || {
             if let Job::Globals { reply } = queue.recv().unwrap() {
@@ -433,4 +447,43 @@ fn a_caller_expecting_a_contract_is_refused_by_a_client_not_keeping_it() {
     let (status, body) = expecting(kept, "POST", "/lua");
     assert_ne!(status, 409, "{body}");
     assert_eq!(expecting(kept, "GET", "/point?u=1&v=2&frame=3").0, 200);
+}
+
+/// The console's reads: `/nearby` from the snapshot with the token and its radius, `/quests` from
+/// the game loop, both served under contract mode, and listed with the routes.
+#[test]
+fn the_console_reads_nearby_and_the_quest_log() {
+    let world: Arc<Mutex<crate::world::Snapshot>> = Default::default();
+    {
+        let mut s = world.lock().unwrap();
+        s.me = Some(crate::world::Me {
+            pos: [1.0, 2.0, 3.0],
+            facing: 0.5,
+            map: 0,
+        });
+        s.objects = [4.0, 40.0, 400.0]
+            .iter()
+            .map(|&distance| crate::world::Seen {
+                kind: "unit",
+                distance,
+                ..Default::default()
+            })
+            .collect();
+    }
+    let (address, _) = port_seeing(Some(crate::contract::AgentContract::WrathBench), world);
+    assert_eq!(get(address, "/nearby", "wrong-token").0, 401);
+    let (status, body) = get(address, "/nearby", TOKEN);
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["yards"], 100.0);
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["me"]["map"], 0);
+    assert_eq!(body["objects"][1]["distance"], 40.0);
+    let (_, body) = get(address, "/nearby?yards=10", TOKEN);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["objects"].as_array().unwrap().len(), 1);
+    let (status, body) = get(address, "/quests", TOKEN);
+    assert_eq!((status, body.as_str()), (200, r#"{"count":0,"quests":[]}"#));
+    let (_, routes) = get(address, "/nope", TOKEN);
+    assert!(routes.contains("GET /nearby") && routes.contains("GET /quests"));
 }

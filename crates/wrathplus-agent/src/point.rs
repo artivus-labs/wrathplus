@@ -47,6 +47,13 @@ pub(crate) struct LiveGround<'w, 's> {
     point: WorldPoint<'w, 's>,
 }
 
+impl LiveGround<'_, '_> {
+    /// The finest area under the player (the client's `GetAreaID`), for `/status`'s `world`.
+    pub(crate) fn area(&self) -> Option<u32> {
+        self.point.area()
+    }
+}
+
 impl Ground for LiveGround<'_, '_> {
     fn collide(&self, ray: Ray3d, max: f32) -> Option<(f32, &'static str)> {
         let hit = self.spatial.cast_ray_predicate(

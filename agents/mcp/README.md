@@ -30,7 +30,7 @@ Ours:
 | `list_files()` | `GET /files` | your `.lua` files, one path per line |
 | `read_scratchpad()` | (none) | the scratchpad as it is now |
 | `read_events(since?, names?, exclude?, wait_ms?, limit?)` | `GET /events` | `{events, next, missed}`; pass `next` as the next `since` |
-| `client_status()` | `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, nav, contract}` (`nav`: where walking routes come from; `contract`: the contract the client keeps to) |
+| `client_status()` | `GET /status` | `{state, in_world, ui_ready, cinematic, time, player, world, nav, contract}` (`world`: map id, position, facing, area and zone ids; `nav`: where walking routes come from; `contract`: the contract the client keeps to) |
 | `take_screenshot(scale?)` | `GET /screenshot?scale=S` | PNG image content, scale 0.5 by default, and its frame as text (the `X-Agent-Frame` header): `{frame, width, height, camera, player}` |
 | `world_point(u, v, frame?)` | `GET /point?u=…&v=…&frame=N` | the world point at pixel (u, v) of that screenshot: `{x, y, z, hit, distance, range, bearing, turn, pitch, frame}`, or `{why, bearing, turn, pitch, frame}` when the ray meets nothing loaded |
 | `search_lua(query, kinds?, limit?)` | `GET /lua/search?q=…&kind=…&limit=…` | what exists to call, by kind: `builtin` helpers (signature, doc, file:line), your modules' matching lines (`own`), the stock API's functions with the note above each binding (`api`: what it returns, where it is bound), and lines of the stock UI's own Lua and XML from your install with the lines around them (`framexml`); all four by default, framexml hits last |
