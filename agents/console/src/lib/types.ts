@@ -123,7 +123,10 @@ export interface RuleView {
   firstSet: string | null; revisions: number;
   ended: { at: string; why: string } | null; revisedBy: string | null;
   keeps: { count: number; last: { at: string | null; because: string; dropIf: string | null }[]; dropIf: string | null };
+  /** From the lineage's first set for a revision (as the reflection counts), else from its set. */
   cost: RuleCost | null;
+  /** A revision's own wording alone: from its set to its end. */
+  own: RuleCost | null;
   /** The reflection's own line for the rule, as the agent reads it. */
   line: string;
 }
@@ -133,7 +136,8 @@ export interface RulesAnswer { harness: "example" | "omp" | null; sources: strin
 /** The quest log (`GET /api/agents/:id/quests`): the client's `/quests`, else the scorecard's newest
  *  sample (ids and completion only). */
 export interface Quest {
-  id: number | null; title: string | null; level: number | null; header: string | null;
+  id: number | null; title: string | null; level: number | null; tag: string | null; daily: boolean; header: string | null;
   complete: boolean; failed: boolean; objectives: { text: string; done: boolean }[];
 }
-export interface QuestLog { source: "client" | "scorecard" | null; at: string | null; quests: Quest[] }
+/** `error`: what the client said instead of its quest log (a Lua error, the UI loading). */
+export interface QuestLog { source: "client" | "scorecard" | null; at: string | null; count: number | null; quests: Quest[]; error: string | null }

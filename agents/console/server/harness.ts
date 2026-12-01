@@ -20,6 +20,7 @@ import { type Adapter, emptyMetrics, feed, type Metrics, page, parseKinds, round
 import { ExampleAdapter } from "./example.ts";
 import { type LogSource, logSourceOf } from "./log-source.ts";
 import { OmpAdapter } from "./omp.ts";
+import { effectivePaths } from "./paths.ts";
 import { type ClientGet, QuestReader } from "./quests.ts";
 import { rulesOf, SamplesFile } from "./rules.ts";
 
@@ -53,11 +54,8 @@ export function sourceOf(home: string, agent: AgentRecord): { source: LogSource;
 
 /** An adapter for a source, whatever said where it is. */
 export function adapterFor(agent: string, source: LogSource): Adapter {
-  const p = source.paths;
-  if (source.kind === "example") return new ExampleAdapter(agent, p.notes!, p.judge);
-  const state = p.state ?? "";
-  const over = { ...(p.log ? { log: p.log } : {}), ...(p.usage ? { usage: p.usage } : {}), ...(p.notes ? { notes: p.notes } : {}), ...(p.judge ? { judge: p.judge } : {}) };
-  return new OmpAdapter(agent, OmpAdapter.pathsIn(state, over));
+  const paths = effectivePaths(source);
+  return paths.kind === "example" ? new ExampleAdapter(agent, paths.notes, paths.judge) : new OmpAdapter(agent, paths);
 }
 
 export class HarnessLogs {

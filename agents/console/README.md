@@ -78,9 +78,13 @@ A value the harness has not measured shows as "–" and counts as nothing in the
   - `GET /api/agents/:account/rules` (`server/rules.ts`): every rule by lineage, with its keeps
     and its cost from the scorecard's samples (agents/mcp's `costFromSamples` and `ruleLine`, as
     the reflections use them): the example harness's `rules.json`, `-- rule:` lines in module
-    headers (the `scripts` folder beside the judge folder) and OMP's `notes/rules.md`.
+    headers (the `scripts` folder beside the judge folder) and OMP's `notes/rules.md`, found by the
+    same path resolution the log adapters use (`server/paths.ts`: named paths win, then the harness's
+    defaults, e.g. `<state>/home/Agent/judge`). A revision carries two costs: from its lineage's
+    first set (`cost`, as the reflection counts it) and its own wording's span (`own`).
   - `GET /api/agents/:account/quests` (`server/quests.ts`): the client's `GET /quests` when it
-    has the route; a 404 is believed for five minutes, and meanwhile (or while the client does not
+    has the route (`{count, quests}` as `crates/wrathplus-agent/src/console.rs` answers it; its
+    `error` is passed on); a 404 is believed for five minutes, and meanwhile (or while the client does not
     answer) the quests come from the scorecard's newest sample, ids and completion only.
   - Everything else is the built app, with its routes falling back to `index.html`.
 - `server/` reads the harness logs (`server/harness.ts` hooks into `dashboard.ts`): one adapter per

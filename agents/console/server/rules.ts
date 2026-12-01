@@ -8,13 +8,14 @@
 // (`costFromSamples` over the scorecard's samples, `ruleLine` for the words), never recomputed here.
 
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   costFromSamples, costStart, type Cost, latestSamplesFile, readSamples, revisionChain, type Rule, ruleLine, type RuleRecord,
   ruleStep, rulesInFolder, rulesInNotes, sharedRule,
 } from "../../mcp/src/rules.ts";
 import type { Sample } from "../../mcp/src/scorecard.ts";
 import type { LogSource } from "./log-source.ts";
+import { effectivePaths } from "./paths.ts";
 import { MAX_GAP_MS } from "./scores.ts";
 
 /** One rule as the Rules tab shows it. */
@@ -40,8 +41,12 @@ export interface RuleView {
   revisedBy: string | null;
   /** Every reasoned keep along its lineage: how many, the last two, and the latest drop-if. */
   keeps: { count: number; last: { at: string | null; because: string; dropIf: string | null }[]; dropIf: string | null };
-  /** What playing under it cost, from its start until now (or until it ended), from the scorecard. */
+  /** What playing under it cost, from the scorecard, until now (or until it ended), counted the
+   *  way the reflection counts it: for a revision, from its LINEAGE's first set (every wording up
+   *  to this one); else from when it was set (or recorded). */
   cost: Cost | null;
+  /** For a revision only: what this wording alone cost, from its own set (or record) to its end. */
+  own: Cost | null;
   /** The reflection's own line for it, as the agent reads it. */
   line: string;
 }
@@ -58,12 +63,6 @@ export interface RulesAnswer {
   groups: RuleGroup[];
 }
 
-/** The client's modules folder for a judge folder: `scripts` beside it (agents/mcp's judgeFolder is
- *  `judge` beside the modules folder). */
-export const modulesBeside = (judge: string | undefined): string | undefined => {
-  const dir = judge ? join(dirname(judge), "scripts") : undefined;
-  return dir && existsSync(dir) ? dir : undefined;
-};
 
 /** The latest character's samples file, read whole (the reflection reads it whole too) and reread
  *  only when it changed. */
@@ -98,10 +97,8 @@ function readStore(path: string): RuleRecord[] {
   }
 }
 
-/** The cost a rule ran up: from its start (its chain's first rule for a revision) to `end` (when it
- *  was dropped or revised; now while it stands). */
-function costOf(rule: Rule, samples: Sample[], end?: number): Cost | undefined {
-  const from = costStart(rule);
+/** The cost from `from` to `end` (when the rule was dropped or revised; now while it stands). */
+function costOf(from: number | undefined, samples: Sample[], end?: number): Cost | undefined {
   if (from === undefined || !samples.length) return undefined;
   return costFromSamples(end === undefined ? samples : samples.filter((s) => s.at <= end), from, MAX_GAP_MS);
 }
@@ -109,7 +106,10 @@ function costOf(rule: Rule, samples: Sample[], end?: number): Cost | undefined {
 function view(rule: Rule, samples: Sample[], extra: Partial<RuleView> = {}): RuleView {
   const ended = extra.ended ?? null;
   const end = ended ? Date.parse(ended.at) : undefined;
-  const cost = costOf(rule, samples, Number.isFinite(end) ? end : undefined);
+  const until = end !== undefined && Number.isFinite(end) ? end : undefined;
+  // The reflection's span (from the lineage's first set), and for a revision its own wording's span.
+  const cost = costOf(costStart(rule), samples, until);
+  const own = rule.lineage ? costOf(rule.setAt ?? rule.recordedAt, samples, until) : undefined;
   const keeps = rule.keeps ?? (rule.kept ? [rule.kept] : []);
   return {
     id: rule.id ?? null,
@@ -131,6 +131,7 @@ function view(rule: Rule, samples: Sample[], extra: Partial<RuleView> = {}): Rul
       dropIf: keeps.findLast((k) => k.dropIf)?.dropIf ?? null,
     },
     cost: cost ?? null,
+    own: own ?? null,
     line: ruleLine(rule, cost),
     ...extra,
   };
@@ -161,13 +162,13 @@ function order(groups: RuleGroup[]): RuleGroup[] {
 /** Every rule an agent's harness has, from its log source. */
 export function rulesOf(source: LogSource | null, samplesFile = new SamplesFile()): RulesAnswer {
   if (!source) return { harness: null, sources: [], measured: false, groups: [] };
-  const p = source.paths;
-  const judge = p.judge;
-  const samples = samplesFile.read(judge);
-  const modules = modulesBeside(judge);
+  // The same files the adapters read: default judge folder, its modules, overrides first.
+  const p = effectivePaths(source);
+  const samples = samplesFile.read(p.judge);
+  const modules = p.modules;
   const sources: string[] = [];
   const groups: RuleGroup[] = [];
-  if (source.kind === "example" && p.notes) {
+  if (p.kind === "example" && p.notes) {
     sources.push("notes/rules.json");
     groups.push(...storeGroups(readStore(join(p.notes, "rules.json")), samples));
   }
@@ -176,10 +177,9 @@ export function rulesOf(source: LogSource | null, samplesFile = new SamplesFile(
     sources.push("module headers");
     loose.push(...rulesInFolder(modules));
   }
-  if (source.kind === "omp") {
-    const notes = p.notes ?? (p.state ? join(p.state, "work", "notes") : undefined);
-    const file = notes ? join(notes, "rules.md") : undefined;
-    if (file && existsSync(file)) {
+  if (p.kind === "omp") {
+    const file = join(p.notes, "rules.md");
+    if (existsSync(file)) {
       sources.push("notes/rules.md");
       try {
         loose.push(...rulesInNotes(readFileSync(file, "utf8"), "notes/rules.md"));

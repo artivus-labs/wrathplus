@@ -6,22 +6,27 @@ import { HarnessLogs } from "../harness.ts";
 import { MISSING_MS, QuestReader, questsFromClient, questsFromSample } from "../quests.ts";
 import { exampleNotes, judgeWith, sample, temp } from "./fixtures.ts";
 
+// crates/wrathplus-agent/src/console.rs `quests_of`'s shape, with invented quests.
 const BODY = {
   count: 2,
   quests: [
-    { id: 11, title: "A Lost Hat", level: 5, header: "Test Vale", complete: false, failed: false, objectives: [{ text: "Hat found: 0/1", type: "item", done: false }, { text: "", done: true }] },
-    { id: 12, title: "Wolves at the Gate", level: 6, header: "Test Vale", complete: true, failed: false, objectives: [] },
-    "not a quest",
+    { id: 11, title: "A Lost Hat", level: 5, tag: null, group: 0, daily: false, header: "Test Vale", complete: false, failed: false,
+      objectives: [{ text: "Hat found: 0/1", type: "item", done: false }, { text: null, type: "monster", done: true }] },
+    { id: 12, title: "Wolves at the Gate", level: 6, tag: "Elite", group: 3, daily: true, header: "Test Vale", complete: true, failed: false, objectives: [] },
   ],
 };
 
 test("the client's /quests body, read leniently; anything else is not a quest log", () => {
-  expect(questsFromClient(BODY)).toEqual([
-    { id: 11, title: "A Lost Hat", level: 5, header: "Test Vale", complete: false, failed: false, objectives: [{ text: "Hat found: 0/1", done: false }] },
-    { id: 12, title: "Wolves at the Gate", level: 6, header: "Test Vale", complete: true, failed: false, objectives: [] },
-  ]);
+  expect(questsFromClient(BODY)).toEqual({
+    count: 2,
+    quests: [
+      { id: 11, title: "A Lost Hat", level: 5, tag: null, daily: false, header: "Test Vale", complete: false, failed: false, objectives: [{ text: "Hat found: 0/1", done: false }] },
+      { id: 12, title: "Wolves at the Gate", level: 6, tag: "Elite", daily: true, header: "Test Vale", complete: true, failed: false, objectives: [] },
+    ],
+  });
+  expect(questsFromClient({ count: 0, quests: [] })).toEqual({ count: 0, quests: [] });
   expect(questsFromClient({ ok: false, error: "a Lua error" })).toBeNull();
-  expect(questsFromSample(undefined)).toEqual({ source: null, at: null, quests: [] });
+  expect(questsFromSample(undefined)).toEqual({ source: null, at: null, count: null, quests: [], error: null });
   expect(questsFromSample(sample(0, { quests: { "30": false, "4": true } })).quests.map((q) => [q.id, q.complete, q.title])).toEqual([[4, true, null], [30, false, null]]);
 });
 
@@ -41,11 +46,14 @@ test("a client without the route (404) falls back to the scorecard, and is asked
   status = 200;
   const later = await reader.read("a", get, newest, MISSING_MS);
   expect(asked).toBe(2);
-  expect(later).toMatchObject({ source: "client", at: null });
+  expect(later).toMatchObject({ source: "client", at: null, count: 2, error: null });
   expect(later.quests.map((q) => q.title)).toEqual(["A Lost Hat", "Wolves at the Gate"]);
   // A client that is down (or has no token) is not remembered as lacking the route.
-  status = 502;
-  expect((await reader.read("a", get, newest, MISSING_MS + 1)).source).toBe("scorecard");
+  status = 504;
+  expect(await reader.read("a", get, newest, MISSING_MS + 1)).toMatchObject({ source: "scorecard", error: "HTTP 504" });
+  // The client's own error (a 200 with ok: false, as while its UI loads) is passed on with the fallback.
+  const loading = () => Promise.resolve(Response.json({ ok: false, error: "the UI is loading; try again" }));
+  expect(await reader.read("a", loading, newest, MISSING_MS + 1)).toMatchObject({ source: "scorecard", error: "the UI is loading; try again" });
   expect((await reader.read("a", () => Promise.reject(new Error("refused")), newest, MISSING_MS + 2)).source).toBe("scorecard");
   expect((await reader.read("a", () => null, () => undefined, MISSING_MS + 3)).source).toBeNull();
   status = 200;

@@ -7,7 +7,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { costFromSamples, type RuleRecord, ruleLine, sharedRule } from "../../../mcp/src/rules.ts";
 import { HarnessLogs } from "../harness.ts";
-import { modulesBeside, rulesOf, storeGroups } from "../rules.ts";
+import { modulesBeside } from "../paths.ts";
+import { rulesOf, storeGroups } from "../rules.ts";
 import { MAX_GAP_MS } from "../scores.ts";
 import { exampleNotes, iso, jsonl, ompState, sample, temp } from "./fixtures.ts";
 
@@ -90,4 +91,52 @@ test("OMP: rule lines in notes/rules.md, their kept: field as the one keep; no j
   expect(caves.line).toContain("since: no measurements");
   expect(r.groups.map((g) => g.rules[0]!).find((v) => v.rule === "sell grey items")).toMatchObject({ applies: "every town", setAt: null });
   expect(rulesOf(null)).toEqual({ harness: null, sources: [], measured: false, groups: [] });
+});
+
+test("a lineage of three wordings: each revision's span from the lineage's first set, and its own wording's span", () => {
+  const three: RuleRecord[] = [
+    { id: 1, rule: "Wording one", why: "w", set_at: iso(T0), dropped: { at: iso(T0 + HOUR), why: "revised as: Wording two" } },
+    { id: 2, rule: "Wording two", why: "w", set_at: iso(T0 + HOUR), replaces: 1, dropped: { at: iso(T0 + 3 * HOUR), why: "revised as: Wording three" } },
+    { id: 3, rule: "Wording three", why: "w", set_at: iso(T0 + 3 * HOUR), replaces: 2 },
+  ];
+  const [group] = storeGroups(three, samples);
+  const [w3, w2, w1] = group!.rules;
+  expect([w3, w2, w1].map((r) => `${r!.id}:${r!.state}:${r!.revisions}`)).toEqual(["3:active:2", "2:revised:1", "1:revised:0"]);
+  // The second wording ended at T0+3h: the lineage from T0 is 3 h, its own wording 2 h.
+  expect(r2(w2!.cost)).toMatchObject({ hours: 3, xp: 300 });
+  expect(r2(w2!.own)).toMatchObject({ hours: 2, xp: 200 });
+  // The third stands: 5 h of lineage (to the samples' end), 2 h of its own; its death at T0+3h is its own.
+  expect(r2(w3!.cost)).toMatchObject({ hours: 5, xp: 500, deaths: 1 });
+  expect(r2(w3!.own)).toMatchObject({ hours: 2, xp: 200 });
+  // The first wording was never a revision: one span, no separate own.
+  expect(r2(w1!.cost)).toMatchObject({ hours: 1, xp: 100 });
+  expect(w1!.own).toBeNull();
+});
+
+test("OMP with only its state folder: the default judge folder and the scripts beside it, as the adapter finds them; a named judge wins", async () => {
+  const o = ompState();
+  o.log(T0 - HOUR, "omp ready: session s1 (0 messages), model m/x");
+  const agentHome = join(o.state, "home", "Agent");
+  mkdirSync(join(agentHome, "judge", "characters", "Test_Realm-Testa"), { recursive: true });
+  jsonl(join(agentHome, "judge", "characters", "Test_Realm-Testa", "samples.jsonl"), samples);
+  mkdirSync(join(agentHome, "scripts", "zone"), { recursive: true });
+  writeFileSync(join(agentHome, "scripts", "zone", "skip.lua"), "-- rule: skip the swamp | why: invented | set: 2026-01-10T14:00Z\nreturn {}\n");
+  const logs = new HarnessLogs(temp("home"));
+  const get = async <T = Record<string, unknown>>(paths: Record<string, string>, what: string) =>
+    logs.route(new URL(`http://x/api/agents/agento/${what}`), () => [{ account: "agento", name: "O", attached: {}, logs: { kind: "omp", paths } }])!.json() as Promise<T>;
+  expect(await get({ state: o.state }, "metrics")).toMatchObject({ measuredBy: "scorecard" });
+  const r = await get<ReturnType<typeof rulesOf>>({ state: o.state }, "rules");
+  expect(r).toMatchObject({ harness: "omp", sources: ["module headers"], measured: true });
+  expect(r.groups.map((g) => g.rules[0]!.rule)).toEqual(["skip the swamp"]);
+  expect(r.groups[0]!.rules[0]).toMatchObject({ where: "zone.skip" });
+  expect(r2(r.groups[0]!.rules[0]!.cost)).toMatchObject({ hours: 3, xp: 300, deaths: 1 });
+  // A judge folder the record names wins over the default, and its own scripts come with it.
+  const other = temp("client");
+  mkdirSync(join(other, "judge", "characters", "Test_Realm-Testb"), { recursive: true });
+  jsonl(join(other, "judge", "characters", "Test_Realm-Testb", "samples.jsonl"), samples.filter((s) => s.at <= T0 + HOUR));
+  mkdirSync(join(other, "scripts"), { recursive: true });
+  writeFileSync(join(other, "scripts", "camp.lua"), "-- rule: stay at camp | why: invented | set: 2026-01-10T12:00Z\nreturn {}\n");
+  const named = await get<ReturnType<typeof rulesOf>>({ state: o.state, judge: join(other, "judge") }, "rules");
+  expect(named.groups.map((g) => g.rules[0]!.rule)).toEqual(["stay at camp"]);
+  expect(r2(named.groups[0]!.rules[0]!.cost)).toMatchObject({ hours: 1, xp: 100 });
 });

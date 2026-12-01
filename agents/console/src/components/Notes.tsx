@@ -34,12 +34,13 @@ export function QuestsPlan(p: { a: AgentSummary; now: number }) {
       <section class="panel">
         <header class="panel-head">
           <h2>Quest log</h2>
-          <Show when={quests.latest?.source}><span class="dim small">{quests.latest!.quests.length} of 25</span></Show>
+          <Show when={quests.latest?.source}><span class="dim small">{quests.latest!.count ?? quests.latest!.quests.length} of 25</span></Show>
         </header>
         <Show when={quests.latest?.source === "scorecard"}>
           <p class="dim small notes-hint">
             From the scorecard's sample {ago(quests.latest!.at, p.now)}: quest ids and whether each is complete. Titles and
-            objectives come from the client's own quest log (<code>/quests</code>), which this client does not serve yet or did not answer.
+            objectives come from the client's own quest log (<code>/quests</code>), which this client
+            {quests.latest!.error ? ` did not give: ${quests.latest!.error}.` : " does not serve yet or did not answer."}
           </p>
         </Show>
         <Show when={quests.latest?.quests.length} fallback={
@@ -88,6 +89,8 @@ function QuestItem(p: { q: Quest }) {
       <div>
         <span class="qtitle">{q().title ?? `Quest ${q().id ?? "?"}`}</span>
         <Show when={q().title && q().id != null}><span class="dim small"> · {q().id}</span></Show>
+        <Show when={q().tag}><span class="chip quest-tag">{q().tag}</span></Show>
+        <Show when={q().daily}><span class="chip quest-tag">Daily</span></Show>
         <Show when={!q().complete && !q().failed && q().objectives.length} fallback={
           <span classList={{ ready: q().complete, "quest-failed": q().failed, "quest-open": !q().complete && !q().failed }}>
             {q().failed ? "Failed" : q().complete ? "Ready to hand in" : "In progress"}
@@ -160,7 +163,13 @@ function costText(c: RuleCost): string {
 function RuleItem(p: { r: RuleView; now: number }) {
   const r = () => p.r;
   const ended = () => r().state !== "active";
-  const since = () => (ended() ? "While it stood" : r().firstSet ? "Since first set" : r().recordedOnly ? "Since recorded" : "Since set");
+  // A revision has two spans: every wording from the lineage's first set (the reflection's count),
+  // and this wording alone. A rule never revised has one.
+  const since = () =>
+    r().firstSet
+      ? (ended() ? "All wordings, first set to this one’s end" : "All wordings, since first set")
+      : ended() ? "While it stood" : r().recordedOnly ? "Since recorded" : "Since set";
+  const measured = (c: RuleCost | null) => (c ? costText(c) : r().setAt == null && !r().firstSet ? "not known (no set date)" : "no measurements");
   return (
     <div class="rule" classList={{ struck: ended() }}>
       <span class="rule-id num">{r().id ? `#${r().id}` : <Icon name="flag" size={18} />}</span>
@@ -177,9 +186,11 @@ function RuleItem(p: { r: RuleView; now: number }) {
           <span> · kept {plural(r().keeps.count, "time")}</span>
         </p>
         <p class="rule-cost small">
-          <span class="dim">{since()}</span>{" "}
-          {r().cost ? costText(r().cost!) : r().setAt == null && !r().firstSet ? "not known (no set date)" : "no measurements"}
+          <span class="dim">{since()}</span>{" "}{measured(r().cost)}
         </p>
+        <Show when={r().firstSet}>
+          <p class="rule-cost small"><span class="dim">{ended() ? "This wording, while it stood" : "This wording, since set"}</span>{" "}{measured(r().own)}</p>
+        </Show>
         <Show when={r().keeps.last.length}>
           <ul class="rule-keeps small">
             <For each={r().keeps.last}>{(k) => <li><span class="dim">Kept{k.at ? ` ${k.at}` : ""}</span> “{k.because}”</li>}</For>

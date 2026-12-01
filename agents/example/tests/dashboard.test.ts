@@ -7,7 +7,14 @@ import { badgeOf, lastSaid, needsBuild, serveDashboard, staticFile } from "../sr
 const TOKEN = "fake-token-for-the-test";
 const IN_WORLD = { state: "InWorld", in_world: true, player: { name: "Testa", level: 7, dead: false, combat: false } };
 
-// A stand-in control port: answers /status and /screenshot only with the right bearer token.
+// `GET /quests` as crates/wrathplus-agent/src/console.rs (`quests_of`) answers it, with an invented quest.
+const QUESTS = {
+  count: 1,
+  quests: [{ id: 101, title: "Invented Errand", level: 7, tag: null, group: 0, daily: false, header: "Test Vale", complete: false, failed: false,
+    objectives: [{ text: "Parcels delivered: 1/3", type: "item", done: false }] }],
+};
+
+// A stand-in control port: answers /status, /screenshot and /quests only with the right bearer token.
 const client = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -15,6 +22,7 @@ const client = Bun.serve({
     if (request.headers.get("Authorization") !== `Bearer ${TOKEN}`) return new Response("no", { status: 401 });
     const url = new URL(request.url);
     if (url.pathname === "/status") return Response.json(IN_WORLD);
+    if (url.pathname === "/quests") return Response.json(QUESTS);
     if (url.pathname === "/screenshot") {
       return new Response(new Uint8Array([0xff, 0xd8, 0xff]), { headers: { "Content-Type": "image/jpeg", "X-Agent-Frame": `{"scale":${url.searchParams.get("scale")}}` } });
     }
@@ -91,6 +99,21 @@ test("frames come through the server with the client's frame header, the token a
   expect(response.headers.get("X-Agent-Frame")).toBe('{"scale":0.5}');
   expect([...new Uint8Array(await response.arrayBuffer())]).toEqual([0xff, 0xd8, 0xff]);
   expect((await fetch(`${base}/api/agents/AGENTDOWN/frame`)).status).toBe(502);
+});
+
+test("the quest log comes through the server from the client's /quests, the token added server-side", async () => {
+  const response = await fetch(`${base}/api/agents/AGENTUP/quests`);
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  expect(body).not.toContain(TOKEN);
+  expect(JSON.parse(body)).toEqual({
+    source: "client", at: null, count: 1, error: null,
+    quests: [{ id: 101, title: "Invented Errand", level: 7, tag: null, daily: false, header: "Test Vale", complete: false, failed: false,
+      objectives: [{ text: "Parcels delivered: 1/3", done: false }] }],
+  });
+  // No client and no scorecard: nothing to show, said plainly.
+  expect(await (await fetch(`${base}/api/agents/AGENTDOWN/quests`)).json()).toEqual({ source: null, at: null, count: null, quests: [], error: null });
+  expect((await fetch(`${base}/api/agents/NOBODY/quests`)).status).toBe(404);
 });
 
 test("the app's files are served, its routes fall back to index.html, and nothing outside dist", async () => {
