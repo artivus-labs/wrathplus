@@ -242,7 +242,10 @@ realm's `mod-agent-nav`; no extra port, no extra credentials).
   moved on (5 yards, or 30 seconds) it comes back with `stale = true` and `from` (where it
   starts) while a fresh one is asked for, until you are 100 yards from its start (the realm's
   start limit). A request that never reaches the realm (more than four targets waiting, or not
-  sent within 8 seconds) fires `AGENT_PATH_READY(false, why, x, y[, z])` too.
+  sent within 8 seconds) fires `AGENT_PATH_READY(false, why, x, y[, z])` too, as does every
+  request still out when the map changes or you leave the world; the answers held are forgotten
+  then. A target is its `x, y`, whether `z` was given, and `z` within 2.5 yards: two floors of
+  one spot are two targets.
   `AgentNavSource()` says where routes come from (`local`, `realm` or `none`).
 - The realm limits each character: 5 requests a second and 240 a minute, 1500 yards a request
   (the client walks farther goals a leg at a time), 256 corners, 64 circles to avoid. The client

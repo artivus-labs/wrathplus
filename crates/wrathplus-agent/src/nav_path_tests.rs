@@ -2,7 +2,7 @@
 //! on (an agent walks or fights at 7 yd a second; the realm answers in a round trip), and every
 //! request ends in an `AGENT_PATH_READY` naming its target, a dropped one with why.
 
-use super::rig::Rig;
+use super::rig::{Rig, HELLO};
 use super::*;
 
 /// `AgentPath(...)`'s answer: (pending, stale, complete, from's x).
@@ -146,4 +146,137 @@ fn a_flight_picks_its_spot_without_asking_the_realm() {
     assert!(rig.realm(&[]).is_empty());
     let errors = script.errors();
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `AgentPath(...)`'s route length, or nil.
+fn length(rig: &Rig, args: &str) -> Option<f32> {
+    let ask = format!("local r = AgentPath({args}) return r.length");
+    rig.lua.load(ask).eval().unwrap()
+}
+
+fn on_map(rig: &Rig, map: u32) {
+    rig.world.snapshot.lock().unwrap().me.as_mut().unwrap().map = map;
+}
+
+/// A target is its point, whether its height was given, and that height within
+/// [`realm::SAME_HEIGHT`]: two floors of one spot, and the spot without a height, are three
+/// targets, asked and kept apart.
+#[test]
+fn floors_of_one_spot_are_asked_and_kept_apart() {
+    let rig = Rig::in_world();
+    assert_eq!(path(&rig, "150, 260, 31"), PENDING);
+    assert_eq!(path(&rig, "150, 260, 45"), PENDING);
+    assert_eq!(path(&rig, "150, 260"), PENDING);
+    // A yard off the first floor's height is the first floor: it joins that request.
+    assert_eq!(path(&rig, "150, 260, 32"), PENDING);
+    assert_eq!(rig.realm(&[]), ["P 1 - 100.0 200.0 30.0 150.0 260.0 31.0"]);
+    rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,10"]);
+    rig.later(realm::SPACING);
+    assert_eq!(rig.realm(&[]), ["P 2 - 100.0 200.0 30.0 150.0 260.0 45.0"]);
+    rig.realm(&["r 2 1 1 c 1000,2000,300 500,600,150"]);
+    rig.later(realm::SPACING);
+    assert_eq!(rig.realm(&[]), ["P 3 h 100.0 200.0 30.0 150.0 260.0 30.0"]);
+    rig.realm(&["r 3 1 1 c 1000,2000,300 500,600,650"]);
+    assert!(rig.realm(&[]).is_empty());
+    assert_eq!(
+        rig.events(),
+        [
+            "AGENT_PATH_READY [true,true,150.0,260.0,31.0]",
+            "AGENT_PATH_READY [true,true,150.0,260.0,45.0]",
+            "AGENT_PATH_READY [true,true,150.0,260.0]"
+        ]
+    );
+    // Each reads its own route: to z 31, 45 and the floor found at 95.
+    assert_eq!(length(&rig, "150, 260, 31"), Some(78.1));
+    assert_eq!(length(&rig, "150, 260, 32"), Some(78.1));
+    assert_eq!(length(&rig, "150, 260, 45"), Some(79.5));
+    assert_eq!(length(&rig, "150, 260"), Some(101.6));
+}
+
+#[test]
+fn an_answer_for_one_floor_is_not_read_for_another_or_for_the_spot_without_a_height() {
+    let rig = Rig::in_world();
+    assert_eq!(path(&rig, "150, 260"), PENDING);
+    rig.realm(&[]);
+    rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,650"]);
+    assert_eq!(path(&rig, "150, 260"), ROUTE);
+    assert_eq!(path(&rig, "150, 260, 95"), PENDING);
+    rig.later(realm::SPACING);
+    assert_eq!(rig.realm(&[]), ["P 2 - 100.0 200.0 30.0 150.0 260.0 95.0"]);
+    rig.realm(&["r 2 1 1 c 1000,2000,300 500,600,100"]);
+    assert_eq!(path(&rig, "150, 260, 40"), PENDING);
+    assert_eq!(length(&rig, "150, 260, 95"), Some(78.7));
+    assert_eq!(length(&rig, "150, 260"), Some(101.6));
+}
+
+/// The realm answers after the player has gone through a portal to another map: the request
+/// ended with the change, the new map's ask is its own, and the late reply is read by nobody.
+#[test]
+fn a_reply_delayed_past_a_map_change_is_never_read_on_the_new_map() {
+    let rig = Rig::in_world();
+    assert_eq!(path(&rig, "150, 260, 31"), PENDING);
+    assert_eq!(rig.realm(&[]).len(), 1);
+    on_map(&rig, 1);
+    assert!(rig.realm(&[]).is_empty());
+    let ended = "AGENT_PATH_READY [false,\"the map changed before the realm's route arrived\",150.0,260.0,31.0]";
+    assert_eq!(rig.events(), [ended]);
+    rig.later(realm::SPACING);
+    assert_eq!(path(&rig, "150, 260, 31"), PENDING);
+    assert_eq!(rig.realm(&[]), ["P 2 - 100.0 200.0 30.0 150.0 260.0 31.0"]);
+    rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,10"]);
+    assert_eq!(path(&rig, "150, 260, 31"), PENDING);
+    assert_eq!(rig.events(), [ended]);
+    rig.realm(&["r 2 1 1 c 1000,2000,300 500,600,10"]);
+    assert_eq!(path(&rig, "150, 260, 31"), ROUTE);
+}
+
+/// An ask still waiting on the old map ends with the change, even when the new map's ask comes
+/// before the frame's exchange notices: it is never joined, and never sent.
+#[test]
+fn an_old_map_ask_still_waiting_ends_and_is_never_sent() {
+    let rig = Rig::in_world();
+    rig.lua.load("AgentMoveTo(110, 200, 30)").exec().unwrap();
+    assert_eq!(rig.realm(&[]).len(), 1);
+    assert_eq!(path(&rig, "200, 200, 30"), PENDING);
+    on_map(&rig, 1);
+    rig.later(realm::SPACING);
+    assert_eq!(path(&rig, "200, 200, 30"), PENDING);
+    assert_eq!(rig.realm(&[]), ["P 2 - 100.0 200.0 30.0 200.0 200.0 30.0"]);
+    let events = rig.events();
+    assert!(
+        events.contains(&"AGENT_PATH_READY [false,\"the map changed before the realm's route arrived\",200.0,200.0,30.0]".to_string()),
+        "{events:?}"
+    );
+    assert!(events.contains(&"AGENT_WALK_DONE [\"failed\"]".to_string()));
+    // The walk's reply, from the old map: nothing reads it, nothing more is sent.
+    rig.realm(&["r 1 1 1 c 1000,2000,300 100,0,0"]);
+    assert_eq!(rig.status(), "failed");
+    assert!(rig.realm(&[]).is_empty());
+}
+
+/// Leaving the world (a logout, a loading screen) and coming back to the same map: what was held
+/// is forgotten, what was asked ends, and a reply to it is read by nobody.
+#[test]
+fn leaving_and_entering_the_world_again_forgets_what_was_held_and_asked() {
+    let rig = Rig::in_world();
+    assert_eq!(path(&rig, "150, 260, 31"), PENDING);
+    rig.realm(&[]);
+    rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,10"]);
+    assert_eq!(path(&rig, "150, 260, 31"), ROUTE);
+    rig.later(1.0);
+    assert_eq!(path(&rig, "90, 180, 30"), PENDING);
+    assert_eq!(rig.realm(&[]).len(), 1);
+    assert!(pump(&rig.nav, Vec::new(), None).is_empty());
+    assert_eq!(rig.realm(&[]), ["H 1"]);
+    rig.realm(&[HELLO]);
+    rig.realm(&["r 2 1 1 c 1000,2000,300 -100,-200,0"]);
+    assert_eq!(
+        rig.events(),
+        [
+            "AGENT_PATH_READY [true,true,150.0,260.0,31.0]",
+            "AGENT_PATH_READY [false,\"left the world before the realm's route arrived\",90.0,180.0,30.0]"
+        ]
+    );
+    assert_eq!(path(&rig, "150, 260, 31"), PENDING);
+    assert_eq!(path(&rig, "90, 180, 30"), PENDING);
 }

@@ -102,7 +102,11 @@ pub(crate) struct Walk {
 /// One of `AgentPath`'s answers from the realm, kept for the calls that read it.
 struct PathAnswer {
     from: [f32; 3],
+    /// The target as [`realm::same_target`] knows it: the point, and whether its height was given.
     to: [f32; 3],
+    any_height: bool,
+    /// The world it was asked in ([`Remote::generation`]).
+    generation: u32,
     at: f64,
     result: Result<Route, String>,
 }
@@ -116,9 +120,8 @@ pub(crate) struct Mesh {
     avoid: Vec<[f32; 3]>,
     remote: Remote,
     /// `AgentPath`'s answers from the realm, one per target, the last read first
-    /// ([`PATH_ANSWERS`] at most), and the map they are on.
+    /// ([`PATH_ANSWERS`] at most), all from the world the client is in.
     paths: VecDeque<PathAnswer>,
-    paths_map: Option<u32>,
     /// `AgentServices`: the question out and the last answer.
     services: services::State,
     /// The observation contract kept to (`contract`): no realm routes, services or path queries.
@@ -138,6 +141,8 @@ pub(crate) struct Handles {
     started: std::time::Instant,
     /// The world's orders, for the interaction a walk ends in.
     orders: crossbeam_channel::Sender<world::Order>,
+    /// The world's snapshot (set by [`install`]): which map the player is on, for [`pump`].
+    world: Arc<std::sync::OnceLock<world::Handles>>,
 }
 
 #[derive(Resource)]
@@ -160,7 +165,6 @@ pub(crate) fn link(
             avoid: Vec::new(),
             remote: Remote::new(),
             paths: VecDeque::new(),
-            paths_map: None,
             services: services::State::default(),
             contract: None,
         })),
@@ -169,6 +173,7 @@ pub(crate) fn link(
         events,
         started,
         orders,
+        world: Arc::default(),
     };
     (handles.clone(), NavLink(handles))
 }
@@ -259,14 +264,13 @@ enum Held {
 
 impl Mesh {
     /// The answer kept for `to`, made the most recently read; answers past [`PATH_KEEP`] from
-    /// `at`'s are forgotten, all of them on another map.
-    fn held_path(&mut self, map: u32, at: [f32; 3], to: [f32; 3], now: f64) -> Held {
-        if self.paths_map != Some(map) {
-            self.paths.clear();
-            self.paths_map = Some(map);
-        }
-        self.paths.retain(|p| level(p.from, at) <= PATH_KEEP);
-        let Some(i) = self.paths.iter().position(|p| level(p.to, to) < 1.0) else {
+    /// `at`'s are forgotten, and any from another world (cleared on the change by [`pump`]).
+    fn held_path(&mut self, at: [f32; 3], to: [f32; 3], any_height: bool, now: f64) -> Held {
+        let generation = self.remote.generation();
+        self.paths
+            .retain(|p| p.generation == generation && level(p.from, at) <= PATH_KEEP);
+        let same = |p: &PathAnswer| realm::same_target(p.to, p.any_height, to, any_height);
+        let Some(i) = self.paths.iter().position(same) else {
             return Held::None;
         };
         let answer = self.paths.remove(i).expect("found above");
@@ -283,12 +287,19 @@ impl Mesh {
         }
     }
 
-    /// Keep `AgentPath`'s answer for `ask.to`, in place of an older one.
+    /// Keep `AgentPath`'s answer for `ask`'s target, in place of an older one; an answer to an ask
+    /// from another world is not kept.
     fn keep_path(&mut self, ask: &realm::Ask, at: f64, result: Result<Route, String>) {
-        self.paths.retain(|p| level(p.to, ask.to) >= 1.0);
+        if ask.generation != self.remote.generation() {
+            return;
+        }
+        self.paths
+            .retain(|p| !realm::same_target(p.to, p.any_height, ask.to, ask.any_height));
         self.paths.push_front(PathAnswer {
             from: ask.from,
             to: ask.to,
+            any_height: ask.any_height,
+            generation: ask.generation,
             at,
             result,
         });
@@ -373,9 +384,15 @@ fn route_in(
     }
     // `AgentPath` asked before: the answer, fresh, or stale while a fresh one is on its way (a
     // character walking or fighting has moved on by the time the realm answers).
+    // Another map is another world first: nothing asked on the last is joined or read.
+    let was = mesh.remote.generation();
+    mesh.remote.on_map(me.map);
+    if mesh.remote.generation() != was {
+        mesh.paths.clear();
+    }
     let mut held = None;
     if purpose == Purpose::Path {
-        match mesh.held_path(me.map, me.pos, to, now) {
+        match mesh.held_path(me.pos, to, any_height, now) {
             Held::None => {}
             Held::Fresh(result) => return result.map(Plan::Ready),
             Held::Stale {
@@ -401,6 +418,7 @@ fn route_in(
             any_height,
             kinds: Vec::new(),
             radius: None,
+            generation: 0,
         },
         now,
     );

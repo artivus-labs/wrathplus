@@ -14,6 +14,7 @@ fn ask(purpose: Purpose, to: [f32; 3]) -> Ask {
         any_height: false,
         kinds: Vec::new(),
         radius: None,
+        generation: 0,
     }
 }
 
@@ -24,7 +25,7 @@ fn walk(ticket: u32) -> Purpose {
 /// In the world, with the realm's answer to the probe in.
 fn available() -> Remote {
     let mut remote = Remote::new();
-    assert!(remote.world(true, 0.0).is_empty());
+    assert!(remote.world(true, Some(0), 0.0).is_empty());
     assert_eq!(std::mem::take(&mut remote.outbox), ["H 1"]);
     assert!(remote.receive(HELLO, 0.1).is_empty());
     assert!(matches!(remote.realm, Realm::Available(l) if l.max_distance == 1500.0));
@@ -57,7 +58,7 @@ fn local_mmaps_come_first_then_a_realm_that_answers() {
 #[test]
 fn a_realm_without_the_module_is_known_by_the_echo_and_says_both_ways_to_a_navmesh() {
     let mut remote = Remote::new();
-    remote.world(true, 0.0);
+    remote.world(true, Some(0), 0.0);
     // Asked before the probe is answered: it waits.
     remote.ask(ask(walk(1), [150.0, 200.0, 30.0]), 0.5);
     assert_eq!(remote.outbox, ["H 1"]);
@@ -81,7 +82,7 @@ fn a_realm_without_the_module_is_known_by_the_echo_and_says_both_ways_to_a_navme
 #[test]
 fn an_unanswered_probe_is_sent_three_times_before_the_realm_counts_as_absent() {
     let mut remote = Remote::new();
-    remote.world(true, 0.0);
+    remote.world(true, Some(0), 0.0);
     remote.ask(ask(Purpose::Path, [150.0, 200.0, 30.0]), 1.0);
     assert!(remote.tick(4.9).is_empty());
     assert!(remote.tick(5.1).is_empty() && remote.tick(10.2).is_empty());
@@ -95,10 +96,10 @@ fn an_unanswered_probe_is_sent_three_times_before_the_realm_counts_as_absent() {
     assert!(matches!(remote.realm, Realm::Available(_)));
     // Out of the world nothing is known, and the next entry asks again.
     remote.outbox.clear();
-    remote.world(false, 20.0);
+    remote.world(false, Some(0), 20.0);
     assert_eq!(remote.realm, Realm::Unknown);
     assert!(remote.no_navmesh(None).contains("once in the world"));
-    remote.world(true, 21.0);
+    remote.world(true, Some(0), 21.0);
     assert_eq!(remote.outbox, ["H 1"]);
 }
 
@@ -107,6 +108,8 @@ fn a_request_goes_out_and_its_route_comes_back_in_parts() {
     let mut remote = available();
     let mut asked = ask(walk(3), [150.0, 260.0, 31.0]);
     asked.avoid = vec![[120.0, 230.0, 23.0]];
+    // Stamped with the world it is asked in.
+    asked.generation = remote.generation();
     remote.ask(asked.clone(), 1.0);
     assert_eq!(
         std::mem::take(&mut remote.outbox),
@@ -213,7 +216,7 @@ fn a_goal_past_the_realm_limit_is_asked_for_a_leg_at_a_time() {
 #[test]
 fn only_the_nearest_circles_are_sent_when_the_realm_takes_fewer() {
     let mut remote = Remote::new();
-    remote.world(true, 0.0);
+    remote.world(true, Some(0), 0.0);
     remote.receive("h 1 1500 256 2 5 240 2000 20", 0.1);
     remote.outbox.clear();
     let mut asked = ask(walk(1), [150.0, 200.0, 30.0]);
@@ -231,7 +234,7 @@ fn leaving_the_world_ends_what_was_asked() {
     let mut remote = available();
     remote.ask(ask(walk(1), [110.0, 200.0, 30.0]), 1.0);
     remote.ask(ask(Purpose::Path, [120.0, 200.0, 30.0]), 1.0);
-    let out = remote.world(false, 2.0);
+    let out = remote.world(false, Some(0), 2.0);
     assert_eq!(out.len(), 2);
     assert!(out
         .iter()
@@ -245,6 +248,7 @@ fn a_services_question_goes_out_and_its_places_come_back_in_order() {
     let mut asked = ask(Purpose::Services, [100.0, 200.0, 30.0]);
     asked.kinds = vec!["repair".into(), "vendor".into()];
     asked.radius = Some(500);
+    asked.generation = remote.generation();
     // A walk asked meanwhile goes first; the question waits its turn.
     remote.ask(ask(walk(1), [110.0, 200.0, 30.0]), 1.0);
     remote.ask(asked.clone(), 1.0);
@@ -277,7 +281,7 @@ fn a_services_question_goes_out_and_its_places_come_back_in_order() {
 #[test]
 fn a_realm_without_the_module_fails_a_waiting_services_question_with_its_own_note() {
     let mut remote = Remote::new();
-    remote.world(true, 0.0);
+    remote.world(true, Some(0), 0.0);
     remote.ask(ask(Purpose::Services, [0.0; 3]), 0.5);
     let out = remote.receive("H 1", 0.6);
     let [Outcome::Failed { note, .. }] = &out[..] else {

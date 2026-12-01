@@ -132,6 +132,8 @@ fn go(
 }
 
 pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua::Result<()> {
+    // The pump follows the player's map from here (one world per client: the first is kept).
+    let _ = nav.world.set(world.clone());
     let g = lua.globals();
     let (n, w) = (nav.clone(), world.clone());
     g.set(
@@ -357,6 +359,10 @@ pub(crate) fn take_lines(
 /// name once known: lines are ours only when we whispered them, and nothing is sent before.
 pub(crate) fn pump(nav: &Handles, lines: Vec<(String, String)>, me: Option<&str>) -> Vec<String> {
     let now = nav.now();
+    let map = nav
+        .world
+        .get()
+        .and_then(|w| w.snapshot.lock().ok().and_then(|s| s.me.map(|m| m.map)));
     let Ok(mut mesh) = nav.mesh.lock() else {
         return Vec::new();
     };
@@ -364,8 +370,13 @@ pub(crate) fn pump(nav: &Handles, lines: Vec<(String, String)>, me: Option<&str>
     if mesh.contract.is_some() {
         return Vec::new();
     }
+    let was = mesh.remote.generation();
+    let mut outcomes = mesh.remote.world(me.is_some(), map, now);
+    // Another world (a map change, leaving or entering): what was held for `AgentPath` is gone.
+    if mesh.remote.generation() != was {
+        mesh.paths.clear();
+    }
     let remote = &mut mesh.remote;
-    let mut outcomes = remote.world(me.is_some(), now);
     for (line, sender) in lines {
         if me.is_some_and(|me| me.eq_ignore_ascii_case(&sender)) {
             outcomes.extend(remote.receive(&line, now));

@@ -29,8 +29,19 @@ pub(crate) const QUEUE_TIMEOUT: f64 = REPLY_TIMEOUT;
 pub(crate) const PATHS_WAITING: usize = 4;
 /// An ask waiting this long goes before newer walks: the oldest first.
 const OVERDUE: f64 = 1.0;
-/// Within this many yards two asks are for the same target.
-const SAME_TARGET: f32 = 1.0;
+/// Within this many yards (on the ground) two `AgentPath` targets are the same point.
+const SAME_POINT: f32 = 1.0;
+/// Within this many yards two explicit target heights are the same floor: under half a storey
+/// (a building's floors stand 4-6 yd apart), while the z a caller gives for one spot varies by
+/// tenths (`AgentNearby`'s z, the ground under a remembered point).
+pub(crate) const SAME_HEIGHT: f32 = 2.5;
+
+/// The one identity of an `AgentPath` target, for joining asks and for keeping answers: the
+/// point on the ground, whether its height was given (without one the floor is searched for, see
+/// `nav::heights`), and that height when it was.
+pub(crate) fn same_target(a: [f32; 3], a_any: bool, b: [f32; 3], b_any: bool) -> bool {
+    level(a, b) < SAME_POINT && a_any == b_any && (a_any || (a[2] - b[2]).abs() < SAME_HEIGHT)
+}
 /// Why services cannot be asked of this realm.
 pub(crate) const NO_SERVICES: &str =
     "this realm does not say where services are (it has no mod-agent-nav)";
@@ -91,6 +102,8 @@ pub(crate) struct Ask {
     /// For [`Purpose::Services`]: the kinds asked for (empty: all) and the radius (none: the realm's).
     pub kinds: Vec<String>,
     pub radius: Option<u32>,
+    /// The world the ask was made in ([`Remote::generation`]), set by [`Remote::ask`].
+    pub generation: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -129,7 +142,7 @@ impl Ask {
     fn same(&self, other: &Ask) -> bool {
         match (self.purpose, other.purpose) {
             (Purpose::Path, Purpose::Path) => {
-                level(self.to, other.to) < SAME_TARGET && self.any_height == other.any_height
+                same_target(self.to, self.any_height, other.to, other.any_height)
             }
             (Purpose::Walk { .. }, Purpose::Walk { .. }) => true,
             (Purpose::Services, Purpose::Services) => self.kinds == other.kinds,
@@ -152,6 +165,10 @@ pub(crate) struct Remote {
     /// Payloads to send, oldest first.
     pub outbox: Vec<String>,
     in_world: bool,
+    /// The map the client is on, and which world this is: entering or leaving the world, or
+    /// another map, begins a new one, and whatever was asked in the last ends then.
+    map: Option<u32>,
+    generation: u32,
     next_id: u16,
     flight: Option<Flight>,
     /// Asks not sent yet, oldest first: one walk, one `AgentPath` per target, one services
@@ -172,6 +189,8 @@ impl Remote {
             realm: Realm::Unknown,
             outbox: Vec::new(),
             in_world: false,
+            map: None,
+            generation: 0,
             next_id: 0,
             flight: None,
             waiting: Vec::new(),
@@ -180,35 +199,65 @@ impl Remote {
         }
     }
 
-    /// Follow the client into and out of the world: entering probes the realm, leaving forgets it
-    /// (the next realm may differ) and whatever was asked.
-    pub(crate) fn world(&mut self, in_world: bool, now: f64) -> Vec<Outcome> {
-        if in_world == self.in_world {
-            return Vec::new();
+    /// Which world asks and answers belong to: a new one on entering or leaving the world, and on
+    /// another map.
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// The player is on `map`: on another map than the asks were made on, a new world begins
+    /// ([`Remote::world`]); what ends is handed out on the next [`Remote::tick`]. Called before an
+    /// ask, so a new map's ask never joins an old map's.
+    pub(crate) fn on_map(&mut self, map: u32) {
+        match self.map {
+            Some(m) if m != map && self.in_world => {
+                self.begin("the map changed before the realm's route arrived");
+                self.map = Some(map);
+            }
+            None if self.in_world => self.map = Some(map),
+            _ => {}
         }
-        self.in_world = in_world;
-        self.outbox.clear();
-        if in_world {
-            self.realm = Realm::Probing {
-                since: now,
-                tries: 1,
-            };
-            self.outbox.push(remote::hello());
-        } else {
-            self.realm = Realm::Unknown;
-        }
+    }
+
+    /// A new world: what was asked in the last ends ([`Outcome::Dropped`] with `note`), and a late
+    /// reply to it matches nothing (the flight is gone, and request ids are never reused soon).
+    fn begin(&mut self, note: &str) {
+        self.generation = self.generation.wrapping_add(1);
         let asked = self.flight.take().map(|f| f.ask);
-        let mut out = std::mem::take(&mut self.dropped);
-        out.extend(
-            asked
-                .into_iter()
-                .chain(std::mem::take(&mut self.waiting).into_iter().map(|w| w.ask))
-                .map(|ask| Outcome::Dropped {
-                    ask,
-                    note: "left the world before the realm's route arrived".into(),
-                }),
-        );
-        out
+        let ended = asked
+            .into_iter()
+            .chain(std::mem::take(&mut self.waiting).into_iter().map(|w| w.ask))
+            .map(|ask| Outcome::Dropped {
+                ask,
+                note: note.into(),
+            });
+        self.dropped.extend(ended);
+        // A request made this frame and not yet whispered belongs to the world just ended.
+        self.outbox.clear();
+    }
+
+    /// Follow the client into and out of the world, and from map to map (`map`: the player's, when
+    /// known). Entering probes the realm, leaving forgets it (the next realm may differ); either,
+    /// or another map ([`Remote::on_map`]), ends whatever was asked.
+    pub(crate) fn world(&mut self, in_world: bool, map: Option<u32>, now: f64) -> Vec<Outcome> {
+        if let (true, Some(map)) = (in_world, map) {
+            self.on_map(map);
+        }
+        if in_world != self.in_world {
+            self.begin("left the world before the realm's route arrived");
+            self.in_world = in_world;
+            self.map = map.filter(|_| in_world);
+            if in_world {
+                self.realm = Realm::Probing {
+                    since: now,
+                    tries: 1,
+                };
+                self.outbox.push(remote::hello());
+            } else {
+                self.realm = Realm::Unknown;
+            }
+        }
+        std::mem::take(&mut self.dropped)
     }
 
     /// Why there is no route, given what is wrong with the local navmesh (`None`: none is set).
@@ -230,7 +279,8 @@ impl Remote {
     /// walk replaces the walk waiting. Past [`PATHS_WAITING`] `AgentPath` asks, the oldest is
     /// dropped, with the reason (services questions for other kinds wait side by side, so
     /// `wp.services`' and `wp.notice`'s portal questions both go out).
-    pub(crate) fn ask(&mut self, ask: Ask, now: f64) {
+    pub(crate) fn ask(&mut self, mut ask: Ask, now: f64) {
+        ask.generation = self.generation;
         let walk = matches!(ask.purpose, Purpose::Walk { .. });
         if !walk && self.flight.as_ref().is_some_and(|f| f.ask.same(&ask)) {
             return;
