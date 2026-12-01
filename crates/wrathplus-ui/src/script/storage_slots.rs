@@ -1,7 +1,22 @@
 //! Inventory live IDs (descriptor slot + 1), matching the app's storage geometry.
 //! Stock BankFrame.lua:111,142,188,193 uses 28 vault slots and seven bags.
-use super::Model;
+use super::{binding_abi, Model};
+use mlua::{Lua, Value};
 use std::ops::RangeInclusive;
+
+/// `0x5e7cf0`, the head of the `GetInventoryItem*` verbs: a unit `lua_isstring` refuses raises
+/// `usage`, the slot reads through [`binding_abi::inventory_slot0`], and `None` is a slot
+/// `0x5e7c00` refuses, where every caller pushes nothing. `Some` carries the live id (slot + 1).
+pub(super) fn inventory_args(
+    lua: &Lua,
+    (unit, slot): (Value, Value),
+    usage: &'static str,
+) -> mlua::Result<Option<(String, usize)>> {
+    let token = binding_abi::string_arg(lua, unit, usage)?;
+    let slot0 = binding_abi::inventory_slot0(lua, slot)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    Ok((model.inventory_slot_reader_accepts(slot0)).then(|| (token, (slot0 + 1) as usize)))
+}
 
 impl Model {
     pub(super) fn bank_inventory_slots(&self) -> RangeInclusive<usize> {

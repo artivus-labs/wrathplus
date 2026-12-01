@@ -10,6 +10,7 @@
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi::flag;
+use super::storage_slots::inventory_args;
 use super::wrath_item_count::get_item_count;
 pub(crate) use super::wrath_item_count::item_count;
 use super::wrath_spell_range as range;
@@ -329,16 +330,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // `0x707dc0`), (0, 0, 0) natively, reads its cooldown.
     g.set(
         "GetInventoryItemCooldown",
-        lua.create_function(|lua, (unit, slot): (Value, Value)| {
+        lua.create_function(|lua, args: (Value, Value)| {
             let usage = "Usage: GetInventoryItemCooldown(unit, slot)";
-            let token = super::binding_abi::string_arg(lua, unit, usage)?;
-            let slot0 = super::binding_abi::inventory_slot0(lua, slot)?;
-            let model = lua.app_data_ref::<Model>().expect("model app_data");
-            if !model.inventory_slot_reader_accepts(slot0) {
+            let Some((token, slot)) = inventory_args(lua, args, usage)? else {
                 return Ok(MultiValue::new());
-            }
-            let worn = usize::try_from(slot0 + 1).ok().filter(|&i| i > 0);
-            let item = worn.and_then(|i| model.inv_slot(&token, i));
+            };
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let item = (slot > 0).then(|| model.inv_slot(&token, slot)).flatten();
             let state = lua.app_data_ref::<SpellUse>().expect("spell use app_data");
             Ok(cooldown_values(lua, &state, item.map_or(0, |v| v.item_id)))
         })?,
