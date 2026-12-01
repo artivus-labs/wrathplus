@@ -1,11 +1,57 @@
 // The agent console's server (`bun run agent dashboard`, http://127.0.0.1:17900): the Solid app
 // built in agents/console, and the API it reads. One server for every agent: it reads the shared
 // registry (`manager.ts`), asks each client's control port for `/status` and proxies its
-// `/screenshot` stream, so a control-port token never reaches the browser.
+// `/screenshot` stream, so a control-port token never reaches the browser. Agents are the
+// launcher's (the registry) and attached clients (`agent-config.ts`); changes go through
+// `console-api.ts`, which needs the console token this server writes into the page.
 
+import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
 import { extname, join, normalize, sep } from "node:path";
+import { type LogSource, logSourceOf } from "../../console/server/log-source.ts";
+import { type Attached, effectiveSettings, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig } from "./agent-config.ts";
+import { mutate } from "./console-api.ts";
 import { agentDir, loadAgents, type ManagedAgent, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
+
+/** An agent the console shows: a launcher agent, or an attached client (its id as `account`), and
+ *  where its harness logs are (`logs` in its agent.json or its attached entry; log-source.ts). */
+export type Target = ManagedAgent & { attached?: Attached; logs: LogSource | null };
+
+/** Every agent: the launcher's, then the attached clients. */
+export function targets(home: string): Target[] {
+  const managed = loadAgents(home).map((a) => ({ ...a, logs: logSourceOf(readConfig(home, a.account)?.logs) }));
+  const attached = loadAttached(home).map((a) => ({ name: a.name, account: a.id, port: Number(new URL(a.url).port), attached: a, logs: logSourceOf(a.logs) }));
+  return [...managed, ...attached];
+}
+
+/** Is anything listening on a local port? `closed` only for a refused connection; a timeout or
+ *  any other error is `unknown`. */
+export function portState(port: number, timeoutMs = 1500): Promise<"closed" | "open" | "unknown"> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    const done = (state: "closed" | "open" | "unknown") => { clearTimeout(timer); socket.destroy(); resolve(state); };
+    const timer = setTimeout(() => done("unknown"), timeoutMs);
+    socket.once("connect", () => done("open"));
+    socket.once("error", (e: NodeJS.ErrnoException) => done(e.code === "ECONNREFUSED" ? "closed" : "unknown"));
+  });
+}
+
+/** Why a launcher agent may still be running, or null when it is confirmed stopped: a live
+ *  harness process (running.json), or anything but a refused connection on its control port. */
+export async function stillRunning(home: string, agent: ManagedAgent): Promise<string | null> {
+  const harness = runningOf(home, agent);
+  if (harness) return `its harness is running (process ${harness.pid}); stop it first.`;
+  const port = await portState(agent.port);
+  if (port === "open") return `something is listening on its control port ${agent.port}; stop its client first.`;
+  if (port === "unknown") return `its control port ${agent.port} could not be checked; try again once its client is stopped.`;
+  return null;
+}
+
+/** The control-port token: the launcher's private file, or the file an attached client named. */
+export function tokenFor(home: string, target: Target): string {
+  return target.attached ? readFileSync(target.attached.tokenFile, "utf8").trim() : tokenOf(home, target);
+}
 
 /** The console app's folder: agents/console beside this package. */
 export const CONSOLE_DIR = join(import.meta.dir, "..", "..", "console");
@@ -70,23 +116,40 @@ export function lastSaid(notes: string): { at: string; text: string } | null {
 }
 
 /** One agent as the console lists it (agents/console/src/lib/types.ts, `AgentSummary`). */
-export function summary(agent: ManagedAgent, read: Probe, last: { status: Status; at: number } | undefined, home: string) {
-  const running = runningOf(home, agent);
+export function summary(agent: Target, read: Probe, last: { status: Status; at: number } | undefined, home: string, runs: RunConfig[] = []) {
+  const attached = agent.attached;
+  const running = attached ? null : runningOf(home, agent);
+  const config = attached ? null : readConfig(home, agent.account);
+  // What the console edits (agent.json's harness), and what it launches with (run template,
+  // agent.json, defaults: `effectiveSettings`, as the launcher resolves them).
+  const settings = config?.harness ? { kind: config.harness.kind, model: config.harness.model ?? null, goal: config.harness.goal ?? null } : null;
+  const effective = attached ? null : effectiveSettings(home, agent.account, {}, process.env, runs);
+  const run = effective?.run ?? null;
   return {
     id: agent.account,
+    source: attached ? ("attached" as const) : ("launcher" as const),
     name: agent.name,
-    account: agent.account,
+    account: attached ? null : agent.account,
     port: agent.port,
-    group: null,
+    url: attached?.url ?? urlOf(agent),
+    group: run ? run.label : (config?.group?.label ?? null),
+    run,
+    settings,
+    effective,
+    logs: agent.logs,
+    folder: attached ? null : agentDir(home, agent.account),
+    attached: attached ? { tokenFile: attached.tokenFile } : null,
     harness: running
       ? { kind: "example" as const, model: running.model, goal: running.goal, started: running.started }
-      : { kind: "none" as const, model: null, goal: null, started: null },
+      : effective
+        ? { kind: effective.kind, model: effective.model, goal: effective.goal, started: null }
+        : { kind: agent.logs?.kind ?? ("none" as const), model: null, goal: null, started: null },
     badge: badgeOf(read),
     seen: last ? new Date(last.at).toISOString() : null,
     status: read.ok ? read.status : (last?.status ?? null),
     // What the harness measured (XP/h, deaths, quests, spend) comes with its log adapter.
     session: { xpPerHour: null, deaths: null, quests: null, cost: null },
-    last: lastSaid(join(agentDir(home, agent.account), "notes")),
+    last: attached ? null : lastSaid(join(agentDir(home, agent.account), "notes")),
   };
 }
 
@@ -124,31 +187,47 @@ export function ensureBuilt(consoleDir = CONSOLE_DIR): void {
   if (build.exitCode !== 0) throw new Error("Building the console app failed (see above).");
 }
 
-export interface DashboardOptions { home?: string; dist?: string }
+export interface DashboardOptions {
+  home?: string;
+  dist?: string;
+  /** Replaces the `wrathplus-manager` binary for agent changes (tests). */
+  manager?: string[];
+}
+
+/** The app's page with the console token in it, which mutating routes require. */
+export function pageWithToken(html: string, token: string): string {
+  return html.replace("</head>", `<meta name="console-token" content="${token}">\n</head>`);
+}
 
 export function serveDashboard(port: number, options: DashboardOptions = {}) {
   const home = options.home ?? stateHome();
   const dist = options.dist ?? join(CONSOLE_DIR, "dist");
   // The last good `/status` per account, so a client that stops answering keeps its last state.
   const lastGood = new Map<string, { status: Status; at: number }>();
+  // Per server start; only the console's own page carries it (see `console-api.ts`).
+  const consoleToken = randomBytes(24).toString("hex");
 
-  async function read(agent: ManagedAgent) {
+  async function check(agent: Target): Promise<Probe> {
     let token: string;
     try {
-      token = tokenOf(home, agent);
+      token = tokenFor(home, agent);
     } catch {
-      return summary(agent, { ok: false, why: "refused" }, lastGood.get(agent.account), home);
+      return { ok: false, why: "refused" };
     }
     const result = await probe(agent, token);
     if (result.ok) lastGood.set(agent.account, { status: result.status, at: Date.now() });
-    return summary(agent, result, lastGood.get(agent.account), home);
+    return result;
   }
 
-  async function frame(agent: ManagedAgent, scale: string | null): Promise<Response> {
+  async function read(agent: Target, runs = loadRuns(home)) {
+    return summary(agent, await check(agent), lastGood.get(agent.account), home, runs);
+  }
+
+  async function frame(agent: Target, scale: string | null): Promise<Response> {
     const s = Math.min(1, Math.max(0.1, Number(scale) || 0.5));
     try {
       const response = await fetch(`${urlOf(agent)}/screenshot?format=jpeg&quality=85&scale=${s}`, {
-        headers: { Authorization: `Bearer ${tokenOf(home, agent)}` },
+        headers: { Authorization: `Bearer ${tokenFor(home, agent)}` },
         signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok) return new Response(null, { status: 502 });
@@ -164,21 +243,42 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
   return Bun.serve({
     port,
     hostname: "127.0.0.1",
-    async fetch(request) {
+    error() {
+      return Response.json({ error: "The console server failed; see its terminal." }, { status: 500 });
+    },
+    async fetch(request, server) {
       const url = new URL(request.url);
       const path = url.pathname;
-      if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
-      if (path === "/api/agents") return Response.json(await Promise.all(loadAgents(home).map(read)));
+      // A page elsewhere that rebinds its own name to 127.0.0.1 is still not this console.
+      const host = request.headers.get("Host");
+      if (host !== `127.0.0.1:${server.port}` && host !== `localhost:${server.port}`) return new Response("Wrong host", { status: 421 });
+      if (request.method !== "GET") {
+        const running = async (account: string) => {
+          const agent = loadAgents(home).find((a) => a.account === account);
+          return agent ? stillRunning(home, agent) : "it is not in the registry.";
+        };
+        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running });
+        return done ?? new Response("Method not allowed", { status: 405 });
+      }
+      if (path === "/api/harnesses") return Response.json(HARNESSES);
+      if (path === "/api/agents") {
+        const runs = loadRuns(home);
+        return Response.json(await Promise.all(targets(home).map((a) => read(a, runs))));
+      }
       const match = path.match(/^\/api\/agents\/([^/]+)(\/frame)?$/);
       if (match) {
         const account = decodeURIComponent(match[1]!);
-        const agent = loadAgents(home).find((a) => a.account === account);
+        const agent = targets(home).find((a) => a.account === account);
         if (!agent) return Response.json({ error: "no such agent" }, { status: 404 });
         return match[2] ? frame(agent, url.searchParams.get("scale")) : Response.json(await read(agent));
       }
       if (path.startsWith("/api/")) return Response.json({ error: "not found" }, { status: 404 });
       const found = staticFile(dist, path);
       if (!found) return new Response("Not found", { status: 404 });
+      if (found.file === join(dist, "index.html")) {
+        const page = pageWithToken(readFileSync(found.file, "utf8"), consoleToken);
+        return new Response(page, { headers: { "Content-Type": found.type, "Cache-Control": "no-store" } });
+      }
       return new Response(Bun.file(found.file), { headers: { "Content-Type": found.type } });
     },
   });

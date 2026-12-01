@@ -39,6 +39,15 @@ columns, sorting and totals are already in place for them.
     `/status` body verbatim.
   - `GET /api/agents/:account`: one agent.
   - `GET /api/agents/:account/frame?scale=0.5`: one JPEG frame, with the client's `X-Agent-Frame`.
+  - `GET /api/harnesses`: the harnesses and their models, for the New/Edit drawer.
+  - Changes (`agents/example/src/console-api.ts`): `POST /api/agents` (the launcher's
+    `wrathplus-manager agents add`, then the agent's `agent.json`), `PUT /api/agents/:account`
+    (its `agent.json`), `DELETE /api/agents/:account` (`agents remove`, `deleteFiles` opt-in;
+    refused while its client answers); `POST`/`PUT`/`DELETE /api/attached[/:id]` for clients started
+    elsewhere. They need the console token the server writes into the page, the console's own
+    `Origin` and a JSON body; see DESIGN.md 4.1. The launcher binary is `WRATHPLUS_MANAGER`, else
+    a release or debug build in the Manager's target folder
+    (`cargo build --release -p wrathplus-manager`).
   - Everything else is the built app, with its routes falling back to `index.html`.
 - `src/lib/fleet.ts` holds the sorting, filtering, grouping and totals (unit-tested); the table
   (`src/components/FleetTable.tsx`) and the cards only draw what it returns.
@@ -48,6 +57,8 @@ columns, sorting and totals are already in place for them.
   Inter for the interface, JetBrains Mono for code and times, all bundled (OFL), so the console
   works offline.
 
-Next, each its own PR: agent configs and create/edit/remove (through `wrathplus-manager`),
-attached agents and eval runs as groups, the harness log adapters (planner log, XP/h, spend), the
+Agents are config-first: `agent.json` beside each agent's secrets, `console/attached.json` for
+attached clients and `runs/<run>.json` for eval runs, all under the state home (DESIGN.md 4.3).
+
+Next, each its own PR: Start/Stop and run editing, the harness log adapters (planner log, XP/h, spend), the
 read-only control-port routes and maps, then scores.

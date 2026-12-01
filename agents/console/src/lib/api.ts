@@ -1,4 +1,4 @@
-import type { AgentSummary } from "./types";
+import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessSettings } from "./types";
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -6,9 +6,34 @@ async function get<T>(path: string): Promise<T> {
   return r.json() as Promise<T>;
 }
 
+/** The console token the server wrote into this page: changes are refused without it. */
+const consoleToken = () => document.querySelector<HTMLMetaElement>('meta[name="console-token"]')?.content ?? "";
+
+/** A change: JSON with the console token; the server's own error message on failure. */
+async function send<T>(method: "POST" | "PUT" | "DELETE", path: string, body: unknown): Promise<T> {
+  const r = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json", "X-Console-Token": consoleToken() },
+    body: JSON.stringify(body),
+  });
+  const answer = (await r.json().catch(() => ({}))) as { error?: string };
+  if (!r.ok) throw new Error(answer.error ?? `${r.status} ${path}`);
+  return answer as T;
+}
+
+const at = (id: string) => encodeURIComponent(id);
+
 export const api = {
   agents: () => get<AgentSummary[]>("/api/agents"),
-  agent: (id: string) => get<AgentSummary>(`/api/agents/${encodeURIComponent(id)}`),
+  agent: (id: string) => get<AgentSummary>(`/api/agents/${at(id)}`),
+  harnesses: () => get<Harness[]>("/api/harnesses"),
   /** A frame from the agent's client, through the console server (which holds the token). */
-  frame: (id: string, scale: number) => `/api/agents/${encodeURIComponent(id)}/frame?scale=${scale}`,
+  frame: (id: string, scale: number) => `/api/agents/${at(id)}/frame?scale=${scale}`,
+  /** A launcher agent: the server runs `wrathplus-manager agents add`, then writes its agent.json. */
+  create: (input: AgentInput) => send<{ id: string }>("POST", "/api/agents", input),
+  update: (id: string, harness: HarnessSettings) => send<{ id: string }>("PUT", `/api/agents/${at(id)}`, { harness }),
+  remove: (id: string, deleteFiles: boolean) => send<unknown>("DELETE", `/api/agents/${at(id)}`, { deleteFiles }),
+  attach: (input: AttachInput) => send<{ id: string }>("POST", "/api/attached", input),
+  reattach: (id: string, input: AttachInput) => send<{ id: string }>("PUT", `/api/attached/${at(id)}`, input),
+  detach: (id: string) => send<unknown>("DELETE", `/api/attached/${at(id)}`, {}),
 };

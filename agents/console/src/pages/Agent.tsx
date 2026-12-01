@@ -1,12 +1,16 @@
-import { A, useParams } from "@solidjs/router";
-import { createResource, createSignal, onCleanup, Show } from "solid-js";
+import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
+import { createResource, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { AgentForm, AttachForm, ConfirmRemove } from "../components/AgentForm";
 import { Meter, powerKind, Sigil, StateBadge } from "../components/Bits";
 import { Icon } from "../components/Icon";
 import { api } from "../lib/api";
+import { LOG_LABELS } from "../../server/log-source";
 import { ago, compact, duration, HARNESS, model, race } from "../lib/format";
 import type { AgentSummary } from "../lib/types";
 
 const REFRESH_MS = 1000;
+type Tab = "overview" | "settings";
+const TABS: [Tab, string, string][] = [["overview", "Overview", "eye"], ["settings", "Settings", "edit"]];
 
 export default function Agent() {
   const params = useParams();
@@ -14,26 +18,46 @@ export default function Agent() {
   const [now, setNow] = createSignal(Date.now());
   const tick = setInterval(() => { setNow(Date.now()); refetch(); }, REFRESH_MS);
   onCleanup(() => clearInterval(tick));
+  const [harnesses] = createResource(api.harnesses);
+  const [search, setSearch] = useSearchParams();
+  const tab = (): Tab => (search.tab === "settings" ? "settings" : "overview");
+  const [editing, setEditing] = createSignal(false);
+  const [removing, setRemoving] = createSignal(false);
+  const navigate = useNavigate();
 
   return (
     <div class="page detail">
       <nav class="crumbs"><A href="/"><Icon name="back" size={14} />Agents</A><span class="dim">/</span><span>{agent.latest?.name ?? params.id}</span></nav>
       <Show when={agent.error && !agent.latest}><div class="banner err">No agent called “{params.id}”. <A href="/">Back to all agents</A></div></Show>
-      <Show when={agent.latest}>{(a) => <Detail a={a()} now={now()} />}</Show>
+      <Show when={agent.latest}>{(a) => (
+        <>
+          <Detail a={a()} now={now()} tab={tab()} onTab={(t) => setSearch({ tab: t === "overview" ? undefined : t })}
+            onEdit={() => setEditing(true)} onRemove={() => setRemoving(true)} />
+          <Show when={editing()}>
+            <Show when={a().source === "attached"} fallback={
+              <AgentForm agent={a()} harnesses={harnesses() ?? []} onClose={() => setEditing(false)} onDone={() => { setEditing(false); refetch(); }} />
+            }>
+              <AttachForm agent={a()} harnesses={harnesses() ?? []} onClose={() => setEditing(false)} onDone={() => { setEditing(false); refetch(); }} />
+            </Show>
+          </Show>
+          <Show when={removing()}><ConfirmRemove agent={a()} onClose={() => setRemoving(false)} onDone={() => navigate("/")} /></Show>
+        </>
+      )}</Show>
     </div>
   );
 }
 
-function Detail(p: { a: AgentSummary; now: number }) {
+function Detail(p: { a: AgentSummary; now: number; tab: Tab; onTab: (t: Tab) => void; onEdit: () => void; onRemove: () => void }) {
   const pl = () => p.a.status?.player ?? null;
   const dim = () => p.a.badge === "offline" || p.a.badge === "stale";
   return (
     <>
       <Show when={p.a.badge === "stale"}>
-        <div class="banner stale"><Icon name="clock" />The client is up but has not answered for {ago(p.a.seen, p.now).replace(" ago", "")}. Below is its last known state.</div>
+        <div class="banner stale"><Icon name="clock" /><Show when={p.a.seen} fallback={<>The client's port is up but it has not answered the console.</>}>The client is up but has not answered for {ago(p.a.seen, p.now).replace(" ago", "")}. Below is its last known state.</Show></div>
       </Show>
       <Show when={p.a.badge === "offline"}>
-        <div class="banner off"><Icon name="unplug" />No client is answering for this agent{p.a.seen ? `; last seen ${ago(p.a.seen, p.now)}` : ""}. Start it with <code>bun run agent run {p.a.name}</code> or from the launcher.</div>
+        <div class="banner off"><Icon name="unplug" />No client is answering for this agent{p.a.seen ? `; last seen ${ago(p.a.seen, p.now)}` : ""}.
+          <Show when={p.a.source === "launcher"} fallback={<> Start it where it was started; the console only watches it.</>}> Start it with <code>bun run agent run {p.a.name}</code> or from the launcher.</Show></div>
       </Show>
 
       <header class="hero">
@@ -48,11 +72,17 @@ function Detail(p: { a: AgentSummary; now: number }) {
             </Show>
           </p>
           <p class="meta">
-            <span>Agent <b>{p.a.name}</b> · <code>{p.a.account}</code> · port <code>{p.a.port}</code></span>
+            <Show when={p.a.account} fallback={<span>Attached client <b>{p.a.name}</b> · <code>{p.a.url}</code></span>}>
+              <span>Agent <b>{p.a.name}</b> · <code>{p.a.account}</code> · port <code>{p.a.port}</code></span>
+            </Show>
+            <Show when={p.a.run}><span class="sep" /><span>Run <b>{p.a.run!.label}</b></span></Show>
             <span class="sep" />
             <span>{HARNESS[p.a.harness.kind]}{p.a.harness.model ? ` · ${model(p.a.harness.model)}` : ""}</span>
             <Show when={p.a.harness.started}><span class="sep" /><span>up {duration(p.a.harness.started, p.now)}</span></Show>
           </p>
+        </div>
+        <div class="hero-actions">
+          <button class="btn ghost" onClick={p.onEdit}><Icon name="edit" size={15} />Edit</button>
         </div>
       </header>
 
@@ -69,6 +99,23 @@ function Detail(p: { a: AgentSummary; now: number }) {
         <div class="tile"><span class="tile-k">Spend</span><span class="tile-v num">{p.a.session.cost == null ? "–" : `$${p.a.session.cost.toFixed(2)}`}</span><span class="tile-s">{p.a.seen ? `answered ${ago(p.a.seen, p.now)}` : "never answered"}</span></div>
       </section>
 
+      <nav class="tabs" role="tablist">
+        <For each={TABS}>{([k, label, icon]) => (
+          <button role="tab" aria-selected={p.tab === k} classList={{ on: p.tab === k }} onClick={() => p.onTab(k)}><Icon name={icon} size={15} />{label}</button>
+        )}</For>
+      </nav>
+
+      <Switch>
+        <Match when={p.tab === "settings"}><Settings a={p.a} onEdit={p.onEdit} onRemove={p.onRemove} /></Match>
+        <Match when={p.tab === "overview"}><Overview a={p.a} now={p.now} /></Match>
+      </Switch>
+    </>
+  );
+}
+
+function Overview(p: { a: AgentSummary; now: number }) {
+  return (
+    <>
       <div class="ov">
         <div class="ov-main"><Frame a={p.a} /></div>
         <div class="ov-side">
@@ -82,6 +129,54 @@ function Detail(p: { a: AgentSummary; now: number }) {
         </div>
       </div>
     </>
+  );
+}
+
+const FROM: Record<string, string> = { run: "from the run", agent: "", flag: "", default: "harness default" };
+function From(p: { from?: string }) {
+  return <Show when={p.from && FROM[p.from]}><span class="dim small"> · {FROM[p.from!]}</span></Show>;
+}
+
+/** The agent's settings as it launches with them (run template, agent.json, defaults: the same
+ *  resolver the launcher uses), or the attached record; and Remove. */
+function Settings(p: { a: AgentSummary; onEdit: () => void; onRemove: () => void }) {
+  const s = () => p.a.effective;
+  const logs = () => (p.a.logs ? Object.entries(p.a.logs.paths) as [keyof typeof LOG_LABELS, string][] : []);
+  const attached = () => p.a.source === "attached";
+  return (
+    <div class="two">
+      <section class="panel">
+        <header class="panel-head"><h2>{attached() ? "Attached client" : "Agent"}</h2><button class="btn small ghost" onClick={p.onEdit}><Icon name="edit" size={14} />Edit</button></header>
+        <dl class="facts">
+          <dt>Name</dt><dd>{p.a.name}</dd>
+          <Show when={!attached()} fallback={
+            <>
+              <dt>Control port</dt><dd><code>{p.a.url}</code> · token read server-side</dd>
+              <dt>Token file</dt><dd><code>{p.a.attached!.tokenFile}</code></dd>
+              <dt>Harness</dt><dd>{HARNESS[p.a.logs?.kind ?? "none"]}</dd>
+            </>
+          }>
+            <dt>Account</dt><dd><code>{p.a.account}</code> on WrathPlus Local</dd>
+            <dt>Control port</dt><dd><code>127.0.0.1:{p.a.port}</code> · token kept server-side</dd>
+            <Show when={p.a.run}><dt>Run</dt><dd>{p.a.run!.label} · <code>runs/{p.a.run!.id}.json</code></dd></Show>
+            <dt>Harness</dt><dd>{HARNESS[s()?.kind ?? "none"]}<From from={s()?.from.kind} /></dd>
+            <dt>Model</dt><dd>{s()?.model ?? "–"}<Show when={s()?.model}><From from={s()?.from.model} /></Show></dd>
+            <dt>Goal</dt><dd>{s()?.goal || "–"}<Show when={s()?.goal}><From from={s()?.from.goal} /></Show></dd>
+            <dt>Folder</dt><dd><code>{p.a.folder}</code></dd>
+          </Show>
+          <For each={logs()}>{([f, path]) => <><dt>{LOG_LABELS[f]}</dt><dd><code>{path}</code></dd></>}</For>
+          <dt>Contract</dt><dd>{p.a.status?.contract ?? "none"}</dd>
+          <dt>Navigation</dt><dd>{p.a.status?.nav?.source ?? "–"}</dd>
+        </dl>
+      </section>
+      <section class="panel danger-zone">
+        <header class="panel-head"><h2>{attached() ? "Forget" : "Remove"}</h2></header>
+        <p class="dim">{attached()
+          ? "Stops showing this client in the console. The client, its token file and its logs are not touched."
+          : "Takes the agent out of the console and the launcher. You choose whether its notes and logs go too."}</p>
+        <button class="btn danger" onClick={p.onRemove}><Icon name="trash" size={14} />{attached() ? "Forget client…" : "Remove agent…"}</button>
+      </section>
+    </div>
   );
 }
 

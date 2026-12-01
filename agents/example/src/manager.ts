@@ -1,6 +1,7 @@
 // The agents the Manager (the launcher) knows, and their clients: the same registry and private
 // files its Agents page uses (`crates/wrathplus-manager/src/agents.rs`), so an agent made there
-// runs here, and one running here shows there.
+// runs here, and one running here shows there. Accounts are made and agents removed only by the
+// launcher's CLI (`wrathplus-manager agents`, below); this file never writes the registry.
 //
 //   <state home>/agents/agents.json          [{ name, account, port }]
 //   <state home>/agents/<ACCOUNT>/password    the realm account's password (0600)
@@ -9,9 +10,10 @@
 //   <state home>/agents/<ACCOUNT>/notes/      the example agent's memory, to-dos and session logs
 //   <state home>/agents/<ACCOUNT>/client.log  the client's log
 //   <state home>/agents/<ACCOUNT>/running.json  while this example agent drives it
+//   <state home>/agents/<ACCOUNT>/agent.json    its harness settings (`agent-config.ts`)
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { Subprocess } from "bun";
 
 /** The managed realm (`packaging/server/runtime.sh`), as the Manager's agents use it. */
@@ -221,68 +223,61 @@ export function runningOf(home: string, agent: ManagedAgent): Running | null {
   }
 }
 
-const SOAP_URL = "http://127.0.0.1:17878/";
-const SOAP_ADMIN = "WPMANAGER";
-const FIRST_PORT = 17950;
-
-/** `Scout` → `AGENTSCOUT`, as the Manager names agent accounts (`agents::account_for`). */
-export function accountFor(name: string): string {
-  const base = name.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-  if (!base) throw new Error("Give the agent a name with letters or digits.");
-  return `AGENT${base}`.slice(0, 16);
-}
-
-const xml = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-
-/** A command on the managed realm's admin port, as the Manager sends them. */
-export async function adminCommand(home: string, command: string): Promise<string> {
-  const secretPath = join(home, "managed-server", "wrathplus-managed-local", "manager-admin.secret");
-  if (!existsSync(secretPath)) throw new Error("The managed realm has no admin login yet: start it from the Manager's Server page.");
-  const auth = Buffer.from(`${SOAP_ADMIN}:${readFileSync(secretPath, "utf8").trim()}`).toString("base64");
-  const response = await fetch(SOAP_URL, {
-    method: "POST",
-    headers: { Authorization: `Basic ${auth}`, "Content-Type": "text/xml; charset=utf-8" },
-    body: `<?xml version="1.0" encoding="utf-8"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="urn:AC"><SOAP-ENV:Body><ns1:executeCommand><command>${xml(command)}</command></ns1:executeCommand></SOAP-ENV:Body></SOAP-ENV:Envelope>`,
-    signal: AbortSignal.timeout(60_000),
-  }).catch((e) => {
-    throw new Error(`The realm's command port is not answering (${e}); is the server running?`);
-  });
-  const text = await response.text();
-  const fault = /<faultstring>([\s\S]*?)<\/faultstring>/.exec(text)?.[1];
-  if (!response.ok || fault) throw new Error(`Realm command failed: ${(fault ?? text).trim().slice(0, 200)}`);
-  return /<result>([\s\S]*?)<\/result>/.exec(text)?.[1]?.trim() ?? "";
-}
-
-function secretWord(length: number): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  return Array.from(crypto.getRandomValues(new Uint8Array(length)), (b) => alphabet[b % alphabet.length]).join("");
-}
-
-/** Make the realm account and remember the agent, as the Manager's Add does (`agents::create`). */
-export async function createAgent(home: string, name: string): Promise<ManagedAgent> {
-  const agents = loadAgents(home);
-  const account = accountFor(name);
-  if (agents.some((a) => a.account === account)) throw new Error(`An agent already uses the account ${account}.`);
-  const password = secretWord(14);
-  await adminCommand(home, `.account create ${account} ${password}`);
-  // Wrath content needs the expansion flag on the account. The realm creates accounts
-  // asynchronously, so the flag can briefly find no account yet.
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await adminCommand(home, `.account set addon ${account} 2`);
-      break;
-    } catch (error) {
-      if (attempt >= 20 || !String(error).includes("not exist")) throw error;
-      await Bun.sleep(250);
-    }
+/** The launcher's binary, which owns accounts and the registry (`wrathplus-manager agents`):
+ *  WRATHPLUS_MANAGER, else a release or debug build in the Manager's target folder or the main
+ *  checkout's. */
+export function managerBinary(home: string, env = process.env): string {
+  if (env.WRATHPLUS_MANAGER) return env.WRATHPLUS_MANAGER;
+  const name = process.platform === "win32" ? "wrathplus-manager.exe" : "wrathplus-manager";
+  const targets = [join(dirname(home), "target")];
+  try {
+    targets.unshift(managerConfig(home).target);
+  } catch {
+    // No Manager settings yet: the checkout's own target folder.
   }
-  const dir = agentDir(home, account);
-  mkdirSync(join(dir, "home"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, "password"), password, { mode: 0o600 });
-  writeFileSync(join(dir, "token"), secretWord(32), { mode: 0o600 });
-  let port = FIRST_PORT;
-  while (agents.some((a) => a.port === port)) port++;
-  const agent = { name: name.trim(), account, port };
-  writeFileSync(join(home, "agents", "agents.json"), JSON.stringify([...agents, agent], null, 2));
-  return agent;
+  const found = targets
+    .flatMap((t) => [join(t, "release", name), join(t, "debug", name)])
+    .find((path) => existsSync(path) && (statSync(path).mode & 0o111) !== 0);
+  if (!found) throw new Error("No launcher build found: cargo build --release -p wrathplus-manager, or set WRATHPLUS_MANAGER.");
+  return found;
+}
+
+/** `--repo` for the CLI: the checkout whose `wrathplus-config` is this state home. */
+function repoOf(home: string): string {
+  if (basename(home) !== "wrathplus-config") {
+    throw new Error(`The launcher keeps its state in <checkout>/wrathplus-config; ${home} is not one (WRATHPLUS_STATE_HOME).`);
+  }
+  return dirname(home);
+}
+
+/** One `wrathplus-manager agents ...` run: its JSON, or its error as an Error. `command` replaces
+ *  the binary (tests). Passwords and tokens never pass through here: the CLI writes them. */
+export async function managerAgents(home: string, args: string[], command?: string[]): Promise<Record<string, unknown>> {
+  const run = Bun.spawn([...(command ?? [managerBinary(home)]), "agents", ...args, "--repo", repoOf(home)], {
+    env: { ...process.env },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(out) as Record<string, unknown>;
+  } catch {
+    throw new Error(`wrathplus-manager agents ${args[0]} failed (exit ${code}): ${(err || out).trim().slice(0, 300)}`);
+  }
+  if (code !== 0 || typeof body.error === "string") throw new Error(String(body.error ?? `exit ${code}`));
+  return body;
+}
+
+/** Make the realm account, its private files and the registry entry, through the launcher. */
+export async function addAgent(home: string, name: string, port?: number, command?: string[]): Promise<ManagedAgent> {
+  const body = await managerAgents(home, ["add", name, ...(port ? ["--port", String(port)] : [])], command);
+  const made = body.agent as ManagedAgent;
+  return { name: made.name, account: made.account, port: made.port };
+}
+
+/** Forget an agent in the launcher; with `deleteFiles`, its private folder goes too. */
+export async function removeAgent(home: string, account: string, deleteFiles: boolean, command?: string[]): Promise<void> {
+  await managerAgents(home, ["remove", account, ...(deleteFiles ? ["--delete-files"] : [])], command);
 }

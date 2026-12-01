@@ -2,6 +2,7 @@
 //! client, driven by an external AI agent through the client's control port (`--agent-port`).
 //! Accounts are created over the realm's admin command port; passwords and port tokens live in
 //! private files beside the Manager state and never reach a command line.
+pub(crate) mod command;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -65,10 +66,39 @@ pub(crate) fn load(config: &Config) -> Result<Vec<Agent>> {
     }
 }
 
+/// Publish the registry whole: written beside it, then renamed over it, so a reader (the console,
+/// `bun run agent`) sees the old list or the new one, never part of one. Callers hold [`lock`].
 fn save(config: &Config, list: &[Agent]) -> Result<()> {
     std::fs::create_dir_all(root(config)).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(registry(config), bytes).map_err(|e| format!("agents.json: {e}"))
+    let temporary = root(config).join(format!("agents.json.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, registry(config)))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("agents.json: {e}")
+        })
+}
+
+/// The registry's owner for the length of one change: an exclusive OS file lock on
+/// `agents/agents.lock`, held from reading the list through the realm account and the secrets
+/// to publishing it, so concurrent `wrathplus-manager agents` runs and the Manager's own Agents
+/// page take turns and never hand out one port twice or drop each other's agent. The OS releases
+/// it when the holder exits, so a crash leaves no stale lock.
+pub(crate) struct RegistryLock(#[allow(dead_code)] std::fs::File);
+
+pub(crate) fn lock(config: &Config) -> Result<RegistryLock> {
+    std::fs::create_dir_all(root(config)).map_err(|e| e.to_string())?;
+    let path = root(config).join("agents.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("Lock {}: {e}", path.display()))?;
+    Ok(RegistryLock(file))
 }
 
 /// `Scout` → `AGENTSCOUT`: letters and digits only, at most 16, as account names allow.
@@ -122,19 +152,44 @@ fn read_private(path: &Path) -> Result<String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Makes a realm account with the given password (`server::create_account`, or a fake in tests).
+pub(crate) type Realm<'a> = dyn FnMut(&str, &str) -> Result<crate::server::Created> + 'a;
+
 /// Make the account on the realm (the server must be running) and remember the agent.
 /// Blocking: runs off the UI thread.
 pub(crate) fn create(config: &Config, name: &str) -> Result<Agent> {
+    create_with(config, name, None, &mut |account, password| {
+        crate::server::create_account(config, account, password)
+    })
+}
+
+/// [`create`] with a chosen control port (else the lowest free one) and the realm's account
+/// command given, so it can be tested without a realm.
+pub(crate) fn create_with(
+    config: &Config,
+    name: &str,
+    port: Option<u16>,
+    realm: &mut Realm<'_>,
+) -> Result<Agent> {
+    let _lock = lock(config)?;
     let mut list = load(config)?;
     let account = account_for(name)?;
     if list.iter().any(|a| a.account == account) {
         return Err(format!("An agent already uses the account {account}."));
     }
+    let port = match port {
+        Some(port) if port < 1024 => {
+            return Err(format!("Port {port} is reserved; use 1024 or above."))
+        }
+        Some(port) if list.iter().any(|a| a.port == port) => {
+            return Err(format!("Another agent already uses port {port}."))
+        }
+        Some(port) => port,
+        None => next_port(&list),
+    };
     let password = secret(14);
     // A realm account of that name is not this agent's: its password is unknown.
-    if let crate::server::Created::Existing(_) =
-        crate::server::create_account(config, &account, &password)?
-    {
+    if let crate::server::Created::Existing(_) = realm(&account, &password)? {
         return Err(format!("The realm already has an account {account}."));
     }
     let dir = home(config, &account);
@@ -143,7 +198,7 @@ pub(crate) fn create(config: &Config, name: &str) -> Result<Agent> {
     let agent = Agent {
         name: name.trim().to_owned(),
         account,
-        port: next_port(&list),
+        port,
     };
     list.push(agent.clone());
     save(config, &list)?;
@@ -152,10 +207,31 @@ pub(crate) fn create(config: &Config, name: &str) -> Result<Agent> {
 
 /// Forget an agent in the Manager. The realm account and its characters stay.
 pub(crate) fn forget(config: &Config, account: &str) -> Result<Vec<Agent>> {
+    let _lock = lock(config)?;
+    forget_locked(config, account)
+}
+
+fn forget_locked(config: &Config, account: &str) -> Result<Vec<Agent>> {
     let mut list = load(config)?;
     list.retain(|a| a.account != account);
     save(config, &list)?;
     Ok(list)
+}
+
+/// Forget an agent and, if asked, delete its private folder (password, token, client home, notes
+/// and logs). The realm account and its characters stay either way.
+pub(crate) fn remove(config: &Config, account: &str, delete_files: bool) -> Result<()> {
+    // Registry accounts are made by `account_for`; anything else must not name a path.
+    if account.is_empty() || !account.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!("{account:?} is not an agent account"));
+    }
+    let _lock = lock(config)?;
+    forget_locked(config, account)?;
+    let dir = home(config, account);
+    if delete_files && dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// Start the agent's headless client: logged in to the managed realm, control port open.

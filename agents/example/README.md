@@ -131,13 +131,15 @@ port, shared with the Manager's **Agents** page. The managed realm must be runni
 cd agents/mcp && bun install && cd ../example && bun install
 cp ../.env.example ../.env          # optional: your own keys (see above); it may stay empty
 
-bun run agent add Scout             # a realm account (AGENTSCOUT), control port and token
+bun run agent add Scout             # a realm account (AGENTSCOUT), port and token, via wrathplus-manager agents add
 bun run agent run Scout --character Scoutly "Reach level 5 in Northshire."
 bun run agent list                  # every agent, its client and whether a planner drives it
 bun run agent note Scout "text"     # an outside note for a running agent
 bun run agent dashboard             # http://127.0.0.1:17900: the agent console (agents/console)
 ```
 
+- **`add`** runs the launcher's `wrathplus-manager agents add` (build it once: `cargo build --release -p
+  wrathplus-manager`, or set `WRATHPLUS_MANAGER`), which makes the account and keeps its secrets.
 - **`run`** starts the agent's headless client (logged in, `--character` entered; without it the
   planner picks or creates one at character select), waits for it, runs the planner and Jev, and
   stops the client when you stop the agent (Ctrl-C). A client already started from the Manager is

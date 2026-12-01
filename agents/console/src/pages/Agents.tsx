@@ -1,5 +1,7 @@
+import { useNavigate } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show } from "solid-js";
 import { AgentCard } from "../components/AgentCard";
+import { AgentForm, AttachForm } from "../components/AgentForm";
 import { FleetTable, StateCounts } from "../components/FleetTable";
 import { Icon } from "../components/Icon";
 import { api } from "../lib/api";
@@ -25,6 +27,10 @@ const CARD_SORTS: [SortKey, string][] = [["state", "Needs attention first"], ["n
 
 export default function Agents() {
   const [agents, { refetch }] = createResource(api.agents);
+  const [harnesses] = createResource(api.harnesses);
+  const [drawer, setDrawer] = createSignal<"new" | "attach" | null>(null);
+  const navigate = useNavigate();
+  const made = (id: string) => { setDrawer(null); navigate(`/agents/${encodeURIComponent(id)}?tab=settings`); };
   const [now, setNow] = createSignal(Date.now());
   const tick = setInterval(() => setNow(Date.now()), 1000);
   const poll = setInterval(() => refetch(), REFRESH_MS);
@@ -67,6 +73,10 @@ export default function Agents() {
             <div><dt>XP per hour, all</dt><dd class="num">{overall().xp == null ? "–" : compact(overall().xp!)}</dd></div>
             <div><dt>Spend</dt><dd class="num">{overall().spend == null ? "–" : `$${overall().spend!.toFixed(2)}`}</dd></div>
           </dl>
+          <div class="head-actions">
+            <button class="btn ghost" onClick={() => setDrawer("attach")}><Icon name="link" size={15} />Attach</button>
+            <button class="btn primary" onClick={() => setDrawer("new")}><Icon name="plus" size={15} />New agent</button>
+          </div>
         </Show>
       </header>
 
@@ -76,7 +86,11 @@ export default function Agents() {
         <section class="empty">
           <div class="empty-art" aria-hidden="true"><span /><span /><span /></div>
           <h2 class="display">No agents yet</h2>
-          <p>An agent is a realm account with its own headless client. Make one in the launcher's Agents page, or with <code>bun run agent add &lt;name&gt;</code>, and it shows up here.</p>
+          <p>An agent is a realm account with its own headless client, played by a harness and a model you choose. Agents made in the launcher, with <code>bun run agent add</code> or by an eval run show up here too.</p>
+          <div class="empty-actions">
+            <button class="btn primary" onClick={() => setDrawer("new")}><Icon name="plus" size={15} />Create your first agent</button>
+            <button class="btn ghost" onClick={() => setDrawer("attach")}><Icon name="link" size={15} />Attach a running client</button>
+          </div>
         </section>
       </Show>
 
@@ -142,6 +156,9 @@ export default function Agents() {
           </Show>
         </Show>
       </Show>
+
+      <Show when={drawer() === "new"}><AgentForm harnesses={harnesses() ?? []} onClose={() => setDrawer(null)} onDone={made} /></Show>
+      <Show when={drawer() === "attach"}><AttachForm harnesses={harnesses() ?? []} onClose={() => setDrawer(null)} onDone={made} /></Show>
     </div>
   );
 }
