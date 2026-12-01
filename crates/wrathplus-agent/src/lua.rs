@@ -51,6 +51,22 @@ pub(crate) fn run(script: &UiScript, code: &str, budget: u64) -> Value {
     }
 }
 
+/// [`run`] for the port's own reads (`/quests`): no `print` capture and no `Agent.port_call`, so
+/// the agent's modules never see the read. The same `{ok, values}` or `{ok: false, error}` reply.
+pub(crate) fn read(script: &UiScript, code: &str, budget: u64) -> Value {
+    let lua = script.lua();
+    script.set_instruction_budget(budget);
+    let result = load(lua, code).and_then(|f| call_packed(lua, f));
+    script.clear_instruction_budget();
+    match result {
+        Ok(values) => json!({
+            "ok": true,
+            "values": values.iter().map(|v| to_json(v, 0)).collect::<Vec<_>>(),
+        }),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
 /// `Agent.port_call(begin)`, if the agent's Lua has one; its errors are its own.
 fn port_call(lua: &Lua, begin: bool) {
     let hook = lua

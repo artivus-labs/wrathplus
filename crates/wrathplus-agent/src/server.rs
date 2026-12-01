@@ -6,7 +6,7 @@ use crate::events::{EventLog, Filter};
 use crossbeam_channel::Sender;
 use serde_json::{json, Value};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tiny_http::{Header, Method, Request as HttpRequest, Response, Server};
 
@@ -47,6 +47,10 @@ pub(crate) enum Job {
         at: (f32, f32, Option<u64>),
         reply: Sender<Result<Value, String>>,
     },
+    /// The quest log for the console (`console::QUESTS_LUA`).
+    Quests {
+        reply: Sender<Value>,
+    },
 }
 
 /// How `/screenshot` encodes a frame: PNG (lossless, the default), or JPEG at a quality of 1-100,
@@ -86,6 +90,8 @@ pub(crate) struct Port {
     /// The observation contract this client keeps to (`contract`): a request naming another in
     /// `X-Agent-Contract` is refused.
     pub contract: Option<crate::contract::AgentContract>,
+    /// The world snapshot (`world`), which `GET /nearby` reads on its own thread.
+    pub world: Arc<Mutex<crate::world::Snapshot>>,
 }
 
 /// Bind and serve on background threads. Returns the bound address.
@@ -215,6 +221,15 @@ fn route(shared: &Port, request: &mut HttpRequest) -> Reply {
         .with_header(header("Content-Type", "text/html; charset=utf-8"))
         .with_header(header("Cache-Control", "no-store")),
         (Method::Get, "/status") => ask(shared, |reply| Job::Status { reply }),
+        // The console's reads (`console`): the snapshot here, the quest log from the game loop.
+        (Method::Get, "/nearby") => {
+            let yards = crate::console::yards(param("yards").as_deref());
+            match shared.world.lock() {
+                Ok(snapshot) => json_response(200, &crate::console::nearby(&snapshot, yards)),
+                Err(_) => json_response(500, &json!({"error": "world snapshot unavailable"})),
+            }
+        }
+        (Method::Get, "/quests") => ask(shared, |reply| Job::Quests { reply }),
         (Method::Get, "/lua/search") => lua_search(
             shared,
             &param("q").map(|v| percent_decode(&v)).unwrap_or_default(),
@@ -334,7 +349,7 @@ fn route(shared: &Port, request: &mut HttpRequest) -> Reply {
         }
         _ => json_response(
             404,
-            &json!({"error": "unknown route", "routes": ["GET /status", "POST /lua", "GET /screenshot", "GET /point", "GET /events", "GET /view", "GET|PUT|DELETE /files/<module>", "GET /lua/search", "GET /lua/doc"]}),
+            &json!({"error": "unknown route", "routes": ["GET /status", "POST /lua", "GET /screenshot", "GET /point", "GET /events", "GET /view", "GET|PUT|DELETE /files/<module>", "GET /lua/search", "GET /lua/doc", "GET /nearby", "GET /quests"]}),
         ),
     }
 }

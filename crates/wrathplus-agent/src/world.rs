@@ -363,7 +363,9 @@ pub(crate) fn parse_guid(text: &str) -> Option<u64> {
 
 #[path = "world_api.rs"]
 mod api;
-pub(crate) use api::install;
+#[cfg(test)]
+pub(crate) use api::seen_table;
+pub(crate) use api::{install, seen_json};
 
 #[cfg(test)]
 #[path = "world_tests.rs"]

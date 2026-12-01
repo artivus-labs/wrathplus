@@ -276,10 +276,25 @@ away lowers it. The table shows session spend unless the user picks another peri
 
 ### 4.5 Read-only control-port routes (Rust, `crates/wrathplus-agent`)
 
-For the console, not the agent, and served under contract mode like `GET /status`:
-`/status` gains `world: { map, x, y, z, facing }` and the zone's `area_id`; `GET /nearby?radius=`
-returns `{ name, kind, level, x, y }` per unit the client knows; `GET /quests` returns the quest
-log. The console never runs Lua on an agent for its own reads.
+For the console, not the agent, and served under contract mode like `GET /status`, with the same
+bearer token (as built in slice 5, `crates/wrathplus-agent/src/console.rs`):
+
+- `/status` gains `world: { map, x, y, z, facing, area_id, zone_id }` (`null` out of the world):
+  the map id, world position and facing from the world snapshot, `area_id` the finest
+  `AreaTable.dbc` area under the player (the client's `GetAreaID`) and `zone_id` its zone (the
+  area's parent, itself at the top). This part reads no Lua.
+- `GET /nearby[?yards=N]` returns `{ me, yards, total, truncated, cinematic, objects }`: the
+  objects the client knows within `N` yards (100 by default, at most 1,000), nearest first, at
+  most 300, each with the fields `AgentNearby` gives the agent (`guid, kind, name, level, x, y, z,
+  distance, reaction, dead, npc, quest, …`). Read from the snapshot on the port's own thread; the
+  game loop is not asked.
+- `GET /quests` returns `{ count, quests: [{ id, title, level, tag, group, daily, header,
+  complete, failed, objectives: [{ text, type, done }] }] }`: the whole log, quests under a
+  collapsed header included. It runs the stock quest-log bindings by index in the UI's Lua,
+  outside the agent's port calls and unlogged, so nothing is selected, folded or seen by the
+  agent's modules.
+
+The console never runs Lua of its own on an agent.
 
 ### 4.6 Map art
 
@@ -317,7 +332,7 @@ over time), legend plus ≤4 direct labels, a table view.
 3. **Run configs in the console**: editing a run, a Runs view.
 4. **Harness adapters**: example + OMP, planner log, activity feed, session numbers (XP/h, deaths,
    spend), SSE events; server moves under `agents/console/server/`.
-5. **Control-port reads** (Rust): `world`, `area_id`, `/nearby`, `/quests`.
+5. **Control-port reads** (Rust, built): `world` (with `area_id`, `zone_id`), `/nearby`, `/quests`.
 6. **Map export** (Rust) into the local cache.
 7. **Maps in the console**: clustered world map with table sync; zone map with nearby units.
 8. **Quests & plan, Rules tabs.**
