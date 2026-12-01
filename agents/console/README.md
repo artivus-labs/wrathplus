@@ -21,13 +21,23 @@ runs.
   it, again to reverse it, shift-click to add a further sort key. Only the rows in view are drawn,
   so a 40-agent raid or a 100-agent event scrolls the same as three agents.
 - **An agent**: its state, place, health and power, target, what its planner last said, and what
-  it sees: the client's frames, through the server.
+  it sees: the client's frames, through the server. *Overview* adds its recent activity; *Planner
+  log* is the harness's log, newest first: searched (matches marked), filtered by kind (planner,
+  thinking, tool calls, wake-ups, game events, deaths, levels, quests, turn ends, notes), paged
+  back with "Older lines", and kept current while open.
+- **Across agents** (beside the list): the newest planner lines, levels and quests from every
+  agent, a death in the last half hour on top in red.
+- **Numbers per agent**: XP per hour, deaths and quests handed in this session; spend this
+  session, today (since local midnight) and all time, with the table, cards and totals showing the
+  one picked under *Spend* (this session unless changed; remembered). **All time** means every
+  call recorded in the harness's log files as they are now (`usage.jsonl`; the example harness's
+  session logs): a log file deleted or replaced takes its records with it, so it is not a
+  historical ledger.
 - **States**: *offline* (nothing listening on the agent's control port), *stale* (the port is up but
   `/status` does not answer within 1.5 s; the last known state is shown greyed), *logging in*,
   *dead*, *in combat*, *in world*. Always an icon and a word, never colour alone.
 
-XP/h, deaths, quests and spend show as "–" until the harness log adapters report them; the
-columns, sorting and totals are already in place for them.
+A value the harness has not measured shows as "–" and counts as nothing in the totals.
 
 ## How it is put together
 
@@ -48,7 +58,39 @@ columns, sorting and totals are already in place for them.
     `Origin` and a JSON body; see DESIGN.md 4.1. The launcher binary is `WRATHPLUS_MANAGER`, else
     a release or debug build in the Manager's target folder
     (`cargo build --release -p wrathplus-manager`).
+  - `GET /api/agents/:account/log?q=&kinds=&before=&after=&limit=`: a page of the harness's log,
+    newest first (`LogPage`). `before` pages back; `after` pages forward: the earliest matching
+    lines newer than it, up to `limit`, with `more` and the next `after` cursor, so a follower
+    drains every new line before moving on. `epoch` changes when lines already served were
+    withdrawn (a log file was replaced) and `incarnation` at each server start: either means load
+    afresh.
+  - `GET /api/agents/:account/metrics`, `GET /api/agents/:account/notes` (to-dos, rules, plan,
+    journal, score windows) and `GET /api/feed?limit=`.
   - Everything else is the built app, with its routes falling back to `index.html`.
+- `server/` reads the harness logs (`server/harness.ts` hooks into `dashboard.ts`): one adapter per
+  harness kind turns its files into one event shape (`{agent, at, kind, text}`) and one metrics
+  shape, tailing each file from where it last stopped and keeping only the newest 5,000 events per
+  agent (older lines stay in the files). Each total is kept per file: a file that is replaced (new
+  inode), truncated, rewritten in place (its first bytes change) or removed takes its events and
+  its share of every total with it, and is read again from the start, so a reread never counts a
+  record twice. The rewrite check looks at the first 256 bytes only: it is made for append-only
+  logs, and an in-place edit further in that keeps the size is not noticed (`server/tail.ts`).
+  - **example** (`agents/example`): `notes/sessions/*.jsonl`; spend is the Agent SDK's running cost
+    at each turn's end; to-dos, rules and score windows from `todo.json`, `rules.json`,
+    `reflections.jsonl`.
+  - **omp** (`agents/omp-example`): the state folder's `launcher.log` (or the `agent.log` its run
+    script tees), `usage.jsonl` (cost per model call) and `work/notes/` (plan, journal, rules).
+  - XP/h, deaths and quests come from the shared scorecard's samples (`agents/mcp`, the judge
+    folder) when there are any, scored as the judge scores them; else from the example harness's
+    reflections; else deaths from the log.
+  - Where an agent's logs are (`server/log-source.ts`, the contract shared with the agent records and the Attach form):
+    `logs: { kind: "example" | "omp", paths: { notes?, state?, log?, usage?, judge? } }`, stored in
+    `agents/<ACCOUNT>/agent.json` and on each `console/attached.json` entry, and handed to the
+    adapters as the dashboard target's `logs`; a launcher agent with none falls back to the
+    example harness's notes in its folder (`<state home>/agents/<ACCOUNT>/notes`).
+  - The page polls (`src/lib/logfeed.ts`: forward from the last seq it has, drained page by page,
+    one poll at a time, unique by seq) rather than holding a stream open: the console already
+    polls, and the adapters only touch the files when asked.
 - `src/lib/fleet.ts` holds the sorting, filtering, grouping and totals (unit-tested); the table
   (`src/components/FleetTable.tsx`) and the cards only draw what it returns.
 - One hand-written stylesheet on tokens (`src/styles.css`). Neutrals and the blue accent follow
@@ -60,5 +102,5 @@ columns, sorting and totals are already in place for them.
 Agents are config-first: `agent.json` beside each agent's secrets, `console/attached.json` for
 attached clients and `runs/<run>.json` for eval runs, all under the state home (DESIGN.md 4.3).
 
-Next, each its own PR: Start/Stop and run editing, the harness log adapters (planner log, XP/h, spend), the
-read-only control-port routes and maps, then scores.
+Next, each its own PR: Start/Stop and run editing, the read-only control-port routes and maps,
+the Quests & plan and Rules tabs (on `/notes`), then scores.

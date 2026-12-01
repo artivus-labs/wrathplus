@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p server"
   },
   "dependencies": {
     "@fontsource-variable/fraunces": "5.2.6",

@@ -257,6 +257,23 @@ Interface per harness kind: `lines(since)`, `todos()`, `rules()`, `scores()`, `u
 `usage.jsonl` (model, tokens, cost), `work/notes/plan.md` and `journal.md`. **none**: game events
 only. Score windows and the judge ledger are read through `agents/mcp`'s `scorecard.ts`/`judge.ts`.
 
+As built (slice 4, `agents/console/server/`): each adapter tails its files and keeps the newest
+5,000 events per agent, normalised to `{agent, seq, at, kind, text}` (kinds planner, thinking,
+tool, wake, event, turn, death, level, quest, note), and one metrics shape `{xpPerHour, deaths,
+quests, spend: {session, today, lifetime}, turns}`. XP/h, deaths and quests come from the
+scorecard's samples, else the example harness's reflections, else the log. The adapters read the
+target's `logs` (`server/log-source.ts`, section 4.3), and a launcher agent with none falls back
+to the example notes in its folder. Live updates poll forward from a cursor
+(`/api/agents/:id/log?after=`), drained until caught up; a cursor belongs to the server
+incarnation that issued it.
+
+**Spend periods.** *Session*: the harness's current planner session. *Today*: since local
+midnight. *All time* ("lifetime"): every record in the harness's log files **as they are now**
+(`usage.jsonl` for OMP, the session logs for the example harness). Totals are kept per file, so a
+log file that is deleted, truncated or replaced takes its records out of every total (and a
+reread never counts one twice). All time is therefore not a historical ledger: rotating a log
+away lowers it. The table shows session spend unless the user picks another period.
+
 ### 4.5 Read-only control-port routes (Rust, `crates/wrathplus-agent`)
 
 For the console, not the agent, and served under contract mode like `GET /status`:
@@ -313,4 +330,4 @@ over time), legend plus ≤4 direct labels, a table view.
 1. Run configs: `<state home>/runs/<run>.json` is defined and read for grouping (section 4.3); does
    the eval harness write it, or keep its own configs and only set `group` in `agent.json`?
 2. Should the rows threshold (12) and the 30 s stale cut be settings?
-3. Spend: session spend (as now), or also a per-agent lifetime and a per-day total?
+3. ~~Spend: session, lifetime or per day?~~ All three, the table defaulting to session (4.4).

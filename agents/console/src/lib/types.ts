@@ -20,8 +20,39 @@ export interface Status {
   player: Player | null;
 }
 
-/** What a harness has measured this session; null until its adapter reports (later slices). */
-export interface Session { xpPerHour: number | null; deaths: number | null; quests: number | null; cost: number | null }
+/** Spend in USD as the harness records it: its current session, since local midnight, and every
+ *  session it has logged. null where the harness records none. */
+export interface Spend { session: number | null; today: number | null; lifetime: number | null }
+export type SpendPeriod = keyof Spend;
+
+/** What the agent's harness has measured this session (its log adapter, agents/console/server);
+ *  null where it has not (unmeasured is not zero). */
+export interface Session { xpPerHour: number | null; deaths: number | null; quests: number | null; spend: Spend; turns: number | null }
+
+export type LogKind = "planner" | "thinking" | "tool" | "wake" | "event" | "turn" | "death" | "level" | "quest" | "note";
+/** One line of a harness's log, normalised (`GET /api/agents/:id/log`, `GET /api/feed`). */
+export interface LogEvent { agent: string; seq: number; at: string; kind: LogKind; text: string }
+export interface LogPage {
+  harness: "example" | "omp" | null;
+  /** The server's incarnation (new at each start): seqs and cursors belong to it. */
+  incarnation: string;
+  session: { id: string; started: string } | null;
+  /** Newest first. */
+  events: LogEvent[];
+  /** The cursor for the next older page; null at the oldest event the server keeps. */
+  before: number | null;
+  /** The cursor to ask `after` next: with `after`, the page holds the earliest newer matching events
+   *  and `more` says whether to ask again before the page is current. */
+  after: number;
+  more: boolean;
+  /** The newest event's seq. */
+  latest: number;
+  /** Changes when lines already served were withdrawn (a log file was replaced): load afresh. */
+  epoch: number;
+  /** Lines newer than the asked `after` were dropped by the server before they were read. */
+  gap: boolean;
+  matched: number; kept: number; since: string | null;
+}
 
 /** What the console edits: the agent's agent.json harness (an attached client: its harness kind). */
 export interface HarnessSettings { kind: HarnessKind; model: string | null; goal: string | null }

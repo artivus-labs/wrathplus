@@ -3,14 +3,15 @@ import { createResource, createSignal, For, Match, onCleanup, Show, Switch } fro
 import { AgentForm, AttachForm, ConfirmRemove } from "../components/AgentForm";
 import { Meter, powerKind, Sigil, StateBadge } from "../components/Bits";
 import { Icon } from "../components/Icon";
+import { PlannerLog, Timeline } from "../components/Log";
 import { api } from "../lib/api";
 import { LOG_LABELS } from "../../server/log-source";
-import { ago, compact, duration, HARNESS, model, race } from "../lib/format";
+import { ago, compact, duration, HARNESS, model, money, race, SPEND } from "../lib/format";
 import type { AgentSummary } from "../lib/types";
 
 const REFRESH_MS = 1000;
-type Tab = "overview" | "settings";
-const TABS: [Tab, string, string][] = [["overview", "Overview", "eye"], ["settings", "Settings", "edit"]];
+type Tab = "overview" | "log" | "settings";
+const TABS: [Tab, string, string][] = [["overview", "Overview", "eye"], ["log", "Planner log", "brain"], ["settings", "Settings", "edit"]];
 
 export default function Agent() {
   const params = useParams();
@@ -20,7 +21,7 @@ export default function Agent() {
   onCleanup(() => clearInterval(tick));
   const [harnesses] = createResource(api.harnesses);
   const [search, setSearch] = useSearchParams();
-  const tab = (): Tab => (search.tab === "settings" ? "settings" : "overview");
+  const tab = (): Tab => (search.tab === "settings" || search.tab === "log" ? search.tab : "overview");
   const [editing, setEditing] = createSignal(false);
   const [removing, setRemoving] = createSignal(false);
   const navigate = useNavigate();
@@ -49,6 +50,7 @@ export default function Agent() {
 
 function Detail(p: { a: AgentSummary; now: number; tab: Tab; onTab: (t: Tab) => void; onEdit: () => void; onRemove: () => void }) {
   const pl = () => p.a.status?.player ?? null;
+  const s = () => p.a.session;
   const dim = () => p.a.badge === "offline" || p.a.badge === "stale";
   return (
     <>
@@ -95,8 +97,15 @@ function Detail(p: { a: AgentSummary; now: number; tab: Tab; onTab: (t: Tab) => 
         </div>
         <div class="tile"><span class="tile-k"><Icon name="target" size={13} />Target</span><span class="tile-v">{pl()?.target ?? <span class="dim">None</span>}</span><span class="tile-s">{pl()?.combat ? "In combat" : "Not fighting"}</span></div>
         <div class="tile"><span class="tile-k">XP per hour</span><span class="tile-v num">{p.a.session.xpPerHour ? compact(p.a.session.xpPerHour) : "–"}</span><span class="tile-s">this session</span></div>
-        <div class="tile"><span class="tile-k">Deaths · quests</span><span class="tile-v num">{p.a.session.deaths ?? "–"}<span class="dim"> · </span>{p.a.session.quests ?? "–"}</span><span class="tile-s">this session</span></div>
-        <div class="tile"><span class="tile-k">Spend</span><span class="tile-v num">{p.a.session.cost == null ? "–" : `$${p.a.session.cost.toFixed(2)}`}</span><span class="tile-s">{p.a.seen ? `answered ${ago(p.a.seen, p.now)}` : "never answered"}</span></div>
+        <div class="tile"><span class="tile-k">Deaths · quests</span><span class="tile-v num"><span classList={{ bad: (s().deaths ?? 0) > 0 }}>{s().deaths ?? "–"}</span><span class="dim"> · </span>{s().quests ?? "–"}</span><span class="tile-s">this session</span></div>
+        <div class="tile">
+          <span class="tile-k">Spend</span>
+          <span class="tile-v num">{money(s().spend.session)}</span>
+          <span class="tile-s">
+            {s().turns != null ? `${s().turns} planner turns` : "this session"}
+            <Show when={s().spend.today != null}> · <span title={SPEND.today.hint}>{money(s().spend.today)} today</span> · <span title={SPEND.lifetime.hint}>{money(s().spend.lifetime)} all time</span></Show>
+          </span>
+        </div>
       </section>
 
       <nav class="tabs" role="tablist">
@@ -107,17 +116,18 @@ function Detail(p: { a: AgentSummary; now: number; tab: Tab; onTab: (t: Tab) => 
 
       <Switch>
         <Match when={p.tab === "settings"}><Settings a={p.a} onEdit={p.onEdit} onRemove={p.onRemove} /></Match>
-        <Match when={p.tab === "overview"}><Overview a={p.a} now={p.now} /></Match>
+        <Match when={p.tab === "log"}><PlannerLog id={p.a.id} /></Match>
+        <Match when={p.tab === "overview"}><Overview a={p.a} now={p.now} onLog={() => p.onTab("log")} /></Match>
       </Switch>
     </>
   );
 }
 
-function Overview(p: { a: AgentSummary; now: number }) {
+function Overview(p: { a: AgentSummary; now: number; onLog: () => void }) {
   return (
     <>
       <div class="ov">
-        <div class="ov-main"><Frame a={p.a} /></div>
+        <div class="ov-main"><Frame a={p.a} /><Timeline id={p.a.id} now={p.now} onAll={p.onLog} /></div>
         <div class="ov-side">
           <section class="panel">
             <header class="panel-head"><h2>Planner</h2><Show when={p.a.last}><span class="dim small">{ago(p.a.last!.at, p.now)}</span></Show></header>

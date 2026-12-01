@@ -1,7 +1,7 @@
 // Sorting, filtering, grouping and totals for the fleet: pure functions, shared by the table, the
 // cards and the map so all three always agree on what is shown.
 import { ATTENTION, BADGE, model } from "./format";
-import type { AgentSummary, Badge } from "./types";
+import type { AgentSummary, Badge, SpendPeriod } from "./types";
 
 export type Filter = "all" | "playing" | "attention" | "offline";
 export type SortKey = "state" | "name" | "level" | "group" | "zone" | "health" | "xp" | "deaths" | "quests" | "spend" | "model" | "seen";
@@ -26,7 +26,7 @@ export function matches(a: AgentSummary, filter: Filter, query: string, selectio
     .some((s) => s?.toLowerCase().includes(q));
 }
 
-function value(a: AgentSummary, key: SortKey): number | string {
+function value(a: AgentSummary, key: SortKey, period: SpendPeriod): number | string {
   const p = a.status?.player;
   switch (key) {
     case "state": return STATE_ORDER[a.badge];
@@ -38,18 +38,19 @@ function value(a: AgentSummary, key: SortKey): number | string {
     case "xp": return a.session.xpPerHour ?? -1;
     case "deaths": return a.session.deaths ?? -1;
     case "quests": return a.session.quests ?? -1;
-    case "spend": return a.session.cost ?? -1;
+    case "spend": return a.session.spend[period] ?? -1;
     case "model": return model(a.harness.model);
     case "seen": return a.seen ? -Date.parse(a.seen) : Infinity;
   }
 }
 
-/** Multi-key sort: the first key decides, later keys break ties; name last for stability. */
-export function sortAgents(list: AgentSummary[], sorts: Sort[]): AgentSummary[] {
+/** Multi-key sort: the first key decides, later keys break ties; name last for stability. Spend
+ *  sorts by the period shown (this session, today or all time). */
+export function sortAgents(list: AgentSummary[], sorts: Sort[], period: SpendPeriod = "session"): AgentSummary[] {
   const keys = [...sorts, { key: "name" as const, dir: 1 as const }];
   return [...list].sort((x, y) => {
     for (const s of keys) {
-      const a = value(x, s.key), b = value(y, s.key);
+      const a = value(x, s.key, period), b = value(y, s.key, period);
       if (a < b) return -s.dir;
       if (a > b) return s.dir;
     }
@@ -68,10 +69,11 @@ export function nextSorts(sorts: Sort[], key: SortKey, add: boolean): Sort[] {
 }
 
 /** Counts by state, and sums of what the harnesses measured: null while no agent in the list has
- *  reported a value (unmeasured is not zero). XP/h sums the agents that are playing. */
+ *  reported a value (unmeasured is not zero). XP/h sums the agents that are playing; spend is for
+ *  the period shown. */
 export interface Totals { count: number; playing: number; combat: number; dead: number; stale: number; offline: number; xp: number | null; deaths: number | null; quests: number | null; spend: number | null }
 const add = (sum: number | null, v: number | null) => (v == null ? sum : (sum ?? 0) + v);
-export function totals(list: AgentSummary[]): Totals {
+export function totals(list: AgentSummary[], period: SpendPeriod = "session"): Totals {
   const t: Totals = { count: 0, playing: 0, combat: 0, dead: 0, stale: 0, offline: 0, xp: null, deaths: null, quests: null, spend: null };
   for (const a of list) {
     t.count++;
@@ -82,14 +84,14 @@ export function totals(list: AgentSummary[]): Totals {
     if (a.badge === "offline") t.offline++;
     t.deaths = add(t.deaths, a.session.deaths);
     t.quests = add(t.quests, a.session.quests);
-    t.spend = add(t.spend, a.session.cost);
+    t.spend = add(t.spend, a.session.spend[period]);
   }
   return t;
 }
 
 export interface Group { key: string; label: string; agents: AgentSummary[]; totals: Totals }
-export function groupAgents(list: AgentSummary[], by: GroupBy): Group[] {
-  if (by === "none") return [{ key: "all", label: "All agents", agents: list, totals: totals(list) }];
+export function groupAgents(list: AgentSummary[], by: GroupBy, period: SpendPeriod = "session"): Group[] {
+  if (by === "none") return [{ key: "all", label: "All agents", agents: list, totals: totals(list, period) }];
   const label = (a: AgentSummary): string => {
     switch (by) {
       case "group": return a.group ?? "Ungrouped";
@@ -105,5 +107,5 @@ export function groupAgents(list: AgentSummary[], by: GroupBy): Group[] {
     map.set(k, [...(map.get(k) ?? []), a]);
   }
   // Groups in the order their first member appears, so the sort still reads top to bottom.
-  return [...map.entries()].map(([k, agents]) => ({ key: k, label: k, agents, totals: totals(agents) }));
+  return [...map.entries()].map(([k, agents]) => ({ key: k, label: k, agents, totals: totals(agents, period) }));
 }
