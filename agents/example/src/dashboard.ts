@@ -12,6 +12,7 @@ import { extname, join, normalize, sep } from "node:path";
 import { type LogSource, logSourceOf } from "../../console/server/log-source.ts";
 import { type Attached, effectiveSettings, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig } from "./agent-config.ts";
 import { mutate } from "./console-api.ts";
+import { HarnessLogs, type HarnessView } from "../../console/server/harness.ts";
 import { agentDir, loadAgents, type ManagedAgent, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
 
 /** An agent the console shows: a launcher agent, or an attached client (its id as `account`), and
@@ -115,8 +116,9 @@ export function lastSaid(notes: string): { at: string; text: string } | null {
   return last ? { at: last.at, text: last.text.slice(0, 600) } : null;
 }
 
-/** One agent as the console lists it (agents/console/src/lib/types.ts, `AgentSummary`). */
-export function summary(agent: Target, read: Probe, last: { status: Status; at: number } | undefined, home: string, runs: RunConfig[] = []) {
+/** One agent as the console lists it (agents/console/src/lib/types.ts, `AgentSummary`); `logs` is
+ *  what its harness's log adapter reads (agents/console/server/harness.ts). */
+export function summary(agent: Target, read: Probe, last: { status: Status; at: number } | undefined, home: string, runs: RunConfig[] = [], logs?: HarnessView | null) {
   const attached = agent.attached;
   const running = attached ? null : runningOf(home, agent);
   const config = attached ? null : readConfig(home, agent.account);
@@ -125,6 +127,7 @@ export function summary(agent: Target, read: Probe, last: { status: Status; at: 
   const settings = config?.harness ? { kind: config.harness.kind, model: config.harness.model ?? null, goal: config.harness.goal ?? null } : null;
   const effective = attached ? null : effectiveSettings(home, agent.account, {}, process.env, runs);
   const run = effective?.run ?? null;
+  const m = logs?.metrics;
   return {
     id: agent.account,
     source: attached ? ("attached" as const) : ("launcher" as const),
@@ -143,13 +146,16 @@ export function summary(agent: Target, read: Probe, last: { status: Status; at: 
       ? { kind: "example" as const, model: running.model, goal: running.goal, started: running.started }
       : effective
         ? { kind: effective.kind, model: effective.model, goal: effective.goal, started: null }
-        : { kind: agent.logs?.kind ?? ("none" as const), model: null, goal: null, started: null },
+        : { kind: agent.logs?.kind ?? ("none" as const), model: logs?.model ?? null, goal: null, started: m?.session?.started ?? null },
     badge: badgeOf(read),
     seen: last ? new Date(last.at).toISOString() : null,
     status: read.ok ? read.status : (last?.status ?? null),
-    // What the harness measured (XP/h, deaths, quests, spend) comes with its log adapter.
-    session: { xpPerHour: null, deaths: null, quests: null, cost: null },
-    last: attached ? null : lastSaid(join(agentDir(home, agent.account), "notes")),
+    // What the harness measured: its log adapter's numbers (agents/console/server).
+    session: {
+      xpPerHour: m?.xpPerHour ?? null, deaths: m?.deaths ?? null, quests: m?.quests ?? null,
+      spend: m?.spend ?? { session: null, lifetime: null, today: null }, turns: m?.turns ?? null,
+    },
+    last: logs ? logs.last : attached ? null : lastSaid(join(agentDir(home, agent.account), "notes")),
   };
 }
 
@@ -206,6 +212,7 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
   const lastGood = new Map<string, { status: Status; at: number }>();
   // Per server start; only the console's own page carries it (see `console-api.ts`).
   const consoleToken = randomBytes(24).toString("hex");
+  const logs = new HarnessLogs(home);
 
   async function check(agent: Target): Promise<Probe> {
     let token: string;
@@ -220,7 +227,7 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
   }
 
   async function read(agent: Target, runs = loadRuns(home)) {
-    return summary(agent, await check(agent), lastGood.get(agent.account), home, runs);
+    return summary(agent, await check(agent), lastGood.get(agent.account), home, runs, logs.view(agent));
   }
 
   async function frame(agent: Target, scale: string | null): Promise<Response> {
@@ -265,6 +272,8 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
         const runs = loadRuns(home);
         return Response.json(await Promise.all(targets(home).map((a) => read(a, runs))));
       }
+      const harness = logs.route(url, () => targets(home));
+      if (harness) return harness;
       const match = path.match(/^\/api\/agents\/([^/]+)(\/frame)?$/);
       if (match) {
         const account = decodeURIComponent(match[1]!);

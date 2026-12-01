@@ -1,8 +1,8 @@
 import { A } from "@solidjs/router";
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { type Group, type Sort, type SortKey, type Totals } from "../lib/fleet";
-import { BADGE, classColor, compact, model, race, since } from "../lib/format";
-import type { AgentSummary } from "../lib/types";
+import { BADGE, classColor, compact, model, race, since, SPEND } from "../lib/format";
+import type { AgentSummary, SpendPeriod } from "../lib/types";
 import { StateBadge } from "./Bits";
 import { Icon } from "./Icon";
 
@@ -32,7 +32,7 @@ type Item = { kind: "group"; g: Group } | { kind: "row"; a: AgentSummary };
  * a sticky overall total.
  */
 export function FleetTable(p: {
-  groups: Group[]; grouped: boolean; sorts: Sort[]; onSort: (k: SortKey, add: boolean) => void; total: Totals;
+  groups: Group[]; grouped: boolean; sorts: Sort[]; onSort: (k: SortKey, add: boolean) => void; total: Totals; period: SpendPeriod;
   hovered: string | null; onHover: (id: string | null) => void; now: number; showGroupCol: boolean;
 }) {
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
@@ -64,7 +64,7 @@ export function FleetTable(p: {
             <button role="columnheader" class={`cell c-${c.key} ${c.cls ?? ""}`} classList={{ sorted: at() >= 0 }}
               aria-sort={at() === 0 ? (p.sorts[0]!.dir === 1 ? "ascending" : "descending") : "none"}
               title="Click to sort; shift-click to add as a further sort key" onClick={(e) => p.onSort(c.key, e.shiftKey)}>
-              {c.label}
+              <span title={c.key === "spend" ? SPEND[p.period].hint : undefined}>{c.label}</span><Show when={c.key === "spend" && p.period !== "session"}><span class="col-note">{SPEND[p.period].short}</span></Show>
               <Show when={at() >= 0}><span class="sort-mark">{p.sorts[at()]!.dir === 1 ? "▲" : "▼"}<Show when={p.sorts.length > 1}><sub>{at() + 1}</sub></Show></span></Show>
             </button>
           );
@@ -75,7 +75,7 @@ export function FleetTable(p: {
           <div style={{ transform: `translateY(${first() * ROW}px)` }}>
             <For each={visible()}>{(it) => it.kind === "group"
               ? <GroupRow g={it.g} open={!collapsed().has(it.g.key)} onToggle={() => toggle(it.g.key)} showGroupCol={p.showGroupCol} />
-              : <AgentRow a={it.a} hot={p.hovered === it.a.id} onHover={p.onHover} now={p.now} showGroupCol={p.showGroupCol} />}
+              : <AgentRow a={it.a} period={p.period} hot={p.hovered === it.a.id} onHover={p.onHover} now={p.now} showGroupCol={p.showGroupCol} />}
             </For>
           </div>
         </div>
@@ -125,7 +125,7 @@ function GroupRow(p: { g: Group; open: boolean; onToggle: () => void; showGroupC
   );
 }
 
-function AgentRow(p: { a: AgentSummary; hot: boolean; onHover: (id: string | null) => void; now: number; showGroupCol: boolean }) {
+function AgentRow(p: { a: AgentSummary; period: SpendPeriod; hot: boolean; onHover: (id: string | null) => void; now: number; showGroupCol: boolean }) {
   const pl = () => p.a.status?.player ?? null;
   const hp = () => (pl() ? Math.round((100 * pl()!.health) / Math.max(1, pl()!.health_max)) : null);
   return (
@@ -147,7 +147,7 @@ function AgentRow(p: { a: AgentSummary; hot: boolean; onHover: (id: string | nul
       <span class="cell c-xp r num">{p.a.session.xpPerHour ? compact(p.a.session.xpPerHour) : DASH}</span>
       <span class="cell c-deaths r num" classList={{ bad: (p.a.session.deaths ?? 0) > 0 }}>{p.a.session.deaths ?? DASH}</span>
       <span class="cell c-quests r num">{p.a.session.quests ?? DASH}</span>
-      <span class="cell c-spend r num">{money(p.a.session.cost)}</span>
+      <span class="cell c-spend r num">{money(p.a.session.spend[p.period])}</span>
       <span class="cell c-model dim" title={p.a.harness.model ?? ""}>{model(p.a.harness.model)}</span>
       <span class="cell c-seen r dim">{since(p.a.seen, p.now)}</span>
     </A>

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { groupAgents, matches, nextSorts, sortAgents, totals } from "../src/lib/fleet";
-import { model, since } from "../src/lib/format";
+import { compact, model, since } from "../src/lib/format";
 import type { AgentSummary, Badge } from "../src/lib/types";
 
-function agent(name: string, badge: Badge, extra: { level?: number; zone?: string; cost?: number | null; xp?: number | null; deaths?: number | null; group?: string; model?: string } = {}): AgentSummary {
+function agent(name: string, badge: Badge, extra: { level?: number; zone?: string; cost?: number | null; lifetime?: number | null; xp?: number | null; deaths?: number | null; group?: string; model?: string } = {}): AgentSummary {
   return {
     id: name.toUpperCase(), source: "launcher", name, account: name.toUpperCase(), port: 1, url: "http://127.0.0.1:1", group: extra.group ?? null,
     run: null, settings: null, effective: null, logs: null, folder: null, attached: null,
@@ -16,17 +16,20 @@ function agent(name: string, badge: Badge, extra: { level?: number; zone?: strin
         dead: badge === "dead", combat: badge === "combat", zone: extra.zone ?? "Westfall", subzone: "", map_x: 0.5, map_y: 0.5, target: null,
       },
     },
-    session: { xpPerHour: extra.xp ?? null, deaths: extra.deaths ?? null, quests: null, cost: extra.cost ?? null },
+    session: {
+      xpPerHour: extra.xp ?? null, deaths: extra.deaths ?? null, quests: null, turns: null,
+      spend: { session: extra.cost ?? null, today: extra.cost ?? null, lifetime: extra.lifetime ?? extra.cost ?? null },
+    },
     last: null,
   };
 }
 
 const fleet = [
   agent("Ada", "world", { level: 12, cost: 1.5, xp: 2000, deaths: 1, group: "Raid", model: "openai/gpt-6-mini" }),
-  agent("Bo", "dead", { level: 60, cost: 4, xp: 0, deaths: 3, group: "Raid" }),
+  agent("Bo", "dead", { level: 60, cost: 4, lifetime: 5, xp: 0, deaths: 3, group: "Raid" }),
   agent("Cy", "stale", { level: 30, cost: null, zone: "Duskwood" }),
   agent("Di", "combat", { level: 30, cost: 2.25, xp: 1000, deaths: 0, group: "Raid" }),
-  agent("Ed", "offline", { level: 5 }),
+  agent("Ed", "offline", { level: 5, lifetime: 40 }),
 ];
 const names = (list: AgentSummary[]) => list.map((a) => a.name);
 
@@ -79,4 +82,18 @@ test("model ids read as names, and times as short spans", () => {
   expect(since("2026-11-30T04:59:18.000Z", now)).toBe("42s");
   expect(since("2026-11-30T02:00:00.000Z", now)).toBe("3h");
   expect(since(null, now)).toBe("–");
+});
+
+test("spend sorts and totals by the period shown: this session, today or all time", () => {
+  expect(names(sortAgents(fleet, [{ key: "spend", dir: -1 }], "lifetime"))).toEqual(["Ed", "Bo", "Di", "Ada", "Cy"]);
+  expect(totals(fleet, "lifetime").spend).toBe(48.75);
+  expect(totals(fleet, "today").spend).toBe(7.75);
+  expect(groupAgents(fleet, "group", "lifetime")[1]!.totals.spend).toBe(40);
+});
+
+test("rates read as whole numbers, and thousands as k", () => {
+  expect(compact(686.87)).toBe("687");
+  expect(compact(999.7)).toBe("1.0k");
+  expect(compact(1514.06)).toBe("1.5k");
+  expect(compact(23_450)).toBe("23k");
 });

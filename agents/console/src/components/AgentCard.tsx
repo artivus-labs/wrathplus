@@ -1,12 +1,12 @@
 import { A } from "@solidjs/router";
 import { Show } from "solid-js";
-import { ago, compact, HARNESS, model, race } from "../lib/format";
-import type { AgentSummary } from "../lib/types";
+import { ago, compact, HARNESS, model, money, race, SPEND } from "../lib/format";
+import type { AgentSummary, SpendPeriod } from "../lib/types";
 import { Meter, powerKind, Sigil, StateBadge } from "./Bits";
 import { Icon } from "./Icon";
 
 /** One agent at a glance, for small fleets; the whole card links to the agent. */
-export function AgentCard(p: { agent: AgentSummary; hot: boolean; onHover: (id: string | null) => void; now: number }) {
+export function AgentCard(p: { agent: AgentSummary; period: SpendPeriod; hot: boolean; onHover: (id: string | null) => void; now: number }) {
   const a = () => p.agent;
   const pl = () => a().status?.player ?? null;
   const dim = () => a().badge === "offline" || a().badge === "stale";
@@ -51,7 +51,8 @@ export function AgentCard(p: { agent: AgentSummary; hot: boolean; onHover: (id: 
       <footer class="card-foot">
         <span class="chip" title={`${HARNESS[a().harness.kind]}${a().harness.model ? ` · ${a().harness.model}` : ""}`}><Icon name="brain" size={13} />{a().harness.kind === "none" ? "manual" : model(a().harness.model)}</span>
         <Show when={a().session.xpPerHour}><span class="stat num">{compact(a().session.xpPerHour!)} <span class="dim">XP/h</span></span></Show>
-        <Show when={a().session.cost}><span class="stat num" title="Spend this session">${a().session.cost!.toFixed(2)}</span></Show>
+        <Show when={a().session.deaths}><span class="stat num bad" title="Deaths this session">{a().session.deaths} <span class="dim">{a().session.deaths === 1 ? "death" : "deaths"}</span></span></Show>
+        <Show when={a().session.spend[p.period] != null}><span class="stat num" title={SPEND[p.period].hint}>{money(a().session.spend[p.period])}</span></Show>
         <span class="spacer" />
         <span class="seen dim" title={a().seen ?? ""}><Icon name="clock" size={12} />{ago(a().seen, p.now)}</span>
       </footer>

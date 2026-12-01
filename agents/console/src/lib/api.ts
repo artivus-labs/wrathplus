@@ -1,4 +1,5 @@
-import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessSettings } from "./types";
+import { type LogQuery, logQuery } from "./logfeed";
+import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessSettings, LogEvent, LogPage } from "./types";
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -36,4 +37,8 @@ export const api = {
   attach: (input: AttachInput) => send<{ id: string }>("POST", "/api/attached", input),
   reattach: (id: string, input: AttachInput) => send<{ id: string }>("PUT", `/api/attached/${at(id)}`, input),
   detach: (id: string) => send<unknown>("DELETE", `/api/attached/${at(id)}`, {}),
+  /** A page of the agent's harness log, newest first; `after` pages forward from a cursor. */
+  log: (id: string, query: LogQuery) => get<LogPage>(`/api/agents/${at(id)}/log?${logQuery(query)}`),
+  /** The newest notable lines across agents: planner words, deaths, levels, quests. */
+  feed: (limit = 12) => get<LogEvent[]>(`/api/feed?limit=${limit}`),
 };

@@ -38,7 +38,7 @@ writeFileSync(join(home, "agents", "AGENTUP", "token"), TOKEN);
 writeFileSync(join(home, "agents", "AGENTDOWN", "token"), TOKEN);
 const said = (kind: string, text: string) => JSON.stringify({ at: "2026-11-30T05:00:00.000Z", session: "s", kind, text });
 writeFileSync(join(home, "agents", "AGENTUP", "notes", "sessions", "a.jsonl"),
-  [said("planner", "Heading to the trainer."), said("planner", "→ walk {}"), said("planner", "(thinking) hmm")].join("\n"));
+  [said("planner", "Heading to the trainer."), said("planner", "→ walk {}"), said("planner", "(thinking) hmm"), said("turn end", "[done after 2 turns, $0.30 equivalent]")].join("\n") + "\n");
 
 const dist = mkdtempSync(join(tmpdir(), "wp-console-dist-"));
 writeFileSync(join(dist, "index.html"), "<!doctype html><title>console</title>");
@@ -62,6 +62,20 @@ test("the agent list carries each client's status and state but never a token", 
   expect(down.badge).toBe("offline");
   expect(down.status).toBeNull();
   expect(down.seen).toBeNull();
+});
+
+test("the harness's numbers and log come through the same server, from the agent's notes", async () => {
+  const up = (await (await fetch(`${base}/api/agents/AGENTUP`)).json()) as { session: { spend: { session: number | null }; turns: number | null } };
+  expect(up.session.spend.session).toBe(0.3);
+  expect(up.session.turns).toBe(1);
+  const log = (await (await fetch(`${base}/api/agents/AGENTUP/log?kinds=planner,tool`)).json()) as { harness: string; events: { kind: string; text: string }[] };
+  expect(log.harness).toBe("example");
+  expect(log.events.map((e) => [e.kind, e.text])).toEqual([["tool", "walk {}"], ["planner", "Heading to the trainer."]]);
+  const metrics = (await (await fetch(`${base}/api/agents/AGENTDOWN/metrics`)).json()) as { harness: string | null; spend: { session: number | null } };
+  expect(metrics).toMatchObject({ harness: null, spend: { session: null } });
+  const feed = (await (await fetch(`${base}/api/feed`)).json()) as { agent: string; text: string }[];
+  expect(feed.map((e) => [e.agent, e.text])).toEqual([["AGENTUP", "Heading to the trainer."]]);
+  expect((await fetch(`${base}/api/agents/NOBODY/log`)).status).toBe(404);
 });
 
 test("one agent by account, and 404 for an unknown one", async () => {
