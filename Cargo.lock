@@ -8980,6 +8980,7 @@ dependencies = [
  "anyhow",
  "clap",
  "image",
+ "serde_json",
  "tracing",
  "wrathplus-adt",
  "wrathplus-blp",

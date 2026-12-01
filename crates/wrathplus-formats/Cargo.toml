@@ -27,5 +27,7 @@ wrathplus-mpq = { path = "../wrathplus-mpq" }
 wrathplus-blp = { path = "../wrathplus-blp" }
 # PNG only: the default `avif` feature would pull in rav1e, a whole AV1 encoder, to write PNGs.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The map-art cache's index (`world_map_area::art`).
+serde_json = "1"
 wrathplus-wdt = { path = "../wrathplus-wdt" }
 wrathplus-wmo = { path = "../wrathplus-wmo" }

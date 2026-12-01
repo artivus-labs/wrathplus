@@ -337,7 +337,7 @@ pub use wrathplus_wdt::{
 // The minimap tile hash catalog and the world-map DBCs.
 mod minimap_translate;
 pub use minimap_translate::{load_minimap_translate, MinimapTranslate};
-mod world_map_area;
+pub mod world_map_area;
 pub use world_map_area::{load_world_map_area_catalog, WorldMapArea, WorldMapAreaCatalog};
 mod world_map_overlay;
 pub use world_map_overlay::{

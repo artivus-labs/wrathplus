@@ -301,11 +301,35 @@ The console never runs Lua of its own on an agent.
 `WorldMapArea.dbc` gives each continent and zone map its art folder and world rect; zone fraction
 → world → any other map of the same `map` id. Art is `Interface\WorldMap\<Area>\<Area>1..12.blp`
 (4×3 tiles, top-left 1002×668 used), decoded with `wrathplus-mpq` + `wrathplus-blp`: a throwaway
-exporter did 18 maps in about a second. At runtime the client, wherever it is launched, exports
-into a local cache (`<state home>/cache/maps/<Area>.png` + `worldmaparea.json`) on first need
-(`wrathplus maps export`, also run by the launcher). Never shipped, never committed. Painted maps
-first; WrathBench's minimap canvas (MIT, `mapview.ts`) later if close zoom and trails prove worth
-it, with credit.
+exporter did 18 maps in about a second. The client, wherever it is launched, exports into a local
+cache (`<state home>/cache/maps/<Area>.png` + `worldmaparea.json`) with `wrathplus maps export`;
+running it on first need (the launcher, the console) is a later slice. Never shipped, never
+committed. Painted maps first; WrathBench's minimap canvas (MIT, `mapview.ts`) later if close zoom
+and trails prove worth it, with credit.
+
+**As built (slice 6, `crates/wrathplus-formats/src/world_map_art.rs`):** `wrathplus maps export
+[--out <dir>]` reads the user's own install (`WOW_DATA`, else the client's usual places, with the
+client's data profile) and exits; it opens no window and does not log in. The default folder is
+the client's state folder (`wrathplus-config`, or `$WRATHPLUS_HOME`) under `cache/maps/`, which is
+git-ignored; `--out` puts it anywhere else. The cache layout:
+
+```
+<state home>/cache/maps/
+  worldmaparea.json     { version: 1, width: 1002, height: 668, maps: [ ... ] }
+  <Name>.png            one per map with all twelve tiles, 1002×668, RGBA, unaltered art
+```
+
+Each `maps` entry is one `WorldMapArea.dbc` row, in file order: `{ id, name, map, area, kind,
+continent, left, right, top, bottom, image, source }`. `id` is the row id, `map` the `Map.dbc` id,
+`area` the `AreaTable.dbc` zone (0 for a continent), `kind` `"continent"` or `"zone"`, `continent`
+the art name of the same map's continent row. `left`/`right` are world **y** and `top`/`bottom`
+world **x** at the image's edges, so a world point `(x, y)` is at pixel
+`((left − y) / (left − right) × width, (top − x) / (top − bottom) × height)`. `image` is the PNG's
+file name, or `null` for a row without art (instance floor maps and the like); `source`
+fingerprints its tiles. A second run decodes nothing whose tiles and PNG are unchanged, and
+rewrites the index only when it differs (files are written under a temporary name and renamed).
+The console's quietening (desaturate, darken, vignette) is applied when drawing, not in the cache.
+Serving the cache and drawing maps are slice 7.
 
 ### 4.7 Bench tab
 
@@ -333,7 +357,7 @@ over time), legend plus ≤4 direct labels, a table view.
 4. **Harness adapters**: example + OMP, planner log, activity feed, session numbers (XP/h, deaths,
    spend), SSE events; server moves under `agents/console/server/`.
 5. **Control-port reads** (Rust, built): `world` (with `area_id`, `zone_id`), `/nearby`, `/quests`.
-6. **Map export** (Rust) into the local cache.
+6. **Map export** (Rust, built) into the local cache: `wrathplus maps export` (section 4.6).
 7. **Maps in the console**: clustered world map with table sync; zone map with nearby units.
 8. **Quests & plan, Rules tabs.**
 9. **Launcher link**: Open console / Watch.

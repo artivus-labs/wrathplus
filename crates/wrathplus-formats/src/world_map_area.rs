@@ -126,3 +126,7 @@ pub fn load_world_map_area_catalog(chain: &mut Chain) -> Result<WorldMapAreaCata
     }
     Ok(WorldMapAreaCatalog { by_id, file_order })
 }
+
+/// The maps' painted art, exported into a local cache (`wrathplus maps export`).
+#[path = "world_map_art.rs"]
+pub mod art;
