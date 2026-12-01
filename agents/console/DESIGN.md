@@ -329,7 +329,14 @@ file name, or `null` for a row without art (instance floor maps and the like); `
 fingerprints its tiles. A second run decodes nothing whose tiles and PNG are unchanged, and
 rewrites the index only when it differs (files are written under a temporary name and renamed).
 The console's quietening (desaturate, darken, vignette) is applied when drawing, not in the cache.
-Serving the cache and drawing maps are slice 7.
+Art the install holds but cannot read (a corrupt archive, a malformed tile: not twelve 256×256
+tiles) is a failure, named with its reason, and the command exits 1; an earlier export's PNG of it
+stays in the index. Missing art (instance floor maps) is the expected "without art".
+Serving the cache and drawing maps are slice 7. **Before anything runs exports automatically**
+(the launcher or the console, slice 7 or 9), concurrent exports into one cache must be
+coordinated, e.g. a lock file held for the whole export: per-process temporary names keep writers
+from clobbering each other's files, but two writers from different installs or profiles could
+still leave a set of PNGs and an index that do not belong together. A run by hand needs none.
 
 ### 4.7 Bench tab
 

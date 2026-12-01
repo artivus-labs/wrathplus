@@ -17,7 +17,9 @@
 //!
 //! An export is idempotent: a PNG whose tiles have the fingerprint the index recorded, and which is
 //! still there, is not decoded or written again, and the index is rewritten only when it changes.
-//! Files are written to a temporary name and renamed, so a reader never sees half of one.
+//! Files are written to a temporary name and renamed, so a reader never sees half of one. Art the
+//! install holds but cannot read or stitch is a failure ([`Report::failed`]), not missing art.
+//! Concurrent exports into one cache are not coordinated yet (DESIGN.md 4.6).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -85,18 +87,33 @@ pub struct Report {
     pub written: usize,
     /// Maps already up to date.
     pub unchanged: usize,
-    /// Rows with no art (a tile missing), by name.
+    /// Rows with no art (a tile missing), by name: expected, as instances' floor maps have none.
     pub no_art: Vec<String>,
+    /// Maps whose art is there but could not be read or stitched (a corrupt or unreadable archive,
+    /// a malformed tile), with why. An earlier export's PNG of one is kept in the index.
+    pub failed: Vec<(String, String)>,
     /// Whether the index file changed.
     pub index_written: bool,
 }
 
+/// A tile reader over `chain` for [`export`]: a file the chain does not hold is `Ok(None)` (no
+/// art), and a file it holds but cannot read is the error, never mistaken for missing art.
+pub fn chain_reader(chain: &crate::Chain) -> impl FnMut(&str) -> Result<Option<Vec<u8>>> + '_ {
+    move |path| {
+        if !chain.contains(path) {
+            return Ok(None);
+        }
+        chain.read(path).map(Some)
+    }
+}
+
 /// Export every row's art into `out` (created if missing), reading BLP files through `read` (an
-/// archive path to its bytes, `None` when the install has no such file).
+/// archive path to its bytes; `Ok(None)` when the install has no such file, an error when it has
+/// one it cannot read, which [`Report::failed`] records).
 pub fn export(
     rows: &[MapRow],
     out: &Path,
-    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
 ) -> Result<Report> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let before = previous_sources(&out.join(INDEX));
@@ -141,23 +158,40 @@ fn art(
     row: &MapRow,
     out: &Path,
     recorded: Option<&String>,
-    read: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    read: &mut impl FnMut(&str) -> Result<Option<Vec<u8>>>,
     report: &mut Report,
 ) -> Result<Option<String>> {
-    let tiles: Option<Vec<Vec<u8>>> = (1..=TILES)
-        .map(|i| read(&tile_path(&row.name, i)))
-        .collect();
-    let Some(tiles) = tiles.filter(|_| safe_name(&row.name)) else {
+    if !safe_name(&row.name) {
         report.no_art.push(row.name.clone());
         return Ok(None);
+    }
+    let png = out.join(format!("{}.png", row.name));
+    // A failure keeps what an earlier export made, rather than dropping good art from the index.
+    let failed = |why: anyhow::Error, report: &mut Report| -> Result<Option<String>> {
+        report.failed.push((row.name.clone(), format!("{why:#}")));
+        Ok(recorded.filter(|_| png.is_file()).cloned())
+    };
+    let tiles: Result<Option<Vec<Vec<u8>>>> = (1..=TILES)
+        .map(|i| read(&tile_path(&row.name, i)))
+        .collect::<Result<Vec<_>>>()
+        .map(|t| t.into_iter().collect());
+    let tiles = match tiles {
+        Ok(Some(tiles)) => tiles,
+        Ok(None) => {
+            report.no_art.push(row.name.clone());
+            return Ok(None);
+        }
+        Err(why) => return failed(why, report),
     };
     let source = fingerprint(&tiles);
-    let png = out.join(format!("{}.png", row.name));
     if recorded == Some(&source) && png.is_file() {
         report.unchanged += 1;
         return Ok(Some(source));
     }
-    let image = stitch(&row.name, &tiles)?;
+    let image = match stitch(&row.name, &tiles) {
+        Ok(image) => image,
+        Err(why) => return failed(why, report),
+    };
     let mut bytes = Vec::new();
     image
         .write_to(
@@ -170,12 +204,26 @@ fn art(
     Ok(Some(source))
 }
 
-/// Decode the twelve tiles and lay them out, cropped to the map's [`WIDTH`] x [`HEIGHT`].
+/// Decode the twelve tiles and lay them out, cropped to the map's [`WIDTH`] x [`HEIGHT`]. The
+/// contract is the stock art's: exactly twelve tiles, each 256x256; anything else is an error
+/// naming the tile, never partial art.
 pub fn stitch(name: &str, tiles: &[Vec<u8>]) -> Result<image::RgbaImage> {
+    anyhow::ensure!(
+        tiles.len() == TILES as usize,
+        "{name}: {} tiles, expected {TILES} ({COLUMNS} columns of {TILE}x{TILE})",
+        tiles.len()
+    );
     let mut canvas = image::RgbaImage::new(COLUMNS * TILE, TILES / COLUMNS * TILE);
     for (i, bytes) in (0u32..).zip(tiles) {
         let blp = wrathplus_blp::decode(bytes).with_context(|| tile_path(name, i + 1))?;
         let mip = &blp.mips[0];
+        anyhow::ensure!(
+            (mip.width, mip.height) == (TILE, TILE),
+            "{}: {}x{}, expected {TILE}x{TILE}",
+            tile_path(name, i + 1),
+            mip.width,
+            mip.height
+        );
         let tile = image::RgbaImage::from_raw(mip.width, mip.height, mip.rgba.clone())
             .with_context(|| format!("{}: bad pixel buffer", tile_path(name, i + 1)))?;
         let (x, y) = (i % COLUMNS * TILE, i / COLUMNS * TILE);

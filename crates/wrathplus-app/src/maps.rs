@@ -45,15 +45,14 @@ fn export(build: crate::BuildId, args: &[String]) -> Result<String, String> {
         .map_err(|e| format!("opening {}: {e:#}", data.display()))?;
     let catalog =
         wrathplus_formats::load_world_map_area_catalog(&mut chain).map_err(|e| format!("{e:#}"))?;
-    let report = art::export(&art::rows(&catalog), &out, |path| {
-        chain.read_file(path).ok()
-    })
-    .map_err(|e| format!("{e:#}"))?;
-    Ok(format!(
-        "maps: {} written, {} up to date, {} without art, index {}; {} ({:.1} s)",
+    let report = art::export(&art::rows(&catalog), &out, art::chain_reader(&chain))
+        .map_err(|e| format!("{e:#}"))?;
+    let summary = format!(
+        "maps: {} written, {} up to date, {} without art, {} failed, index {}; {} ({:.1} s)",
         report.written,
         report.unchanged,
         report.no_art.len(),
+        report.failed.len(),
         if report.index_written {
             "written"
         } else {
@@ -61,5 +60,15 @@ fn export(build: crate::BuildId, args: &[String]) -> Result<String, String> {
         },
         out.display(),
         started.elapsed().as_secs_f64()
-    ))
+    );
+    if report.failed.is_empty() {
+        return Ok(summary);
+    }
+    // Art the install holds but could not be read is a real failure: each one, then the summary.
+    let failures: Vec<String> = report
+        .failed
+        .iter()
+        .map(|(name, why)| format!("{name}: {why}"))
+        .collect();
+    Err(format!("{}\n{summary}", failures.join("\n")))
 }

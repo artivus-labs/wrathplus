@@ -86,7 +86,7 @@ fn an_export_writes_pngs_and_the_index_then_skips_what_is_up_to_date() {
     ];
     let read = |files: &HashMap<String, Vec<u8>>| {
         let files = files.clone();
-        move |p: &str| files.get(p).cloned()
+        move |p: &str| Ok(files.get(p).cloned())
     };
     let first = export(&rows, &out, read(&files)).unwrap();
     assert_eq!(first.written, 2);
@@ -159,7 +159,10 @@ fn an_export_writes_pngs_and_the_index_then_skips_what_is_up_to_date() {
 fn a_name_that_is_no_plain_word_gets_no_file() {
     let out = scratch("unsafe");
     let files = install(&[("../Elwynn", 1)]);
-    let report = export(&[row(1, "../Elwynn", 12)], &out, |p| files.get(p).cloned()).unwrap();
+    let report = export(&[row(1, "../Elwynn", 12)], &out, |p| {
+        Ok(files.get(p).cloned())
+    })
+    .unwrap();
     assert_eq!(report.no_art, ["../Elwynn"]);
     assert_eq!(report.written, 0);
     let _ = std::fs::remove_dir_all(&out);
@@ -201,8 +204,11 @@ fn the_installed_maps_export() {
         .collect();
     assert_eq!(rows.len(), 3, "{rows:?}");
     let out = scratch("installed");
-    let report = export(&rows, &out, |p| chain.read_file(p).ok()).unwrap();
-    assert_eq!((report.written, report.no_art.len()), (3, 0));
+    let report = export(&rows, &out, chain_reader(&chain)).unwrap();
+    assert_eq!(
+        (report.written, report.no_art.len(), report.failed.len()),
+        (3, 0, 0)
+    );
     let i = index(&out);
     let elwynn = i["maps"]
         .as_array()
@@ -217,5 +223,83 @@ fn the_installed_maps_export() {
     );
     assert!(elwynn["left"].as_f64().unwrap() > elwynn["right"].as_f64().unwrap());
     assert!(elwynn["top"].as_f64().unwrap() > elwynn["bottom"].as_f64().unwrap());
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// Twelve 256x256 tiles or a clear error naming what is wrong, never partial art.
+#[test]
+fn stitch_refuses_tiles_outside_the_twelve_by_256_contract() {
+    let tile = blp(TILE, [1, 2, 3, 255]);
+    let eleven = vec![tile.clone(); 11];
+    let why = format!("{:#}", stitch("Elwynn", &eleven).unwrap_err());
+    assert!(why.contains("11 tiles, expected 12"), "{why}");
+    let mut small = vec![tile.clone(); 12];
+    small[4] = blp(128, [1, 2, 3, 255]);
+    let why = format!("{:#}", stitch("Elwynn", &small).unwrap_err());
+    assert!(
+        why.contains("Elwynn5.blp") && why.contains("128x128, expected 256x256"),
+        "{why}"
+    );
+    assert!(stitch("Elwynn", &vec![tile; 12]).is_ok());
+}
+
+/// Through a real chain: a map with no tiles is "without art", one whose tile the chain holds but
+/// cannot read is a failure with its reason, and a failure keeps the art an earlier export made.
+#[test]
+fn unreadable_art_is_a_failure_not_missing_art() {
+    let root = scratch("chain-root");
+    let out = scratch("chain-out");
+    for (path, bytes) in install(&[("Elwynn", 1), ("Westfall", 2)]) {
+        let file = root.join(path.replace('\\', "/"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+    let chain = || {
+        crate::Chain::from_overrides(
+            crate::AssetOverrides::from_roots([root.clone()]).unwrap(),
+            crate::DataProfile::default(),
+        )
+    };
+    let rows = [
+        row(30, "Elwynn", 12),
+        row(31, "Westfall", 40),
+        row(32, "Naxxramas", 3456),
+    ];
+    let first = export(&rows, &out, chain_reader(&chain())).unwrap();
+    assert_eq!(
+        (first.written, first.no_art.clone()),
+        (2, vec!["Naxxramas".to_string()])
+    );
+    assert!(first.failed.is_empty());
+
+    // The chain still lists Westfall's tile 3, but it can no longer be read.
+    let loaded = chain();
+    std::fs::remove_file(root.join(tile_path("Westfall", 3).replace('\\', "/"))).unwrap();
+    let report = export(&rows, &out, chain_reader(&loaded)).unwrap();
+    assert_eq!(report.no_art, ["Naxxramas"]);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert_eq!(report.failed[0].0, "Westfall");
+    assert!(
+        report.failed[0].1.contains("Westfall3.blp"),
+        "{:?}",
+        report.failed
+    );
+    assert_eq!(report.unchanged, 1);
+    // The earlier PNG stays in the index rather than being dropped.
+    let i = index(&out);
+    assert_eq!(i["maps"][1]["image"], "Westfall.png");
+    assert!(out.join("Westfall.png").is_file());
+
+    // A malformed tile fails the same way, with the stitch's reason.
+    let bad = root.join(tile_path("Elwynn", 2).replace('\\', "/"));
+    std::fs::write(&bad, blp(64, [0, 0, 0, 255])).unwrap();
+    let report = export(&rows[..1], &out, chain_reader(&chain())).unwrap();
+    assert_eq!(report.failed.len(), 1);
+    assert!(
+        report.failed[0].1.contains("64x64, expected 256x256"),
+        "{:?}",
+        report.failed
+    );
+    let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&out);
 }
