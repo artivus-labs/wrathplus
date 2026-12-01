@@ -1,10 +1,10 @@
 # WrathPlus agent console: design (E1, issue #238)
 
-Status: design reviewed by Shannon on 2026-11-30; decisions recorded in section 0. Slices 1 and 2
-are built (section 5). The design was drawn as a separate, uncommitted mockup (a SolidJS SPA on a
-fixture-backed server: the two live agents plus an invented 40-agent raid eval and 20-agent
-battleground, to design for scale). This file is the text of that design, kept current as slices
-land; game-derived files (map art, frames, captures, screenshots) are never committed.
+Status: design reviewed by Shannon on 2026-11-30; decisions recorded in section 0. Slices 1,
+2, 4 and 8 are built (section 5). The design was drawn as a separate, uncommitted mockup (a SolidJS
+SPA on a fixture-backed server: the two live agents plus an invented 40-agent raid eval and
+20-agent battleground, to design for scale). This file is the text of that design, kept current as
+slices land; game-derived files (map art, frames, captures, screenshots) are never committed.
 
 ## 0. Decisions (2026-11-30)
 
@@ -335,7 +335,9 @@ over time), legend plus ≤4 direct labels, a table view.
 5. **Control-port reads** (Rust, built): `world` (with `area_id`, `zone_id`), `/nearby`, `/quests`.
 6. **Map export** (Rust) into the local cache.
 7. **Maps in the console**: clustered world map with table sync; zone map with nearby units.
-8. **Quests & plan, Rules tabs.**
+8. **Quests & plan, Rules tabs** (built): the quest log from the client's `/quests`, falling back
+   to the scorecard's newest sample; rules by lineage with keeps and costs (`server/rules.ts`);
+   repeated log lines folded with a count.
 9. **Launcher link**: Open console / Watch.
 10. **Scores tab**, then per-group charts.
 11. **Bench tab**, once WrathBench's embed mode exists.

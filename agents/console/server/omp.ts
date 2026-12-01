@@ -163,11 +163,16 @@ export class OmpAdapter extends Adapter {
         : [],
       plan: read("plan.md", 8000),
       journal: read("journal.md", 8000),
+      goal: null,
       scores: [],
     };
   }
 
   model(): string | null {
     return this.#fromUsage.model ?? this.#fromLog.model;
+  }
+
+  override newestSample() {
+    return this.#judge?.samples.at(-1);
   }
 }

@@ -247,6 +247,17 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
     }
   }
 
+  /** A read-only control-port GET with the token added here; null without a token to send. */
+  function clientGet(agent: Target, path: string): Promise<Response> | null {
+    let token: string;
+    try {
+      token = tokenFor(home, agent);
+    } catch {
+      return null;
+    }
+    return fetch(`${urlOf(agent)}${path}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000) });
+  }
+
   return Bun.serve({
     port,
     hostname: "127.0.0.1",
@@ -274,6 +285,8 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
       }
       const harness = logs.route(url, () => targets(home));
       if (harness) return harness;
+      const quests = await logs.quests(url, () => targets(home), (agent) => (path) => clientGet(agent, path));
+      if (quests) return quests;
       const match = path.match(/^\/api\/agents\/([^/]+)(\/frame)?$/);
       if (match) {
         const account = decodeURIComponent(match[1]!);

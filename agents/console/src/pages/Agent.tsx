@@ -4,14 +4,17 @@ import { AgentForm, AttachForm, ConfirmRemove } from "../components/AgentForm";
 import { Meter, powerKind, Sigil, StateBadge } from "../components/Bits";
 import { Icon } from "../components/Icon";
 import { PlannerLog, Timeline } from "../components/Log";
+import { QuestsPlan, Rules } from "../components/Notes";
 import { api } from "../lib/api";
 import { LOG_LABELS } from "../../server/log-source";
 import { ago, compact, duration, HARNESS, model, money, race, SPEND } from "../lib/format";
 import type { AgentSummary } from "../lib/types";
 
 const REFRESH_MS = 1000;
-type Tab = "overview" | "log" | "settings";
-const TABS: [Tab, string, string][] = [["overview", "Overview", "eye"], ["log", "Planner log", "brain"], ["settings", "Settings", "edit"]];
+type Tab = "overview" | "log" | "quests" | "rules" | "settings";
+const TABS: [Tab, string, string][] = [
+  ["overview", "Overview", "eye"], ["log", "Planner log", "brain"], ["quests", "Quests & plan", "scroll"], ["rules", "Rules", "flag"], ["settings", "Settings", "edit"],
+];
 
 export default function Agent() {
   const params = useParams();
@@ -21,7 +24,7 @@ export default function Agent() {
   onCleanup(() => clearInterval(tick));
   const [harnesses] = createResource(api.harnesses);
   const [search, setSearch] = useSearchParams();
-  const tab = (): Tab => (search.tab === "settings" || search.tab === "log" ? search.tab : "overview");
+  const tab = (): Tab => TABS.find(([k]) => k === search.tab)?.[0] ?? "overview";
   const [editing, setEditing] = createSignal(false);
   const [removing, setRemoving] = createSignal(false);
   const navigate = useNavigate();
@@ -117,6 +120,8 @@ function Detail(p: { a: AgentSummary; now: number; tab: Tab; onTab: (t: Tab) => 
       <Switch>
         <Match when={p.tab === "settings"}><Settings a={p.a} onEdit={p.onEdit} onRemove={p.onRemove} /></Match>
         <Match when={p.tab === "log"}><PlannerLog id={p.a.id} /></Match>
+        <Match when={p.tab === "quests"}><QuestsPlan a={p.a} now={p.now} /></Match>
+        <Match when={p.tab === "rules"}><Rules a={p.a} now={p.now} /></Match>
         <Match when={p.tab === "overview"}><Overview a={p.a} now={p.now} onLog={() => p.onTab("log")} /></Match>
       </Switch>
     </>

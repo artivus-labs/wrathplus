@@ -194,6 +194,76 @@ export function rulesInModule(source: string, module: string): Rule[] {
   return out;
 }
 
+// -- A rule store (agents/example's rules.json) -----------------------------------------------------
+// Here rather than in agents/example so the console (agents/console/server) reads a store the way
+// the harness does, without the harness's own dependencies.
+
+/** A rule the agent set itself (`rules.json`): what, why, when, and what enforces it. Dropped
+ *  rules stay in the file, marked, as their history. */
+export interface RuleRecord {
+  id: number;
+  rule: string;
+  why: string;
+  /** ISO time it was recorded (rule_set was called). */
+  set_at: string;
+  /** When the agent says it first made the rule, as it gave it (rule_set's `since`): its cost
+   *  counts from here. Absent on rules recorded as they were made, and on older records. */
+  since?: string;
+  applies?: string;
+  /** What carries it out: a module, a fact override, a note in MEMORY.md, a habit. */
+  enforced_by?: string;
+  /** Every reasoned keep, oldest first. */
+  keeps?: RuleKeep[];
+  /** Older files: the last keep only, read as one keep. */
+  kept?: RuleKeep;
+  dropped?: { at: string; why: string };
+  /** The rule this one revised. */
+  replaces?: number;
+}
+
+/** A reasoned keep (rule_keep): when, why, and what the agent said would make it drop the rule. */
+export interface RuleKeep {
+  at: string;
+  because: string;
+  drop_if?: string;
+}
+
+const minute = (iso: string) => `${iso.slice(0, 16).replace("T", " ")}Z`;
+
+export const keepsOf = (r: RuleRecord): RuleKeep[] => r.keeps ?? (r.kept ? [r.kept] : []);
+
+/** A record as a step of its chain of revisions. */
+export function ruleStep(r: RuleRecord): RuleStep {
+  const sinceAt = parseWhen(r.since);
+  return {
+    id: String(r.id),
+    ...(r.replaces !== undefined ? { replaces: String(r.replaces) } : {}),
+    recorded: minute(r.set_at),
+    recordedAt: Date.parse(r.set_at),
+    ...(r.since && sinceAt !== undefined ? { set: r.since, setAt: sinceAt } : {}),
+    keeps: keepsOf(r).map((k) => ({ at: minute(k.at), atMs: Date.parse(k.at), because: k.because, ...(k.drop_if ? { dropIf: k.drop_if } : {}) })),
+  };
+}
+
+/** A record as the shared rule shape, for the reflection's cost lines. With every record (`all`),
+ *  a revision gets its lineage: its cost counts from the first rule of its chain, and the keeps of
+ *  the whole chain are its keeps. */
+export function sharedRule(r: RuleRecord, all: RuleRecord[] = [r]): Rule {
+  const sinceAt = parseWhen(r.since);
+  const chain = revisionChain(all.map(ruleStep), String(r.id));
+  return {
+    id: String(r.id),
+    rule: r.rule,
+    why: r.why,
+    ...(r.since && sinceAt !== undefined ? { set: r.since, setAt: sinceAt } : {}),
+    recorded: minute(r.set_at),
+    ...(Number.isFinite(Date.parse(r.set_at)) ? { recordedAt: Date.parse(r.set_at) } : {}),
+    ...(r.applies ? { applies: r.applies } : {}),
+    ...(r.enforced_by ? { where: r.enforced_by } : {}),
+    ...lineageOf(chain.length ? chain : [ruleStep(r)]),
+  };
+}
+
 /** The rule lines anywhere in a notes file. */
 export function rulesInNotes(text: string, where: string): Rule[] {
   return text.split("\n").flatMap((line) => parseRuleLine(line, where) ?? []);

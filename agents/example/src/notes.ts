@@ -14,7 +14,11 @@ import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { lineageOf, parseWhen, revisionChain, type Rule, type RuleStep } from "../../mcp/src/rules.ts";
+import { keepsOf, parseWhen, type Rule, type RuleKeep, type RuleRecord, sharedRule } from "../../mcp/src/rules.ts";
+
+// The rule store's record shapes and their reading live with the shared rule code, so the console
+// reads rules.json as this harness does.
+export { type RuleKeep, type RuleRecord, sharedRule } from "../../mcp/src/rules.ts";
 
 export interface Todo {
   id: number;
@@ -23,73 +27,7 @@ export interface Todo {
   note?: string;
 }
 
-/** A rule the agent set itself (`rules.json`): what, why, when, and what enforces it. Dropped
- *  rules stay in the file, marked, as their history. */
-export interface RuleRecord {
-  id: number;
-  rule: string;
-  why: string;
-  /** ISO time it was recorded (rule_set was called). */
-  set_at: string;
-  /** When the agent says it first made the rule, as it gave it (rule_set's `since`): its cost
-   *  counts from here. Absent on rules recorded as they were made, and on older records. */
-  since?: string;
-  applies?: string;
-  /** What carries it out: a module, a fact override, a note in MEMORY.md, a habit. */
-  enforced_by?: string;
-  /** Every reasoned keep, oldest first. */
-  keeps?: RuleKeep[];
-  /** Older files: the last keep only, read as one keep. */
-  kept?: RuleKeep;
-  dropped?: { at: string; why: string };
-  /** The rule this one revised. */
-  replaces?: number;
-}
-
-/** A reasoned keep (rule_keep): when, why, and what the agent said would make it drop the rule. */
-export interface RuleKeep {
-  at: string;
-  because: string;
-  drop_if?: string;
-}
-
 const MEMORY_LIMIT = 20_000;
-
-const minute = (iso: string) => `${iso.slice(0, 16).replace("T", " ")}Z`;
-
-const keepsOf = (r: RuleRecord): RuleKeep[] => r.keeps ?? (r.kept ? [r.kept] : []);
-
-/** A record as a step of its chain of revisions (agents/mcp/src/rules.ts). */
-function step(r: RuleRecord): RuleStep {
-  const sinceAt = parseWhen(r.since);
-  return {
-    id: String(r.id),
-    ...(r.replaces !== undefined ? { replaces: String(r.replaces) } : {}),
-    recorded: minute(r.set_at),
-    recordedAt: Date.parse(r.set_at),
-    ...(r.since && sinceAt !== undefined ? { set: r.since, setAt: sinceAt } : {}),
-    keeps: keepsOf(r).map((k) => ({ at: minute(k.at), atMs: Date.parse(k.at), because: k.because, ...(k.drop_if ? { dropIf: k.drop_if } : {}) })),
-  };
-}
-
-/** A record as the shared rule shape (agents/mcp/src/rules.ts), for the reflection's cost lines.
- *  With every record (`all`), a revision gets its lineage: its cost counts from the first rule
- *  of its chain, and the keeps of the whole chain are its keeps. */
-export function sharedRule(r: RuleRecord, all: RuleRecord[] = [r]): Rule {
-  const sinceAt = parseWhen(r.since);
-  const chain = revisionChain(all.map(step), String(r.id));
-  return {
-    id: String(r.id),
-    rule: r.rule,
-    why: r.why,
-    ...(r.since && sinceAt !== undefined ? { set: r.since, setAt: sinceAt } : {}),
-    recorded: minute(r.set_at),
-    ...(Number.isFinite(Date.parse(r.set_at)) ? { recordedAt: Date.parse(r.set_at) } : {}),
-    ...(r.applies ? { applies: r.applies } : {}),
-    ...(r.enforced_by ? { where: r.enforced_by } : {}),
-    ...lineageOf(chain.length ? chain : [step(r)]),
-  };
-}
 
 export class Notes {
   readonly sessions: string;

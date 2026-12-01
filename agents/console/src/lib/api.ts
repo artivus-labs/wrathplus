@@ -1,5 +1,5 @@
 import { type LogQuery, logQuery } from "./logfeed";
-import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessSettings, LogEvent, LogPage } from "./types";
+import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, QuestLog, RulesAnswer } from "./types";
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -41,4 +41,10 @@ export const api = {
   log: (id: string, query: LogQuery) => get<LogPage>(`/api/agents/${at(id)}/log?${logQuery(query)}`),
   /** The newest notable lines across agents: planner words, deaths, levels, quests. */
   feed: (limit = 12) => get<LogEvent[]>(`/api/feed?limit=${limit}`),
+  /** To-dos, plan, journal and session goal, as the harness keeps them. */
+  notes: (id: string) => get<HarnessNotes>(`/api/agents/${at(id)}/notes`),
+  /** Every rule the agent set itself, by lineage, with its keeps and cost. */
+  rules: (id: string) => get<RulesAnswer>(`/api/agents/${at(id)}/rules`),
+  /** The quest log: the client's, else the scorecard's newest sample. */
+  quests: (id: string) => get<QuestLog>(`/api/agents/${at(id)}/quests`),
 };

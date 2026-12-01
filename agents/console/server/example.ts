@@ -11,7 +11,7 @@ import { Tail } from "./tail.ts";
 
 /** What one session file contributes: kept per file, so a file that is replaced or removed takes
  *  exactly its own share out of every total. */
-interface SessionFile { id: string; started: string | null; cost: number; turns: number; deaths: number; quests: number; days: Map<string, number> }
+interface SessionFile { id: string; started: string | null; cost: number; turns: number; deaths: number; quests: number; days: Map<string, number>; goal?: { at: string; text: string } }
 interface Window { at: string; score: Record<string, unknown> }
 
 /** The `[Now: …]` status a wake-up carries, and the screenshot marker: the log has them elsewhere. */
@@ -128,6 +128,7 @@ export class ExampleAdapter extends Adapter {
     if (!r.at || !r.kind || typeof r.text !== "string") return;
     let file = this.#files.get(name);
     if (!file) this.#files.set(name, (file = { id: r.session ?? name.replace(/\.jsonl$/, ""), started: r.at, cost: 0, turns: 0, deaths: 0, quests: 0, days: new Map() }));
+    if (r.kind === "goal") file.goal = { at: r.at, text: clean(r.text).replace(/^Your goal:\s*/, "") };
     if (r.kind === "turn end") {
       file.turns++;
       const cost = Number(COST.exec(r.text)?.[1]);
@@ -191,11 +192,16 @@ export class ExampleAdapter extends Adapter {
         : [],
       plan: null,
       journal: null,
+      goal: [...this.#files.keys()].sort().reverse().map((f) => this.#files.get(f)!.goal).find(Boolean) ?? null,
       scores: this.#windows.slice(-100).map((w) => ({ at: w.at, ...w.score })),
     };
   }
 
   model(): string | null {
     return null;
+  }
+
+  override newestSample() {
+    return this.#judge?.samples.at(-1);
   }
 }

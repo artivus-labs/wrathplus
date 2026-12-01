@@ -52,6 +52,8 @@ test("sessions are read in order, spend comes from each turn's running cost, and
   expect(m.session).toEqual({ id: "bbbbbbbb-2", started: iso(now - 2 * HOUR) });
   expect(m.spend).toEqual({ session: 0.5, lifetime: 3.5, today: dayOf(now - 2 * HOUR) === dayOf(now) ? 0.5 : 0 });
   expect(m.turns).toBe(1);
+  // The goal last given to a session, its "Your goal:" lead-in dropped.
+  expect(a.notes().goal).toEqual({ at: iso(now - 48 * HOUR), text: "Level up." });
 
   record(cur, "bbbbbbbb-2", now - HOUR, "events", "Game events:\n- You died.");
   record(cur, "bbbbbbbb-2", now - HOUR + 5, "turn end", "[done after 1 turns, $1.25 equivalent]");

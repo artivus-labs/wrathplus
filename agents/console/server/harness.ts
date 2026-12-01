@@ -6,6 +6,8 @@
 //   GET /api/agents/:id/log?q=&kinds=&before=&after=&limit=   a page of events, newest first
 //   GET /api/agents/:id/metrics                                XP/h, deaths, quests, spend, turns
 //   GET /api/agents/:id/notes                                  to-dos, rules, plan, journal, scores
+//   GET /api/agents/:id/rules                                  every rule by lineage, with keeps and cost
+//   GET /api/agents/:id/quests                                 the quest log (`quests`: it asks the client)
 //   GET /api/feed?limit=                                       the newest notable events across agents
 //
 // Live updates are by polling with `after` (the newest seq the page has): the console already polls
@@ -18,6 +20,8 @@ import { type Adapter, emptyMetrics, feed, type Metrics, page, parseKinds, round
 import { ExampleAdapter } from "./example.ts";
 import { type LogSource, logSourceOf } from "./log-source.ts";
 import { OmpAdapter } from "./omp.ts";
+import { type ClientGet, QuestReader } from "./quests.ts";
+import { rulesOf, SamplesFile } from "./rules.ts";
 
 /** What the server knows of an agent (the dashboard's target): its account, and `logs`
  *  (`log-source.ts`) when its record gives them, the same for launcher and attached agents. */
@@ -58,6 +62,8 @@ export function adapterFor(agent: string, source: LogSource): Adapter {
 
 export class HarnessLogs {
   #adapters = new Map<string, { key: string; adapter: Adapter; declared: boolean }>();
+  #samples = new Map<string, SamplesFile>();
+  #quests = new QuestReader();
   /** This server's incarnation: new at every start, sent with every log page and metrics. A seq
    *  is only meaningful with the incarnation that numbered it (a restarted server numbers the same
    *  lines afresh, possibly to the same or higher seqs). */
@@ -104,7 +110,7 @@ export class HarnessLogs {
       const limit = Number(url.searchParams.get("limit")) || 30;
       return Response.json(feed(all, Math.min(200, limit)));
     }
-    const m = url.pathname.match(/^\/api\/agents\/([^/]+)\/(log|metrics|notes)$/);
+    const m = url.pathname.match(/^\/api\/agents\/([^/]+)\/(log|metrics|notes|rules)$/);
     if (!m) return null;
     const account = decodeURIComponent(m[1]!);
     const agent = agents().find((a) => a.account === account);
@@ -112,10 +118,16 @@ export class HarnessLogs {
     const held = this.adapter(agent);
     const kind = held?.adapter.kind ?? null;
     switch (m[2]) {
+      case "rules": {
+        const source = sourceOf(this.home, agent)?.source ?? null;
+        let samples = this.#samples.get(agent.account);
+        if (!samples) this.#samples.set(agent.account, (samples = new SamplesFile()));
+        return Response.json(rulesOf(source, samples));
+      }
       case "metrics":
         return Response.json({ harness: kind, incarnation: this.incarnation, ...(held ? rounded(held.adapter.metrics()) : emptyMetrics()) });
       case "notes":
-        return Response.json({ harness: kind, ...(held ? held.adapter.notes() : { todos: [], rules: [], plan: null, journal: null, scores: [] }) });
+        return Response.json({ harness: kind, ...(held ? held.adapter.notes() : { todos: [], rules: [], plan: null, journal: null, goal: null, scores: [] }) });
       default: {
         const p = url.searchParams;
         const num = (k: string) => {
@@ -133,5 +145,17 @@ export class HarnessLogs {
         return Response.json({ harness: kind, incarnation: this.incarnation, session: a?.metrics().session ?? null, ...page(a?.events ?? [], query, { epoch: a?.epoch ?? 0, trimmed: a?.trimmed ?? 0 }) });
       }
     }
+  }
+
+  /** `GET /api/agents/:id/quests`, or null for another path: the client's `/quests` through `get`
+   *  (which adds the token), else the scorecard's newest sample (`quests.ts`). */
+  async quests<T extends AgentRecord>(url: URL, agents: () => T[], get: (agent: T) => ClientGet): Promise<Response | null> {
+    const m = url.pathname.match(/^\/api\/agents\/([^/]+)\/quests$/);
+    if (!m) return null;
+    const account = decodeURIComponent(m[1]!);
+    const agent = agents().find((a) => a.account === account);
+    if (!agent) return Response.json({ error: "no such agent" }, { status: 404 });
+    const held = this.adapter(agent);
+    return Response.json(await this.#quests.read(account, get(agent), () => held?.adapter.newestSample()));
   }
 }
