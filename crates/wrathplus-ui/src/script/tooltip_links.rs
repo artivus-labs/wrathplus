@@ -94,7 +94,7 @@ impl super::UiScript {
             });
             if let Ok(wrapper) = wrapper {
                 if let Err(e) = set_quest(&self.lua, &wrapper, quest_id) {
-                    self.model_mut().record_script_error(e.to_string());
+                    self.model_mut().record_script_error(&e);
                 }
             }
         }

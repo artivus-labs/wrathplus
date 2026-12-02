@@ -1499,7 +1499,10 @@ impl UiScript {
     /// through the `geterrorhandler` global; FrameXML installs `_ERRORMESSAGE`, the ScriptErrors
     /// dialog (`BasicControls.xml:16`). With none installed the error stays on the host channel,
     /// [`UiScript::errors`], alone; a handler that raises is recorded there only and stops the
-    /// batch, so the path cannot recurse.
+    /// batch, so the path cannot recurse. Labelled: 12340 runs the handler at the raise, as the
+    /// protected call's message handler, where `debugstack` sees the failing stack, a `*:` chunk
+    /// name becomes the failing frame's name (`0x817de0`) and a non-string error reads
+    /// `UNKNOWN ERROR`; this drain runs after the unwind with the raise's string as Lua formed it.
     pub fn dispatch_script_errors_to_handler(&mut self) {
         let pending = std::mem::take(&mut self.model_mut().pending_error_dispatch);
         if pending.is_empty() {
@@ -1548,7 +1551,7 @@ impl UiScript {
     }
 
     fn push_error(&self, e: mlua::Error) {
-        self.model_mut().record_script_error(e.to_string());
+        self.model_mut().record_script_error(&e);
     }
 }
 

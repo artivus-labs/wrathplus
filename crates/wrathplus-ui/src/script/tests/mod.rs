@@ -200,11 +200,10 @@ fn a_chosen_error_handler_hears_engine_caught_errors_and_none_leaves_the_host_ch
         .unwrap();
     s.fire_event("ERROR_PROBE", vec![]);
     s.dispatch_script_errors_to_handler();
-    assert!(
-        s.eval::<String>("return caught[1]")
-            .unwrap()
-            .contains("boom from a handler"),
-        "the chosen handler received the engine-caught error"
+    assert_eq!(
+        s.eval::<String>("return caught[1]").unwrap(),
+        "[string \"(chunk)\"]:1: boom from a handler",
+        "the chosen handler received the raise's own message, no mlua prefix or traceback"
     );
     assert_eq!(
         s.take_errors()
