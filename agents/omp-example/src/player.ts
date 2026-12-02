@@ -9,6 +9,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AgentClient } from "../../mcp/src/client.ts";
+import { GEAR_LUA, gearLineFrom } from "../../mcp/src/gear.ts";
 import { overrideLines, overridesInFolder } from "../../mcp/src/hygiene.ts";
 import { openTrials, parseLedger } from "../../mcp/src/judge.ts";
 import { judgeFolder, latestSamplesFile, readSamples } from "../../mcp/src/rules.ts";
@@ -193,7 +194,20 @@ class Player {
     const evidence =
       reason === "checkin" || reason === "reflect" ? [...this.repeats.take(), ...this.evidence.take(), ...(await this.passed())] : [];
     const review = reason === "checkin" || reason === "reflect" ? await this.review() : undefined;
+    if (review) {
+      const gear = await this.gear();
+      if (gear) review.gear = gear;
+    }
     return wakeMessage(reason, lines, status, this.s.checkinMinutes, evidence, review);
+  }
+
+  /** Worn gear's wear in one line when anything is broken or under 20%, else null. */
+  async gear(): Promise<string | null> {
+    try {
+      return gearLineFrom(await this.client.lua(GEAR_LUA));
+    } catch {
+      return null;
+    }
   }
 
   async modulesFolder(): Promise<string | undefined> {
