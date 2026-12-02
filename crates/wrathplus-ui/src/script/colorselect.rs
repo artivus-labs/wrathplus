@@ -268,7 +268,7 @@ pub(super) fn fire_color_select(lua: &Lua, t: &Table, r: f64, g: f64, b: f64) ->
     ) {
         lua.app_data_mut::<Model>()
             .expect("model app_data")
-            .record_script_error(e.to_string());
+            .record_script_error(&e);
     }
     Ok(())
 }

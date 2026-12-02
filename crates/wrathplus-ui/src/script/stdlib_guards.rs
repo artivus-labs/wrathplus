@@ -5,7 +5,8 @@
 //! through `luaL_error` (`0x84f280`): `luaL_where(L, 1)` (`0x84f210`, `lua_getinfo "Sl"`) then the
 //! message, so the text carries `src:line: ` when a Lua function called the verb and nothing when
 //! C did (`pcall(Verb)`). The guards turn that userdata back into the reference's string wherever
-//! Lua can catch it; the host's own error text is left as mlua writes it.
+//! Lua can catch it, the error handler included; the host's own error text is left as mlua writes
+//! it.
 
 use mlua::{Lua, MultiValue, Value};
 
@@ -93,6 +94,22 @@ const BARE_RAISES: [&str; 3] = [
     "Usage: PlayMusic(",
     "Usage: PlaySoundFile(",
 ];
+
+impl crate::script::Model {
+    /// Records a caught script error: mlua's text for the host and the retained log, the raise's
+    /// own string for the Lua error handler. A raise in the handler goes to `errors` alone.
+    pub(crate) fn record_script_error(&mut self, e: &mlua::Error) {
+        self.record_script_error_as(e.to_string(), e);
+    }
+
+    /// [`Self::record_script_error`] under the host's own wording of the error.
+    pub(crate) fn record_script_error_as(&mut self, host: String, e: &mlua::Error) {
+        use crate::script::diagnostics::DiagnosticKind;
+        self.diagnostics.record(DiagnosticKind::Error, &host);
+        self.pending_error_dispatch.push(stock_message(e));
+        self.errors.push(host);
+    }
+}
 
 /// An mlua error as the string the reference's raise would have left: the root cause's bare
 /// message, positioned at the verb's caller as `luaL_where(L, 1)` would.

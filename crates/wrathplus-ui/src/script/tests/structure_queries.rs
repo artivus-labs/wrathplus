@@ -132,4 +132,24 @@ fn the_structure_queries_report_the_structure() {
         "SQChildA SQChildC ",
         "a reparented child is gone from its old parent's list"
     );
+
+    // ── XML Button regions (`0x96fed0`): `<Layers>` first, then the state textures and the label
+    //    as the loop meets them; `text=` and a CheckButton's own textures come after the loop.
+    let doc = crate::framexml::parse(
+        r#"<Ui><Button name="SQButton"><Layers><Layer><Texture name="$parentIcon"/></Layer></Layers>
+            <HighlightTexture name="$parentH"/><ButtonText name="$parentText"/>
+            <NormalTexture name="$parentN"/></Button>
+            <CheckButton name="SQCheck" text="X"><CheckedTexture name="$parentC"/></CheckButton></Ui>"#,
+    )
+    .unwrap();
+    assert!(crate::loader::load(&s, &doc, &|_| None).errors.is_empty());
+    assert_eq!(
+        s.eval::<String>(
+            "local n = '' for _, f in ipairs({ SQButton, SQCheck }) do for _, v in \
+             ipairs({ f:GetRegions() }) do n = n .. (v:GetName() or v:GetObjectType()) .. ' ' end \
+             n = n .. '| ' end return n"
+        )
+        .unwrap(),
+        "SQButtonIcon SQButtonH SQButtonText SQButtonN | FontString SQCheckC | "
+    );
 }

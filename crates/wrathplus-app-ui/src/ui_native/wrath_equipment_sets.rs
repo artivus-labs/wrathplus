@@ -39,6 +39,7 @@ pub(crate) fn feed_equipment_sets(
     self_q: Query<&ObjectStore, With<SelfPlayer>>,
     objects: Objects,
     commands: Res<NetCommands>,
+    bank: Option<Res<crate::ui_bank::BankOpen>>,
     mut last: Local<crate::app_core::vm_memo::VmMemo<Option<Vec<EquipmentSetView>>>>,
 ) {
     let Some(mut script) = script else {
@@ -53,19 +54,21 @@ pub(crate) fn feed_equipment_sets(
             Command::EquipmentSetDelete { set_guid },
         ));
     }
-    // Where each carried item is now: equipped slots and bag slots, by GUID.
+    // Where each carried item is now, by GUID: equipped, bags, and the bank while it is open, as
+    // `GetEquipmentSetLocations` searches it only then (the banker GUID, `0x57b8d0`).
+    let scope = if bank.is_some_and(|b| b.is_open()) {
+        crate::inventory::InventoryScope::QUEST_ITEMS
+    } else {
+        crate::inventory::InventoryScope::DEFAULT
+    };
     let carried: HashMap<u64, (u8, u8)> = self_q
         .iter()
         .next()
         .map(|store| {
-            crate::inventory::collect_inventory(
-                &store.0,
-                &objects,
-                crate::inventory::InventoryScope::DEFAULT,
-            )
-            .into_iter()
-            .map(|(bag, slot, guid)| (guid, (bag, slot)))
-            .collect()
+            crate::inventory::collect_inventory(&store.0, &objects, scope)
+                .into_iter()
+                .map(|(bag, slot, guid)| (guid, (bag, slot)))
+                .collect()
         })
         .unwrap_or_default();
     let mut worn = [0u64; EQUIPMENT_SLOTS];
@@ -80,7 +83,11 @@ pub(crate) fn feed_equipment_sets(
         }
     }
     let entry = |guid| objects.object(guid).and_then(|o| o.object_entry());
-    let views: Vec<EquipmentSetView> = sets.sets.values().map(|s| set_view(s, &entry)).collect();
+    let views: Vec<EquipmentSetView> = sets
+        .sets
+        .values()
+        .map(|s| set_view(s, &entry, &carried))
+        .collect();
     let (last, reset) = last.get_reset(&script);
     if reset || last.as_ref() != Some(&views) {
         *last = Some(views.clone());
@@ -88,19 +95,50 @@ pub(crate) fn feed_equipment_sets(
     }
 }
 
-/// One set as the VM reads it: the server's index is 12340's record id (`[rec+0x10]`), and each
-/// worn item is its entry, 0 while unknown.
-fn set_view(set: &EquipmentSet, entry: &dyn Fn(u64) -> Option<u32>) -> EquipmentSetView {
+/// One set as the VM reads it: the server's index is 12340's record id (`[rec+0x10]`), each item
+/// its entry, -1 for an unknown object (`0x5aef90`), and where it is (`0x5ae860`): the first slot
+/// naming a carried item takes its place, and any other slot -1.
+fn set_view(
+    set: &EquipmentSet,
+    entry: &dyn Fn(u64) -> Option<u32>,
+    carried: &HashMap<u64, (u8, u8)>,
+) -> EquipmentSetView {
+    let raw = |item: u64, known: Option<i32>| match item {
+        0 => 0,
+        IGNORED => EQUIPMENT_SET_IGNORED_SLOT as i32,
+        _ => known.unwrap_or(-1),
+    };
+    let mut placed = std::collections::HashSet::new();
     EquipmentSetView {
         id: set.index,
         name: set.name.clone(),
         icon: set.icon.clone(),
-        items: set.items.map(|item| match item {
-            0 => 0,
-            IGNORED => EQUIPMENT_SET_IGNORED_SLOT,
-            guid => entry(guid).unwrap_or(0),
+        items: set
+            .items
+            .map(|item| raw(item, entry(item).map(|e| e as i32))),
+        locations: set.items.map(|item| {
+            let at = carried
+                .get(&item)
+                .and_then(|&(bag, slot)| location(bag, slot));
+            raw(item, at.filter(|_| placed.insert(item)))
         }),
         locked: false,
+    }
+}
+
+/// `GetEquipmentSetLocations`' code for a wire position (`0x5ae860`): worn `0x100000 + slot + 1`,
+/// backpack and bags `0x300000 | bag << 8 | slot + 1` (backpack 0, bags 1-4), bank
+/// `0x400000 + slot + 1`, bank bags `0x600000 | bag << 8 | slot + 1` (1-7). The keyring and the
+/// bag slots themselves are not searched.
+fn location(bag: u8, slot: u8) -> Option<i32> {
+    let (bag, slot) = (i32::from(bag), i32::from(slot));
+    match (bag, slot) {
+        (255, 0..=18) => Some(0x100001 + slot),
+        (255, 23..=38) => Some(0x300001 + slot - 23),
+        (19..=22, _) => Some(0x300000 | (bag - 18) << 8 | (slot + 1)),
+        (255, 39..=66) => Some(0x400001 + slot),
+        (67..=73, _) => Some(0x600000 | (bag - 66) << 8 | (slot + 1)),
+        _ => None,
     }
 }
 

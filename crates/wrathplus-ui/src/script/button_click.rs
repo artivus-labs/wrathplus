@@ -105,7 +105,7 @@ pub(crate) fn click_button(lua: &Lua, id: u32, button: &str, down: bool, scripte
         if let Err(e) = event::fire_widget_handler(lua, id, script, args) {
             lua.app_data_mut::<Model>()
                 .expect("model app_data")
-                .record_script_error(e.to_string());
+                .record_script_error(&e);
         }
     }
     swap_clicked(lua, outer);

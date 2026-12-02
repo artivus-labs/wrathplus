@@ -149,6 +149,19 @@ fn a_full_manager_saves_nothing_new() {
         None
     );
     // The VM's view keeps the server's index as the record id (`[rec+0x10]`).
-    let view = set_view(&sets.sets[&7], &|_| Some(40_000));
+    let view = set_view(&sets.sets[&7], &|_| Some(40_000), &HashMap::new());
     assert_eq!((view.id, view.items[0], view.items[4]), (7, 40_000, 1));
+    // Worn, in bag 2, worn twice, gone, ignored, empty, in bank bag 1 and in the bank.
+    let mut set = set(0, 1, "Where");
+    set.items[..8].copy_from_slice(&[10, 11, 10, 12, IGNORED, 0, 13, 14]);
+    let carried = HashMap::from([
+        (10, (255, 4)),
+        (11, (20, 2)),
+        (13, (67, 0)),
+        (14, (255, 39)),
+    ]);
+    let view = set_view(&set, &|g| (g != 12).then_some(9), &carried);
+    assert_eq!(view.items[..8], [9, 9, 9, -1, 1, 0, 9, 9]);
+    let at = [0x100005, 0x300203, -1, -1, 1, 0, 0x600101, 0x400028];
+    assert_eq!(view.locations[..8], at);
 }

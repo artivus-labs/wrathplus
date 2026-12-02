@@ -21,7 +21,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         if let Err(e) = fired {
             lua.app_data_mut::<Model>()
                 .expect("model app_data")
-                .record_script_error(e.to_string());
+                .record_script_error(&e);
         }
         Ok(())
     })?;

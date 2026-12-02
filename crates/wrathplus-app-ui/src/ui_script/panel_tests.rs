@@ -53,6 +53,12 @@ fn shipped_gossip_frame_drives_end_to_end() {
     assert!(s
         .eval::<bool>("return NUMGOSSIPBUTTONS == 32 and GossipTitleButton32 ~= nil")
         .unwrap());
+    // A row's label is its third region, after the icon and the highlight (document order).
+    assert!(s
+        .eval::<bool>(
+            "return select(3, GossipTitleButton1:GetRegions()):IsObjectType('FontString')"
+        )
+        .unwrap());
 
     s.resolve();
     let vendor_icon = |quads: &[ExtractedQuad]| {

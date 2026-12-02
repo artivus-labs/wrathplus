@@ -353,7 +353,7 @@ pub(super) fn fire_cleared(lua: &Lua, h: FrameHandle) {
     if let Err(e) = event::fire_widget_handler(lua, id, "OnTooltipCleared", Vec::new()) {
         lua.app_data_mut::<Model>()
             .expect("model app_data")
-            .record_script_error(e.to_string());
+            .record_script_error(&e);
     }
 }
 
@@ -374,7 +374,7 @@ pub(super) fn finish_content(lua: &Lua, h: FrameHandle, script: &'static str) {
         if let Err(e) = event::fire_widget_handler(lua, id, script, Vec::new()) {
             lua.app_data_mut::<Model>()
                 .expect("model app_data")
-                .record_script_error(e.to_string());
+                .record_script_error(&e);
         }
     }
     show_or_hide_empty(lua, h);

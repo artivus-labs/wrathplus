@@ -137,11 +137,9 @@ fn group(lua: &Lua, parent: Table, name: Option<String>) -> mlua::Result<Table> 
     t.raw_set("_looping", "NONE")?;
     t.set(
         "CreateAnimation",
-        lua.create_function(
-            |lua, (t, kind, name): (Table, Option<String>, Option<String>)| {
-                animation(lua, t, kind.unwrap_or_else(|| "Animation".into()), name)
-            },
-        )?,
+        lua.create_function(|lua, (t, kind, name): (Table, Value, Option<String>)| {
+            animation(lua, t, animation_kind(&kind), name)
+        })?,
     )?;
     t.set(
         "GetAnimations",
@@ -268,15 +266,28 @@ fn install_controls(lua: &Lua, t: &Table) -> mlua::Result<()> {
     }
     Ok(())
 }
-fn animation(lua: &Lua, parent: Table, kind: String, name: Option<String>) -> mlua::Result<Table> {
-    if !matches!(
-        kind.as_str(),
-        "Animation" | "Alpha" | "Translation" | "Scale" | "Rotation"
-    ) {
-        return Err(mlua::Error::runtime("unknown animation type"));
-    }
+/// `CreateAnimation`'s type (`0x4a7e00`), matched with `_strnicmp` (`0x76e780`); an unknown, nil or
+/// empty one makes the base Animation, no error. Gaps: `Path` with its control points, and arg 4,
+/// the inherits template.
+fn animation_kind(kind: &Value) -> &'static str {
+    const KINDS: [&str; 5] = ["Animation", "Translation", "Rotation", "Scale", "Alpha"];
+    let Value::String(s) = kind else {
+        return "Animation";
+    };
+    let s = s.to_string_lossy();
+    KINDS
+        .into_iter()
+        .find(|k| k.eq_ignore_ascii_case(&s))
+        .unwrap_or("Animation")
+}
+fn animation(
+    lua: &Lua,
+    parent: Table,
+    kind: &'static str,
+    name: Option<String>,
+) -> mlua::Result<Table> {
     let t = lua.create_table()?;
-    common(lua, &t, &parent, name, &kind)?;
+    common(lua, &t, &parent, name, kind)?;
     for (key, suffix, initial) in [
         ("_duration", "Duration", 0.0),
         ("_start_delay", "StartDelay", 0.0),
@@ -326,7 +337,7 @@ fn animation(lua: &Lua, parent: Table, kind: String, name: Option<String>) -> ml
                 .raw_get::<Option<Table>>("_parent")
         })?,
     )?;
-    transforms::install(lua, &t, &kind)?;
+    transforms::install(lua, &t, kind)?;
     install_controls(lua, &t)?;
     let children: Table = parent.raw_get("_animations")?;
     children.raw_set(children.raw_len() + 1, t.clone())?;
@@ -533,7 +544,11 @@ mod tests {
     #[test]
     fn alpha_bounce_pause_and_stop_restore_owner() {
         let mut s = UiScript::new().unwrap();
-        s.run(r#"f=CreateFrame('Frame','AnimationTest'); g=f:CreateAnimationGroup(); g:SetLooping('BOUNCE'); a=g:CreateAnimation('Alpha'); a:SetChange(-0.7); a:SetDuration(1); a:Play()"#).unwrap();
+        s.run(r#"f=CreateFrame('Frame','AnimationTest'); g=f:CreateAnimationGroup(); g:SetLooping('BOUNCE'); a=g:CreateAnimation('ALPHA'); a:SetChange(-0.7); a:SetDuration(1); a:Play()"#).unwrap();
+        assert_eq!(
+            s.eval::<String>("local h = f:CreateAnimationGroup() return a:GetObjectType()..h:CreateAnimation('Spin'):GetObjectType()..h:CreateAnimation(''):GetObjectType()").unwrap(),
+            "AlphaAnimationAnimation"
+        );
         s.tick(0.5);
         assert!((s.eval::<f64>("return f:GetAlpha()").unwrap() - 165.0 / 255.0).abs() < 1e-9);
         s.run("a:Pause()").unwrap();

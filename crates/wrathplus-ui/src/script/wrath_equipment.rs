@@ -21,8 +21,10 @@ pub struct EquipmentSetView {
     pub name: String,
     /// The icon's file name under `Interface\Icons`, as the server stores it.
     pub icon: String,
-    /// Per slot: 0 empty, [`EQUIPMENT_SET_IGNORED_SLOT`], else the item id (0 while unknown).
-    pub items: [u32; EQUIPMENT_SET_SLOTS],
+    /// Per slot: 0 empty, [`EQUIPMENT_SET_IGNORED_SLOT`], -1 an unknown item object, else its id.
+    pub items: [i32; EQUIPMENT_SET_SLOTS],
+    /// Per slot, `GetEquipmentSetLocations`' code: 0, 1 and -1 as in `items`, else where it is.
+    pub locations: [i32; EQUIPMENT_SET_SLOTS],
     /// `EquipmentSetContainsLockedItems`.
     pub locked: bool,
 }
@@ -57,8 +59,17 @@ impl UiScript {
     pub fn set_equipment_sets(&mut self, sets: Vec<EquipmentSetView>) {
         let changed = match self.lua.app_data_mut::<State>() {
             Some(mut state) if state.sets != sets => {
+                // A moved item changes `locations` alone, which is no set change.
+                let moved = state.sets.len() == sets.len()
+                    && state.sets.iter().zip(&sets).all(|(a, b)| {
+                        let a = EquipmentSetView {
+                            locations: b.locations,
+                            ..a.clone()
+                        };
+                        a == *b
+                    });
                 state.sets = sets;
-                true
+                !moved
             }
             _ => false,
         };
@@ -213,25 +224,41 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             }
         })?,
     )?;
-    globals.set(
-        "GetEquipmentSetItemIDs",
-        lua.create_function(|lua, (name, out): (Value, Option<Table>)| {
-            let usage = "Usage: GetEquipmentSetItemIDs(\"setName\" [, returnTable])";
-            let name = binding_abi::string_arg(lua, name, usage)?;
-            // A missing set must not touch a caller's table (0x5AEF90).
-            let Some(set) = find(lua, &name) else {
-                return Ok(MultiValue::new());
-            };
-            let out = match out {
-                Some(t) => t,
-                None => lua.create_table()?,
-            };
-            for (slot, item) in set.items.iter().enumerate() {
-                out.raw_set(slot + 1, *item)?;
-            }
-            Ok(MultiValue::from_vec(vec![Value::Table(out)]))
-        })?,
-    )?;
+    // A missing set touches no table (`0x5aef90`, `0x5ae860`); `GetEquipmentSetItemIDs` fills a
+    // fresh table for any non-table second argument, `GetEquipmentSetLocations` raises its usage.
+    for (global, usage) in [
+        (
+            "GetEquipmentSetItemIDs",
+            "Usage: GetEquipmentSetItemIDs(\"setName\" [, returnTable])",
+        ),
+        (
+            "GetEquipmentSetLocations",
+            "Usage: GetEquipmentSetLocations(\"setName\" [, returnTable])",
+        ),
+    ] {
+        let locations = global == "GetEquipmentSetLocations";
+        globals.set(
+            global,
+            lua.create_function(move |lua, (name, out): (Value, Value)| {
+                if locations && !matches!(out, Value::Nil | Value::Table(_)) {
+                    return Err(mlua::Error::runtime(usage));
+                }
+                let name = binding_abi::string_arg(lua, name, usage)?;
+                let Some(set) = find(lua, &name) else {
+                    return Ok(MultiValue::new());
+                };
+                let out = match out {
+                    Value::Table(t) => t,
+                    _ => lua.create_table()?,
+                };
+                let values = if locations { set.locations } else { set.items };
+                for (slot, value) in values.iter().enumerate() {
+                    out.raw_set(slot + 1, *value)?;
+                }
+                Ok(MultiValue::from_vec(vec![Value::Table(out)]))
+            })?,
+        )?;
+    }
     globals.set(
         "EquipmentSetContainsLockedItems",
         lua.create_function(|lua, name: Value| {
@@ -404,13 +431,15 @@ mod tests {
 
     fn view(name: &str, icon: &str) -> super::EquipmentSetView {
         let mut items = [0; super::EQUIPMENT_SET_SLOTS];
-        items[0] = 40_000;
-        items[4] = super::EQUIPMENT_SET_IGNORED_SLOT;
+        (items[0], items[4], items[5]) = (40_000, 1, -1);
+        let mut locations = items;
+        locations[0] = 0x100001;
         super::EquipmentSetView {
             id: 0,
             name: name.into(),
             icon: icon.into(),
             items,
+            locations,
             locked: false,
         }
     }
@@ -435,7 +464,11 @@ mod tests {
         };
         let sets = vec![view("Tank", "INV_Shield_06"), heal];
         ui.set_equipment_sets(sets.clone());
-        ui.set_equipment_sets(sets);
+        ui.set_equipment_sets(sets.clone());
+        // An item moved into a bag changes its location only: no event.
+        let mut moved = sets;
+        moved[0].locations[0] = 0x300203;
+        ui.set_equipment_sets(moved);
         ui.equipment_swap_finished(true, Some("Heal".into()));
         ui.tick(0.0);
         ui.run(
@@ -449,9 +482,18 @@ mod tests {
             local icon, id = GetEquipmentSetInfoByName('Heal')
             assert(icon == 'Spell_Holy_Heal' and id == 2, icon)
             local ids = GetEquipmentSetItemIDs('Tank')
-            assert(#ids == 19 and ids[1] == 40000 and ids[5] == 1 and ids[2] == 0)
+            assert(#ids == 19 and ids[1] == 40000 and ids[5] == 1 and ids[2] == 0 and ids[6] == -1)
             local mine = {}
             assert(GetEquipmentSetItemIDs('Tank', mine) == mine and mine[1] == 40000)
+            assert(GetEquipmentSetItemIDs('Tank', 5)[1] == 40000)
+            local at = GetEquipmentSetLocations('Tank', mine)
+            assert(at == mine and #at == 19 and at[1] == 0x300203 and at[2] == 0 and at[5] == 1)
+            assert(at[6] == -1 and select('#', GetEquipmentSetLocations('missing', mine)) == 0)
+            local usage = 'Usage: GetEquipmentSetLocations("setName" [, returnTable])'
+            for _, args in ipairs({ {}, { 'Tank', 5 } }) do
+                local ok, err = pcall(GetEquipmentSetLocations, unpack(args))
+                assert(not ok and err:find(usage, 1, true), err)
+            end
             assert(EquipmentSetContainsLockedItems('Tank') == false)
             assert(select('#', GetEquipmentSetInfo(3)) == 0)
         "#,
@@ -573,7 +615,7 @@ mod tests {
                 assert(not pcall(GetEquipmentSetInfo,arg))
             end
             assert(not pcall(GetEquipmentSetInfo))
-            for _,query in ipairs({GetEquipmentSetInfoByName,GetEquipmentSetItemIDs,EquipmentSetContainsLockedItems}) do
+            for _,query in ipairs({GetEquipmentSetInfoByName,GetEquipmentSetItemIDs,GetEquipmentSetLocations,EquipmentSetContainsLockedItems}) do
                 assert(not pcall(query))
                 assert(not pcall(query,false))
                 assert(not pcall(query,{}))
