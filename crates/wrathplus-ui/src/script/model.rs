@@ -674,14 +674,14 @@ pub(crate) struct Model {
     pub(crate) bank_purchase: bool,
     pub(crate) bank_close: bool,
 
-    /// The open trainer, its buys, selection and close. The selection is a spell id, since
-    /// filters, collapses and re-lists all move row numbers.
+    /// The open trainer, its buys, selection (a spell id, as every rebuild moves rows) and close.
     pub(crate) trainer: Option<trainer::TrainerState>,
     pub(crate) trainer_buys: Vec<u32>,
     pub(crate) trainer_selection: Option<u32>,
     pub(crate) trainer_close: bool,
-    /// Collapsed skill-line ids, kept across a re-push and cleared when the trainer closes.
+    /// Folded lines (`0xc0e4b0`, cleared on close too) and the line filter (`0xc0e4ac`): per list.
     pub(crate) trainer_collapsed: HashSet<u32>,
+    pub(crate) trainer_line_mask: u32,
 
     /// The open taxi map, the `TakeTaxiNode` calls, whether `CloseTaxiMap` ran and whether we ride.
     pub(crate) taxi: Option<taxi::TaxiUiState>,
@@ -1391,6 +1391,7 @@ impl Model {
             trainer_selection: None,
             trainer_close: false,
             trainer_collapsed: HashSet::new(),
+            trainer_line_mask: u32::MAX,
             taxi: None,
             taxi_takes: Vec::new(),
             taxi_close: false,

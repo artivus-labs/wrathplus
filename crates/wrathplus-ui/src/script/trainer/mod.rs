@@ -129,6 +129,8 @@ pub struct TrainerService {
     /// `GetTrainerServiceSkillLine` (`0x5952f0`): the spell's own `SkillLine` name, which at a
     /// tradeskill trainer is not the header's; `None` answers nil.
     pub skill_line: Option<String>,
+    /// The wire spell has a `SKILL_STEP` (44) effect, `IsTrainerServiceSkillStep` (`0x595be4`).
+    pub skill_step: bool,
 }
 
 /// One header and its services, built by [`UiScript::set_trainer`].
@@ -176,16 +178,29 @@ impl super::UiScript {
         }
     }
 
-    /// Reset what each `SMSG_TRAINER_LIST` resets: the collapse set and the selection. The filter
-    /// is a CVar no list packet writes in 12340 ([`filter`]); the collapse reset is 1.12's
-    /// (`0x4d7560`), untraced in 12340. Call it per packet, never per snapshot: the next snapshot
-    /// re-seats the selection ([`selection`]).
+    /// Reset what each `SMSG_TRAINER_LIST` resets: the selection, and the collapse and skill-line
+    /// masks, which the list builder sets to all ones (`0x596450` at `0x59651e`, `0x596523`). The
+    /// type filter is a CVar no list writes ([`filter`]). Call it per packet, never per snapshot:
+    /// the next snapshot re-seats the selection ([`selection`]).
     pub fn reset_trainer_list_state(&mut self) {
         let mut model = self.model_mut();
         model.trainer_collapsed.clear();
+        model.trainer_line_mask = u32::MAX;
         model.trainer_selection = None;
     }
 
+    /// Whether `OpenTrainer` ran since the last drain: the app closes an open trainer and asks
+    /// for a list from the player's own guid.
+    pub fn take_trainer_open_self(&mut self) -> bool {
+        std::mem::take(&mut self.lua.app_data_mut::<OpenSelf>().expect("open trainer").0)
+    }
+}
+
+/// `OpenTrainer`'s request (`0x595040`), drained by the app.
+#[derive(Default)]
+struct OpenSelf(bool);
+
+impl super::UiScript {
     /// Drain the spell ids `BuyTrainerService` queued, each already resolved from its row.
     pub fn take_trainer_buys(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.model_mut().trainer_buys)
@@ -292,9 +307,11 @@ fn rows(model: &Model) -> (Vec<Row>, usize) {
             .iter()
             .copied()
             .partition(|&si| filter::shows(model, t.services[si].category));
-        if passes.is_empty() {
-            // The filter hid every service, so the header goes too.
+        // A line the skill-line filter clears (`0x594c4f`) hides whole, as one the type filter
+        // empties, whose header goes too.
+        if passes.is_empty() || model.trainer_line_mask & 1u32.wrapping_shl(gi as u32) == 0 {
             tail.push(Row::Header(gi));
+            tail.extend(passes.into_iter().map(Row::Service));
         } else {
             shown.push(Row::Header(gi));
             // A collapsed group keeps its header on screen and parks its services behind.
@@ -615,6 +632,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // IsTrainerServiceSkillStep(index) (`0x595b60`): 1 when the row's spell has a `SKILL_STEP`
+    // effect, nil for a header or past the rows; the index truncates.
+    g.set(
+        "IsTrainerServiceSkillStep",
+        lua.create_function(|lua, index: Value| {
+            let usage = "Usage: IsTrainerServiceSkillStep(index)";
+            let index = binding_abi::ftol_arg(lua, index, usage)?;
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let row = usize::try_from(index).ok().and_then(|i| service(&model, i));
+            Ok(binding_abi::flag(row.is_some_and(|s| s.skill_step)))
+        })?,
+    )?;
+
     // IsTradeskillTrainer(): trainer type 2 (`0x4d8ea0`).
     g.set(
         "IsTradeskillTrainer",
@@ -647,6 +677,29 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .map(|t| t.greeting.clone())
                 .unwrap_or_default();
             lua.create_string(&text)
+        })?,
+    )?;
+
+    // GetTrainerSkillLines() (`0x594650`): each line's `SkillLine.dbc` name, nil without a row, as
+    // many values as lines. A tradeskill trainer's lines are 1 to 3, which no 12340 row has.
+    g.set(
+        "GetTrainerSkillLines",
+        lua.create_function(|lua, ()| {
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let Some(t) = model.trainer.as_ref() else {
+                return Ok(MultiValue::new());
+            };
+            let tradeskill = t.trainer_type == TRAINER_TYPE_TRADESKILL;
+            t.groups
+                .iter()
+                .map(|g| {
+                    if tradeskill {
+                        Ok(Value::Nil)
+                    } else {
+                        lua.create_string(&g.name).map(Value::String)
+                    }
+                })
+                .collect::<mlua::Result<MultiValue>>()
         })?,
     )?;
 
@@ -715,6 +768,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if let Some(spell_id) = buyable {
                 model.trainer_buys.push(spell_id);
             }
+            Ok(())
+        })?,
+    )?;
+
+    // OpenTrainer() (`0x595040` → `0x6d1f20`): with a player, closes an open trainer
+    // (`0x5940e0`) and sends `CMSG_TRAINER_LIST` naming the player's own guid; no values.
+    lua.set_app_data(OpenSelf::default());
+    g.set(
+        "OpenTrainer",
+        lua.create_function(|lua, _: MultiValue| {
+            lua.app_data_mut::<OpenSelf>().expect("open trainer").0 = true;
             Ok(())
         })?,
     )?;

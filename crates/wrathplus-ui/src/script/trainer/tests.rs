@@ -31,6 +31,7 @@ fn svc(
         group_name: group_name.into(),
         item_link: None,
         skill_line: None,
+        skill_step: false,
     }
 }
 
@@ -283,6 +284,39 @@ fn collapse_survives_a_content_update_and_resets_on_close() {
     s.set_trainer(None);
     s.set_trainer(Some(trainer()));
     assert_eq!(s.eval::<i64>("return GetNumTrainerServices()").unwrap(), 5);
+
+    // The skill-line filter by line index (`0x596010`): a cleared line hides with its header.
+    let lines = "return GetTrainerSkillLineFilter(0), GetTrainerSkillLineFilter(1), \
+                 GetTrainerSkillLineFilter(2)";
+    s.run("SetTrainerSkillLineFilter(2, 0)").unwrap();
+    assert_eq!(s.eval::<i64>("return GetNumTrainerServices()").unwrap(), 3);
+    let on = s.eval::<(Option<i64>, Option<i64>, Option<i64>)>(lines);
+    assert_eq!(on.unwrap(), (None, Some(1), None));
+    s.run("SetTrainerSkillLineFilter(2, 1, 1)").unwrap();
+    assert_eq!(visible(&mut s)[0].0, "Fury", "exclusive: Fury alone");
+    s.run("CollapseTrainerSkillLine(1)").unwrap();
+    // Each list resets the folds and the line filter to all ones (`0x59651e`, `0x596523`).
+    s.reset_trainer_list_state();
+    assert_eq!(s.eval::<i64>("return GetNumTrainerServices()").unwrap(), 5);
+    let on = s.eval::<(Option<i64>, Option<i64>, Option<i64>)>(lines);
+    assert_eq!(on.unwrap(), (Some(1), Some(1), Some(1)));
+    for (call, text) in [
+        (
+            "GetTrainerSkillLineFilter(3)",
+            "Bad skill line in GetTrainerSkillLineFilter",
+        ),
+        (
+            "SetTrainerSkillLineFilter(1)",
+            "Missing on//off parameter in SetTrainerSkillLineFilter",
+        ),
+        (
+            "SetTrainerSkillLineFilter()",
+            "Usage: SetTrainerSkillLineFilter(index [, on\\off, exclusive])",
+        ),
+    ] {
+        let err = s.run(call).unwrap_err().to_string();
+        assert!(err.contains(text), "{err}");
+    }
 }
 
 /// The reference's buy refuses any state byte but 0 (`0x4d89d0`, `0x4d89e5`).
@@ -303,6 +337,8 @@ fn buy_queues_an_available_services_spell_id_and_refuses_every_other_row() {
         s.take_trainer_buys().is_empty(),
         "only state byte 0 — available — reaches the wire"
     );
+    assert_eq!(s.arity("OpenTrainer()").unwrap(), 0);
+    assert!(s.take_trainer_open_self() && !s.take_trainer_open_self());
 }
 
 /// `IsTradeskillTrainer` tests type 2 (`0x4d8ea0`), `IsTalentTrainer` type 1 (`0x4d8ed0`).
@@ -313,10 +349,16 @@ fn tradeskill_and_talent_flags() {
         .eval::<bool>("return IsTradeskillTrainer() == nil")
         .unwrap());
 
+    assert_eq!(s.arity("GetTrainerSkillLines()").unwrap(), 0);
     s.set_trainer(Some(trainer()));
     assert!(s
         .eval::<bool>("return IsTradeskillTrainer() == nil and IsTalentTrainer() == nil")
         .unwrap());
+    assert_eq!(
+        s.eval::<(String, String)>("return GetTrainerSkillLines()")
+            .unwrap(),
+        ("Arms".into(), "Fury".into())
+    );
 
     // One "Recipes" group, so its service is row 2.
     let mut recipe = svc(
@@ -327,6 +369,7 @@ fn tradeskill_and_talent_flags() {
         "Recipes",
     );
     recipe.is_trade_skill = true;
+    recipe.skill_step = true;
     s.set_trainer(Some(TrainerState {
         greeting: String::new(),
         trainer_type: 2,
@@ -336,6 +379,17 @@ fn tradeskill_and_talent_flags() {
     assert!(s
         .eval::<bool>("return IsTradeskillTrainer() == 1 and IsTalentTrainer() == nil")
         .unwrap());
+    // Line 2 has no `SkillLine.dbc` row; the step test reads the row at a truncated index.
+    assert!(s
+        .eval::<bool>(
+            "return select('#', GetTrainerSkillLines()) == 1 and GetTrainerSkillLines() == nil \
+             and IsTrainerServiceSkillStep(2.9) == 1 and IsTrainerServiceSkillStep(1) == nil"
+        )
+        .unwrap());
+    let err = s.run("IsTrainerServiceSkillStep()").unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("Usage: IsTrainerServiceSkillStep(index)"));
     assert!(s
         .eval::<bool>("return IsTrainerServiceTradeSkill(2) == 1")
         .unwrap());

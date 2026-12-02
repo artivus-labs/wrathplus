@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use bevy::prelude::*;
-use wrathplus_formats::{SkillLineCatalog, SpellCatalog};
+use wrathplus_formats::{SkillLineCatalog, SpellCatalog, SPELL_EFFECT_SKILL_STEP};
 use wrathplus_protocol::types::TrainerSpell;
 
 use wrathplus_ui::script::{
@@ -170,6 +170,7 @@ fn resolve_service(
         tooltip: service_tooltip(wire.spell, spells),
         item_link: describe::service_item_link(trainer_type, display, items, commands),
         skill_line: law::service_skill_line(wire.spell, spells, skill_lines),
+        skill_step: display.is_some_and(|d| d.effects.contains(&SPELL_EFFECT_SKILL_STEP)),
     }
 }
 
@@ -428,14 +429,23 @@ impl NpcSession for TrainerOpen {
 }
 
 /// Each `BuyTrainerService` becomes `CMSG_TRAINER_BUY_SPELL`; a close sends nothing.
+/// `OpenTrainer` closes an open trainer and asks for a list from the player's own guid
+/// (`0x6d1f20`), which no server answers.
 pub(crate) fn drain_trainer(
     script: Option<NonSendMut<UiScript>>,
     mut open: ResMut<TrainerOpen>,
     commands: Res<NetCommands>,
+    me: Option<Res<crate::app_core::session::SelfGuid>>,
 ) {
     let Some(mut script) = script else {
         return;
     };
+    if script.take_trainer_open_self() {
+        if let Some(trainer) = me.and_then(|me| me.0) {
+            open.clear();
+            let _ = commands.0.send(ClientCommand::TrainerList { trainer });
+        }
+    }
     for spell_id in script.take_trainer_buys() {
         let Some(trainer) = open.trainer else {
             debug!(
