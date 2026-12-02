@@ -163,6 +163,8 @@ fn a_dodge_change_rebuilds_only_the_dodge_chance_view() {
         name: "Spell".into(),
         effects: [effect, 0, 0],
         passive,
+        // The plain spell is Fire, whose cost reads the fire cost modifiers.
+        school_mask: u32::from(effect == 0) << 2,
         description: Some(format!("gen{generation}")),
         ..Default::default()
     };
@@ -219,6 +221,21 @@ fn a_dodge_change_rebuilds_only_the_dodge_chance_view() {
     ]);
     feed.app.update();
     assert_eq!(feed.generations(), [2, 3, 4, 1, 1], "crit");
+    // A fire cost modifier (field 133) reaches the Fire spell's cost cell (`0x5ee050`).
+    feed.catalog(5);
+    feed.set_player(&[
+        (at(Field::UnitHealth), 60),
+        (at(Field::PlayerDodgePercentage), 9.5f32.to_bits()),
+        (at(Field::PlayerParryPercentage), 8.0f32.to_bits()),
+        (at(Field::PlayerCritPercentage), 1.0f32.to_bits()),
+        (at(Field::UnitPowerCostModifier) + 2, -5i32 as u32),
+    ]);
+    feed.app.update();
+    assert_eq!(
+        feed.generations(),
+        [2, 3, 4, 5, 1],
+        "the fire cost modifier"
+    );
 }
 
 /// A modifier packet rebuilds the views of the spells whose family bit it names, for the class the

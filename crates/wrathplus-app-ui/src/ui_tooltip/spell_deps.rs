@@ -55,6 +55,8 @@ pub(super) enum UnitField {
     CastSpeed,
     /// The descriptors the description's 12340 arms read ([`crate::ui_script::SelfTokens`]).
     Tokens,
+    /// `POWER_COST_MODIFIER` and `POWER_COST_MULTIPLIER`, the cost's school terms.
+    CostMods,
 }
 
 impl UnitField {
@@ -66,6 +68,7 @@ impl UnitField {
             UnitField::RangedTime => 1 << 3,
             UnitField::CastSpeed => 1 << 4,
             UnitField::Tokens => 1 << 5,
+            UnitField::CostMods => 1 << 6,
         }
     }
 }
@@ -80,6 +83,7 @@ struct UnitFields {
     ranged_time: u32,
     cast_speed: u32,
     tokens: [u32; 30],
+    cost_mods: [u32; 14],
 }
 
 impl UnitFields {
@@ -94,6 +98,7 @@ impl UnitFields {
             ranged_time: p.unit_ranged_attack_time().unwrap_or(0),
             cast_speed: super::cast_cells::cast_speed(p).to_bits(),
             tokens: crate::ui_script::watched_inputs(player),
+            cost_mods: crate::spell::resolve::school_cost_fields(p),
         }
     }
 
@@ -113,6 +118,11 @@ impl UnitFields {
             | moved(UnitField::CastSpeed, self.cast_speed, prev.cast_speed)
             | if self.tokens != prev.tokens {
                 UnitField::Tokens.bit()
+            } else {
+                0
+            }
+            | if self.cost_mods != prev.cost_mods {
+                UnitField::CostMods.bit()
             } else {
                 0
             }

@@ -35,8 +35,7 @@ const BITS: usize = 96;
 /// `0x740` dwords per table (`6e72ba: mov ecx,0x740` before each `rep stosd`).
 const CELLS: usize = BITS * OPS;
 
-/// `SPELLMOD_COST`, read by [`crate::spell::usable::power_cost`] (`GetPowerCost 0x6e31b0` at
-/// `6e32e3`).
+/// `SPELLMOD_COST`, read by [`crate::spell::resolve::power_cost_at`] (`0x8012f0` at `0x801499`).
 pub const OP_COST: u8 = 14;
 /// `SPELLMOD_CASTING_TIME`, applied by `GetCastTime 0x6e3340` at `0x6e33b7`.
 pub const OP_CAST_TIME: u8 = 10;
