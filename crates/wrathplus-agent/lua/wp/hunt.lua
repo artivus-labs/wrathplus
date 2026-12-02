@@ -38,8 +38,11 @@
 --   Hunt.on = false     go_hunt never runs; the telling goes on. A Goals.hold stops it like any
 --                       goal action, and Goals.remove_action("go_hunt") takes it away.
 --   Hunt.filter         nil, or fn(spot) -> false to leave a spot out (a rule of your own).
---   Hunt.ask_realm      false: never ask the realm. Hunt.realm is its last answer, Hunt.why why
---                       there is none (a client or realm without the hunt kind says so once).
+--   Hunt.ask_realm      false: never ask the realm. Hunt.realm is its last answer, always the
+--                       freshest (emptied while a question for a new level or map is pending or
+--                       refused), Hunt.why why there is none (a client or realm without the hunt
+--                       kind says so once). It is asked again in a new zone, map or level, every
+--                       `every` seconds, and `reask_moved` yards on.
 
 local M = {
   on = true, ask_realm = true,
@@ -270,23 +273,43 @@ G.hooks.quiet.hunt = quiet
 
 local asked = { at = nil, zone = nil, level = nil, pos = nil, waiting = false, unsupported = false }
 
-local function same_spots(a, b)
+-- What a realm answer says, as a set of camps (map, camp, levels, count, names): whether a fresh
+-- answer is news, to note and to end the run of no safe pull. It never decides whether the answer
+-- is taken: a fresh one always is.
+local function camps(list)
+  local out = {}
+  for _, p in ipairs(list) do
+    out[string.format("%s|%s|%s|%s|%s|%s|%s|%s", tostring(p.map), tostring(p.entry), key(p), tostring(p.level),
+      tostring(p.level_max), tostring(p.members), tostring(p.name), tostring(p.zone))] = true
+  end
+  return out
+end
+
+local function same_camps(a, b)
   if #a ~= #b then return false end
-  local keys = {}
-  for _, p in ipairs(a) do keys[key(p)] = true end
-  for _, p in ipairs(b) do
-    if not keys[key(p)] then return false end
+  local seen_a = camps(a)
+  for k in pairs(camps(b)) do
+    if not seen_a[k] then return false end
   end
   return true
+end
+
+-- Take the realm's list (an answer, or nothing), and let Hunt.spots() read it at once.
+local function adopt(list)
+  local news = not same_camps(M.realm, list)
+  M.realm = list
+  memo.at = nil
+  return news
 end
 
 local function due(t, pos, zone)
   if asked.waiting or asked.at == nil then return true end
   if zone ~= asked.zone or level() ~= asked.level then return true end
-  -- Refused: asked again in the next zone or at the next level, as wp.services does.
+  if asked.pos ~= nil and pos.map ~= asked.pos.map then return true end
+  -- Refused: asked again in the next zone, map or level, as wp.services does.
   if M.why then return false end
   if t - asked.at >= M.every then return true end
-  return asked.pos ~= nil and (pos.map ~= asked.pos.map or far(pos, asked.pos) > M.reask_moved)
+  return asked.pos ~= nil and far(pos, asked.pos) > M.reask_moved
 end
 
 local function poll(t)
@@ -296,6 +319,13 @@ local function poll(t)
   if not pos then return end
   local zone = GetRealZoneText and GetRealZoneText() or ""
   if not due(t, pos, zone) then return end
+  -- The last answer was for another level or map: not used while the new one is pending or
+  -- refused.
+  if asked.pos ~= nil and (level() ~= asked.level or pos.map ~= asked.pos.map) and #M.realm > 0 then
+    adopt({})
+    note("the realm's hunting spots were for level " .. tostring(asked.level) .. " on map "
+      .. tostring(asked.pos.map) .. ": dropped until it answers again")
+  end
   local answer, why = AgentServices({ "hunt" })
   if answer and answer.pending then
     asked.waiting = true
@@ -309,8 +339,7 @@ local function poll(t)
     return
   end
   M.why = nil
-  if not same_spots(M.realm, answer) then
-    M.realm = answer
+  if adopt(answer) then
     note(#answer .. " hunting spots from the realm")
     reset("other hunting spots")
   end

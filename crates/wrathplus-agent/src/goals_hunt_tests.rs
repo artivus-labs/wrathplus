@@ -45,6 +45,7 @@ camps = {
 }
 AgentServices = function(kinds)
   if type(kinds) == "table" and kinds[1] == "hunt" then
+    if realm == false then return nil, "the realm is busy" end
     if realm then return realm end
     return nil, 'unknown service kind "hunt"'
   end
@@ -216,5 +217,50 @@ fn a_spot_with_nothing_to_pull_waits_and_the_next_one_is_tried() {
     assert!(
         log.contains("hunt: going to Black Widow (level 23, 6 mobs), 1081 yd at (0, 900)"),
         "{log}"
+    );
+}
+
+/// A fresh answer from the realm is always taken: the same camp with other levels and count (a
+/// new level's), and camps at the same coordinates on another map after a map switch.
+#[test]
+fn a_fresh_realm_answer_is_always_taken() {
+    let mut script = darkshire();
+    script.run("realm = camps").unwrap();
+    ticks(&mut script, 2.0);
+    assert_eq!(
+        text(&script, "return Hunt.label(Hunt.spots()[1])"),
+        "Skeletal Warrior, Skeletal Mage (level 22-24, 12 mobs)"
+    );
+    // The same camp, answered again with other mobs in it: taken, and spots() shows it at once.
+    script
+        .run(
+            "realm = { { kind = 'hunt', entry = 49, name = 'Skeletal Fiend', x = 600, y = 0, z = 0, map = 0, \
+               zone = 'Duskwood', distance = 600, members = 7, level = 24, level_max = 25 } } \
+             Hunt.ask()",
+        )
+        .unwrap();
+    ticks(&mut script, 2.0);
+    assert_eq!(
+        text(&script, "return Hunt.label(Hunt.spots()[1])"),
+        "Skeletal Fiend (level 24-25, 7 mobs)"
+    );
+    assert_eq!(text(&script, "return tostring(#Hunt.spots())"), "1");
+    // A new level: the old level's camps are not used while the realm refuses the new question.
+    script.run("realm = false lvl = 24").unwrap();
+    ticks(&mut script, 2.0);
+    assert_eq!(text(&script, "return tostring(#Hunt.realm)"), "0");
+    // Another map, camps at the very same coordinates there: taken and used.
+    script
+        .run(
+            "lvl = 23 pos = { x = 0, y = 0, z = 0, map = 1 } \
+             realm = { { kind = 'hunt', entry = 50, name = 'Kalimdor Boar', x = 600, y = 0, z = 0, map = 1, \
+               distance = 600, members = 5, level = 23, level_max = 23 } }",
+        )
+        .unwrap();
+    ticks(&mut script, 2.0);
+    assert_eq!(text(&script, "return tostring(Hunt.realm[1].map)"), "1");
+    assert_eq!(
+        text(&script, "return Hunt.label(Hunt.spots()[1])"),
+        "Kalimdor Boar (level 23, 5 mobs)"
     );
 }
