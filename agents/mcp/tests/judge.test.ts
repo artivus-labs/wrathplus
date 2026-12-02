@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { armOf, DEFAULT_CONFIG, decide, Judge, type JudgeConfig, loadConfig, trials, type WindowRecord } from "../src/judge.ts";
+import { AgentClient } from "../src/client.ts";
+import { armOf, DEFAULT_CONFIG, decide, Judge, type JudgeConfig, loadConfig, openTrials, trials, type WindowRecord } from "../src/judge.ts";
 import { judgeDir } from "../src/monitor.ts";
 import { characterKey, type Rates, type Sample, SampleStore } from "../src/scorecard.ts";
+import { buildTools } from "../src/tools.ts";
 import { FakePort, sample, scratch } from "./fixtures.ts";
 
 const STEP = 30_000;
@@ -191,6 +193,53 @@ describe("trials", () => {
     expect(trial!.status).toBe("aborted");
     expect((trial!.reasons as string[])[0]).toContain("was changed on the client during the candidate window");
     expect(w.port.files.get(MODULE)).toBe("-- the planner's own edit");
+  });
+
+  test("the agent may end a running trial early: what it keeps becomes the champion, and the ledger says why", async () => {
+    const w = new World();
+    w.port.files.set(MODULE, CHAMPION);
+    w.play = xpRate(200)(w);
+    w.judge.propose(MODULE, CANDIDATE, "more xp");
+    // The champion window is scored; the candidate window is under way.
+    await w.run(6);
+    const [open] = openTrials(w.judge.ledger.entries());
+    expect(open).toMatchObject({ trial: 1, module: MODULE, claim: "more xp", windows: 1, validPairs: 0, pairsNeeded: 2 });
+    expect(open!.arms.champion).toEqual({ windows: 1, xpPerHour: 12_000, deaths: 0 });
+    const ended = await w.judge.endEarly(1, "candidate", "stalled for 10 h; the hop cannot wait for the verdict");
+    expect(ended).toMatchObject({ trial: 1, keep: "candidate", kept: 1, windows_scored: 1, valid_pairs: 0 });
+    const [trial] = w.ledger();
+    expect(trial).toMatchObject({ status: "ended_early", kept: 1, valid_pairs: 0 });
+    expect(trial!.reasons).toEqual(["ended early by the agent: stalled for 10 h; the hop cannot wait for the verdict"]);
+    expect(w.port.files.get(MODULE)).toBe(CANDIDATE);
+    expect(w.judge.ledger.champion(MODULE)).toBe(1);
+    expect(openTrials(w.judge.ledger.entries())).toEqual([]);
+    // Nothing more is loaded or scored for it.
+    await w.run(8);
+    expect(w.port.files.get(MODULE)).toBe(CANDIDATE);
+    expect(w.ledger()).toHaveLength(1);
+  });
+
+  test("an early end can keep the module as it stands, or withdraw a queued trial", async () => {
+    const w = new World();
+    w.port.files.set(MODULE, CHAMPION);
+    w.judge.propose(MODULE, CANDIDATE, "more xp");
+    w.judge.propose(MODULE, "-- second idea\nreturn {}", "fewer deaths");
+    await w.run(2);
+    w.port.files.set(MODULE, "-- the planner's own edit");
+    expect(await w.judge.endEarly(1, "as_is", "my own fix")).toMatchObject({ kept: 4 });
+    expect(w.port.files.get(MODULE)).toBe("-- the planner's own edit");
+    expect(w.judge.ledger.champion(MODULE)).toBe(4);
+    expect(await w.judge.endEarly(2, "candidate", "no longer needed")).toMatchObject({ trial: 2, withdrawn: true });
+    expect(w.ledger().map((t) => [t.trial, t.status])).toEqual([[1, "ended_early"], [2, "ended_early"]]);
+    expect((w.ledger()[1]!.reasons as string[])[0]).toBe("ended early by the agent: no longer needed (withdrawn before it started)");
+    await expect(w.judge.endEarly(9, "champion", "x")).rejects.toThrow("trial 9 is neither running nor queued");
+    // The end_trial tool is the same call.
+    w.judge.propose(MODULE, CANDIDATE, "again");
+    const end = buildTools(new AgentClient("http://127.0.0.1:9", "t".repeat(24)), {
+      judging: () => ({ judge: w.judge, store: w.store, sampler: undefined as never, maxGapMs: 90_000 }),
+    }).find((t) => t.name === "end_trial")!;
+    const result = await end.run({ trial: 3, keep: "champion", reason: "stall" } as never);
+    expect(JSON.parse((result.content[0] as { text: string }).text)).toMatchObject({ trial: 3, withdrawn: true });
   });
 
   test("a candidate that fails to load loses at once", async () => {

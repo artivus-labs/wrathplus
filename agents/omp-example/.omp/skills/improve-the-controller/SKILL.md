@@ -24,8 +24,12 @@ failed goal actions with their reasons, refused pulls, how fights ended, the lat
    or goal action the runner can plan with, a place it could not find (`Goals.learn_places`), a
    moment handed to you with `Agent.ask`. No hidden judgment in the Lua: named numbers.
 4. **Do it** (see `write-a-controller-module`): write and load a new module; `propose_file`
-   with a claim when it changes how you play; never edit a module that is on trial.
+   with a claim when it changes how you play. A module on trial is not off limits: if the change
+   cannot wait for the verdict (always, at a stall), end the trial with `end_trial` and a reason,
+   then change it. Do not edit over a running trial without ending it.
 5. **Or record why not** in `notes/journal.md`: the problem, the cause you found, why you left
-   it (too rare, needs a change in the client, already on trial), what would change your mind.
+   it (too rare, needs a change in the client, a trial that should finish first), what would change
+   your mind. At a stall, "waiting for a trial" or "my own hold-off has not run out" is not a reason
+   to leave it: end the trial, revise the hold-off (it is one of your rules), and act.
 6. **Journal** one dated line either way, and next check-in, look at whether that failure's count
    went down.

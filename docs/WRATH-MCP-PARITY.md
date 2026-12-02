@@ -112,6 +112,7 @@ in parity. They come in PR 5, which can also land with the reference agent,
 | `lua_doc` | `read_lua_doc` | extra | not listed |
 | `scorecard` | `character_scorecard` | extra (our judge) | not listed |
 | `propose_module` | `propose_file` (`{path, content, claim}`, matching `write_file`) | extra (our judge) | not listed |
+| (none) | `end_trial` | extra (our judge) | not listed |
 | `ledger` | `judge_ledger` | extra (our judge) | not listed |
 
 The naming rule: snake_case, `verb_object` for actions (`run_snippet`, `take_screenshot`) and

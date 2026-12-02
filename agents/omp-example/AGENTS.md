@@ -53,6 +53,7 @@ The MCP tools appear as `mcp__wrathplus_<name>`. They call the client's control 
 | `edit_file(path, old, new, replaceAll?)` | Replace exact text in a module, then reload it as `write_file` does. |
 | `delete_file(path)` | Delete a module's file (a loaded module stays loaded). |
 | `propose_file(path, content, claim)` | Have a change trialled by the judge before it is kept (see below). |
+| `end_trial(trial, keep, reason)` | End a trial early, by your own call (logged as such): keep the candidate, the champion, or the module as it stands. |
 | `judge_ledger(module?, limit?)` | The judge's trials, windows and verdicts. |
 | `character_scorecard(sample?)` | Your character's scores on many goals at once, with needs and trends. |
 | `write_scratchpad(content)`, `edit_scratchpad(old, new)`, `read_scratchpad()` | One markdown scratchpad the MCP server keeps (capped at 32,000 chars). Your plan and journal live in `notes/` here; the scratchpad is wrath-mcp's, for runs that expect it. |
@@ -158,7 +159,12 @@ xp/h, gold/h, quests/h, exploration/h, profession skill-ups/h, deaths/h, idle sh
 gap. The candidate is kept only if it improves at least one objective and regresses none beyond
 its tolerance; otherwise the champion is put back. `judge_ledger` shows every trial and its verdict.
 
-- While a module is on trial, do not `write_file` or `edit_file` it: a hand edit ends the trial.
+- **Measurement serves progress.** A trial is for tuning while you are progressing, not a gate on
+  leaving a dead zone. At a stall, an unfinished trial does not block a change: the stall is the
+  bigger signal. End the trial with `end_trial(trial, keep, reason)`: keep the candidate, put the
+  champion back, or keep the module as it stands and edit it by hand; then act. The ledger records
+  it as ended early by you, with the numbers so far. (A hand edit mid-trial also ends it, without
+  your reason: use `end_trial`.)
 - A death is scored, not excused: it counts in deaths/h, and the time it costs (dying, the corpse
   run) lowers every rate of the window it happened in.
 - **Do not game the scorecard.** It measures many goals at once precisely so that no single
@@ -229,7 +235,10 @@ Four places, each for one kind of knowledge:
   changing them (revising or dropping one) is the concrete change. Keeping things as they are is
   the exception and takes an argument (`| kept: <date> because <reason>` on the rule's line, or a
   dated `keep: because ...` line in `notes/journal.md`); a keep that repeats your last reason has
-  not been weighed, and keeping a rule again has not ended the stall.
+  not been weighed, and keeping a rule again has not ended the stall. A hold-off, cooldown or wait
+  you write into a module (no hop for 20 minutes after a death) is a rule too: give it a rule line
+  with its why. At a stall the check-in also lists what the stall is waiting on: trials under way,
+  with their numbers so far, and the goal runner's hold.
 - **`notes/`**: your working notes: `notes/plan.md` (current goals and why), `notes/journal.md`
   (dated, short lines: what happened, what you changed). Keep them short; rewrite rather than
   append forever.
@@ -285,7 +294,9 @@ refused pulls), how fights ended and the latest fight review. On each check-in:
    would need). Never end a check-in with "no changes" and no note.
 4. **Follow up** next time: did the failure count drop? What did the ledger say?
 
-The `improve-the-controller` skill has the details. Small, measured steps; one problem at a time.
+The `improve-the-controller` skill has the details. Small, measured steps; one problem at a time,
+while you are progressing. A stall outranks all of that: a trial still running, a measurement not
+finished or a hold-off of your own is no reason to leave a stall standing.
 
 ## Starting out
 

@@ -29,6 +29,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import type { OpenTrial } from "./judge.ts";
 import { score, type Sample } from "./scorecard.ts";
 
 export interface Rule {
@@ -442,6 +443,49 @@ export interface StallHistory {
   now: number;
   /** What the agent recorded keeping at its last stall review, besides rules (its words). */
   lastSaid?: string;
+  /** Keeps (and revisions) during the stall that make a rule "kept again": 2 where every keep is
+   *  kept, 1 where only the last one is (a `kept:` field). */
+  keptAgain?: number;
+  /** What the stall is waiting on, as `waitingLines` gives it: trials under way, and holds the
+   *  harness can see. Given (even empty), the stall also asks about hold-offs it cannot see. */
+  waiting?: Waiting;
+}
+
+/** Asked under the trials a stall is waiting on. */
+export const TRIAL_QUESTION =
+  "Is waiting for this trial worth more than ending the stall? A stall outranks an unfinished trial: you may end it early (end_trial: keep the candidate, put the champion back, or keep the module as it stands) and act now.";
+
+/** Said at every stall of a harness that shows what it waits on: the hold-offs it cannot see. */
+export const HOLD_OFFS =
+  "A hold-off, cooldown or wait you wrote into your own modules is a rule of your own: if one is holding you here, give it a `-- rule:` line with its why in that module's header, and weigh it in this review like any other rule.";
+
+const xpText = (a: OpenTrial["arms"]["champion"]) =>
+  `${a.xpPerHour === null ? "no" : Math.round(a.xpPerHour).toLocaleString("en")} XP/h, ${plural(a.deaths, "death")} over ${plural(a.windows, "window")}`;
+
+/** One line for a trial under way: `trial 92 on move.lakeshire ("hop to Lakeshire"): running 1.4
+ *  h, 5 windows scored, 2 of 3 valid pairs; so far champion 700 XP/h, 1 death over 3 windows;
+ *  candidate 1,150 XP/h, 0 deaths over 2 windows.` */
+export function trialLine(t: OpenTrial, now: number): string {
+  const claim = t.claim ? ` ("${clip(t.claim, 120)}")` : "";
+  const sofar = t.windows ? `; so far champion ${xpText(t.arms.champion)}; candidate ${xpText(t.arms.candidate)}` : "; no window scored yet";
+  return `trial ${t.trial} on ${t.module}${claim}: running ${span((now - t.started) / 3_600_000)}, ${plural(t.windows, "window")} scored, ${t.validPairs} of ${t.pairsNeeded} valid pairs${sofar}.`;
+}
+
+export interface Waiting {
+  trials: string[];
+  holds: string[];
+}
+
+/** What a stall is waiting on, a line each: the trials under way and any hold the harness can see
+ *  (the goal runner's, as `reason` and seconds). */
+export function waitingLines(trials: OpenTrial[], now: number, hold?: { reason: string; waited?: number; remaining?: number }): Waiting {
+  const holds: string[] = [];
+  if (hold?.reason) {
+    const waited = hold.waited === undefined ? "" : `, held ${span(hold.waited / 3600)}`;
+    const left = hold.remaining === undefined ? "" : `, ${span(hold.remaining / 3600)} left`;
+    holds.push(`the goal runner is on hold "${clip(hold.reason, 140)}"${waited}${left}.`);
+  }
+  return { trials: trials.map((t) => trialLine(t, now)), holds };
 }
 
 /** Said under the rules kept or rewritten again and again during a stall. */
@@ -450,24 +494,27 @@ export const STRONGEST_CASE =
 
 const stamp = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")}Z`;
 
-/** A rule kept or revised at two or more reviews since `since`: what it has been through during
- *  the stall, in the agent's own words. Undefined for any other rule. */
-export function keptAgainLine(rule: Rule, since: number, now: number): string | undefined {
-  const keeps = (rule.keeps ?? []).filter((k) => k.atMs !== undefined && k.atMs >= since);
+/** A rule kept or revised at `min` or more reviews since `since` (2 by default; 1 for a harness
+ *  that keeps only a rule's last keep, its `kept:` field): what it has been through during the
+ *  stall, in the agent's own words. Undefined for any other rule. */
+export function keptAgainLine(rule: Rule, since: number, now: number, min = 2): string | undefined {
+  const all = rule.keeps ?? (rule.kept ? [{ ...rule.kept, atMs: rule.kept.atMs ?? parseWhen(rule.kept.at) }] : []);
+  const keeps = all.filter((k) => k.atMs !== undefined && k.atMs >= since);
   const revised = (rule.lineage?.revisedAt ?? []).filter((t) => t >= since);
-  if (keeps.length + revised.length < 2) return undefined;
+  if (keeps.length + revised.length < min) return undefined;
   const first = Math.min(...keeps.map((k) => k.atMs!), ...revised);
   const what = [keeps.length ? `kept ${plural(keeps.length, "time")}` : "", revised.length ? `rewritten ${plural(revised.length, "time")}` : ""]
     .filter(Boolean)
     .join(" and ");
   const label = rule.id ? `#${rule.id} ` : "";
-  const out = [`- ${label}"${clip(rule.rule, 100)}": ${what} during this stall, over ${span((now - first) / 3_600_000)}.`];
-  const reasons = (rule.keeps ?? []).slice(-2);
+  const over = keeps.length + revised.length > 1 ? `, over ${span((now - first) / 3_600_000)}` : "";
+  const out = [`- ${label}"${clip(rule.rule, 100)}": ${keeps.length + revised.length > 1 ? what : keeps.length ? "kept" : "rewritten"} during this stall${over}.`];
+  const reasons = all.slice(-2);
   if (reasons.length) {
     const quoted = reasons.map((k) => `"${clip(k.because, 200)}"${k.at ? ` (${k.at})` : ""}`).join("; ");
     out.push(`Your last ${reasons.length === 1 ? "reason" : "reasons"}: ${quoted}.`);
   }
-  const dropIf = (rule.keeps ?? []).findLast((k) => k.dropIf)?.dropIf;
+  const dropIf = all.findLast((k) => k.dropIf)?.dropIf;
   if (dropIf) out.push(`You said you would drop it if: "${clip(dropIf, 200)}". Is that true now?`);
   return out.join(" ");
 }
@@ -486,10 +533,18 @@ export function decisionRequest(stall: Stall, keep: string, rules: number, unit 
   const head = `${stallText(stall, unit)} This is a decision point, and the expected answer is one concrete change that could end the stall: make it now, and name it.${own}`;
   const tail = `Keeping things as they are is the exception, and it takes an argument: ${keep}. "No change" without a reason is not an answer.`;
   const block: string[] = [];
+  const waiting = history?.waiting;
+  if (waiting) {
+    const lines = [...waiting.trials, ...waiting.holds];
+    if (lines.length) block.push("What this stall is waiting on:", ...lines.map((l) => `- ${l}`));
+    if (waiting.trials.length) block.push(TRIAL_QUESTION);
+    block.push(HOLD_OFFS);
+  }
   if (history && stall.since !== undefined) {
-    const lines = history.rules.flatMap((r) => keptAgainLine(r, stall.since!, history.now) ?? []);
+    const lines = history.rules.flatMap((r) => keptAgainLine(r, stall.since!, history.now, history.keptAgain) ?? []);
     if (lines.length) {
-      block.push(`Rules you have kept or rewritten again and again since this stall began (${stamp(stall.since)}):`, ...lines, STRONGEST_CASE);
+      const how = (history.keptAgain ?? 2) > 1 ? "kept or rewritten again and again" : "kept";
+      block.push(`Rules you have ${how} since this stall began (${stamp(stall.since)}):`, ...lines, STRONGEST_CASE);
     }
   }
   if (history?.lastSaid) block.push(`Last stall review you said: "${clip(history.lastSaid, 300)}". If you named a next step there, this review is the time to take it.`);

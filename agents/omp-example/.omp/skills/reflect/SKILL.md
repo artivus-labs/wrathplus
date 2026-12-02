@@ -10,6 +10,9 @@ description: Review how the character is doing from the scorecard, needs and the
    idle share, a need whose gap grows, xp/h falling, no exploration for hours.
 2. **Evidence.** `judge_ledger`: what is on trial now, what was promoted, rolled back or inconclusive,
    and why (per-objective deltas and tolerances). Do not re-propose a rejected idea unchanged.
+   A trial under way is evidence, not a gate: on a stall, weigh what waiting for its verdict buys
+   against the stall, and if the stall outranks it, say so: the planner can end it early
+   (`end_trial`) and act.
 3. **Look at what happened.** `read_events {since: 0, names: ["AGENT_", "PLAYER_DEAD",
    "UI_ERROR_MESSAGE", "CHAT_MSG_WHISPER"], limit: 100}` for recent failures, refusals and
    deaths; `run_snippet: return Goals.list(), Goals.state, Goals.log` for what the runner is stuck on.
@@ -19,7 +22,7 @@ description: Review how the character is doing from the scorecard, needs and the
    (`-- rule:` headers, `notes/rules.md`) are candidates like any module: if they are the cause,
    revising or dropping one is the change. Keeping a rule takes an argument: first the strongest
    case for dropping or loosening it, then why it still holds, different from its last `kept:`
-   reason. Otherwise:
+   reason. A hold-off or cooldown in one of its own modules is such a rule, recorded or not. Otherwise:
    e.g. a death cause (pull size, rest band, flee threshold), idle time (a goal that keeps
    blocking), a need (a profession not trained, gear not upgraded, no travel to a fitting zone).
    Prefer tuning named thresholds over rewriting logic.

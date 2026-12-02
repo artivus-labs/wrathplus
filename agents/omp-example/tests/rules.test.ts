@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Sample } from "../../mcp/src/scorecard.ts";
 import { sample } from "../../mcp/tests/fixtures.ts";
-import { KEEP, NO_RULES, OLDER_THAN_RECORD, readRules, Reviewer } from "../src/rules.ts";
+import { openTrials, parseLedger } from "../../mcp/src/judge.ts";
+import { HOLD_OFFS, type Rule, TRIAL_QUESTION } from "../../mcp/src/rules.ts";
+import { holdOf, KEEP, lastKeep, NO_RULES, OLDER_THAN_RECORD, readRules, Reviewer } from "../src/rules.ts";
 import { wakeMessage } from "../src/wake.ts";
 
 const MIN = 60_000;
@@ -99,17 +101,66 @@ test("a rule line counts from set: (when made), else from recorded:, and a stall
   expect(new Reviewer({ xpWindows: 1 }, T0 + 100 * MIN).review(play(T0, 120, 0, 100), [made], T0 + 120 * MIN).note).toBeUndefined();
 });
 
-test("the stall's decision expects a change and asks a keep for an argument; no history block without a store", () => {
-  const rule = { rule: "skip Westfall", set: "2026-11-27T12:00Z", setAt: T0, kept: { at: "2026-11-27 13:00", because: "the road kills" } };
-  const reviewer = new Reviewer({ xpWindows: 2 }, T0);
-  let samples = play(T0, 20, 0, 100);
-  reviewer.review(samples, [rule], T0 + 20 * MIN);
-  samples = [...samples, ...play(T0 + 20 * MIN, 20, 0, 100)];
-  const decision = reviewer.review(samples, [rule], T0 + 40 * MIN).decision!;
+test("the stall's decision expects a change and asks a keep for an argument; a rule kept during the stall is shown back", () => {
+  const before = { rule: "skip Westfall", set: "2026-11-27T11:00Z", setAt: T0 - 60 * MIN, kept: { at: "2026-11-27T11:30Z", because: "the road kills" } };
+  const during = { rule: "skip Duskwood", set: "2026-11-27T11:00Z", setAt: T0 - 60 * MIN, kept: { at: "2026-11-27T12:30Z", because: "worgen packs" } };
+  const stalled = (rules: Rule[]) => {
+    const reviewer = new Reviewer({ xpWindows: 2 }, T0);
+    let samples = play(T0, 20, 0, 100);
+    reviewer.review(samples, rules, T0 + 20 * MIN);
+    samples = [...samples, ...play(T0 + 20 * MIN, 20, 0, 100)];
+    return reviewer.review(samples, rules, T0 + 40 * MIN).decision!;
+  };
+  const decision = stalled([before]);
   expect(decision).toContain("the expected answer is one concrete change that could end the stall: make it now, and name it.");
   expect(decision).toContain("If your own rules are the cause, changing them is the concrete change");
   expect(decision).toContain(`Keeping things as they are is the exception, and it takes an argument: ${KEEP}.`);
-  // Only a single `kept:` per rule here: no history, so no "kept again and again" block.
-  expect(decision).not.toContain("again and again");
+  // Kept before this stall began: no history block.
   expect(decision).not.toContain("strongest case");
+  // Kept during it (its `kept:` field, the only keep this harness has): shown, and argued against first.
+  const again = stalled([before, during]);
+  expect(again).toContain('Rules you have kept since this stall began (2026-11-27 12:00Z):\n- "skip Duskwood": kept during this stall. Your last reason: "worgen packs" (2026-11-27T12:30Z).');
+  expect(again).toContain("write the strongest case for dropping or loosening it");
+  expect(again).not.toContain("skip Westfall");
+});
+
+test("a stall lists the trials under way and the runner's hold, and asks whether waiting beats ending the stall", () => {
+  const line = (e: object) => JSON.stringify(e);
+  const at = (m: number) => new Date(T0 + m * MIN).toISOString();
+  const window = (pair: number, arm: string, xp: number, deaths = 0) =>
+    line({ kind: "window", at: at(0), trial: 7, pair, arm, start: 0, end: 0, hours: 0.2, deaths, rates: { xp_per_hour: xp }, counts: {} });
+  const ledger = parseLedger(
+    [
+      line({ kind: "proposed", at: at(-200), trial: 6, module: "grind.loop", version: 1, claim: "x" }),
+      line({ kind: "started", at: at(-200), trial: 6, module: "grind.loop", champion: 0, candidate: 1, character: "c", config: { pairs: 3 } }),
+      line({ kind: "verdict", at: at(-150), trial: 6, module: "grind.loop", champion: 0, candidate: 1, verdict: "rolled_back" }),
+      line({ kind: "proposed", at: at(-90), trial: 7, module: "move.hop", version: 2, claim: "hop to the next zone" }),
+      line({ kind: "started", at: at(-80), trial: 7, module: "move.hop", champion: 1, candidate: 2, character: "c", config: { pairs: 3 } }),
+      window(0, "champion", 700, 1),
+      window(0, "candidate", 1150),
+      window(1, "candidate", 1100),
+      "{torn",
+    ].join("\n"),
+  );
+  const trials = openTrials(ledger);
+  expect(trials.map((t) => t.trial)).toEqual([7]);
+  const reviewer = new Reviewer({ xpWindows: 1 }, T0);
+  const seen = { trials, hold: holdOf({ ok: true, values: [{ reason: "resting after a death", waited: 300, remaining: 900 }] }), lastKeep: lastKeep("# Journal\n- 2026-11-27 11:00 keep: because the hop needs a clean run\n- later: walked\n") };
+  const review = reviewer.review(play(T0, 20, 0, 100), [], T0 + 20 * MIN, seen);
+  const message = wakeMessage("checkin", [], "Fizz, level 23 mage, Westfall.", 20, [], review);
+  expect(message).toContain(
+    'What this stall is waiting on:\n- trial 7 on move.hop ("hop to the next zone"): running 1.7 h, 3 windows scored, 1 of 3 valid pairs; so far champion 700 XP/h, 1 death over 1 window; candidate 1,125 XP/h, 0 deaths over 2 windows.\n- the goal runner is on hold "resting after a death", held 5 min, 15 min left.',
+  );
+  expect(message).toContain(`left.\n${TRIAL_QUESTION}\n${HOLD_OFFS}\n`);
+  expect(TRIAL_QUESTION).toContain("A stall outranks an unfinished trial: you may end it early");
+  expect(message).toContain('Last stall review you said: "2026-11-27 11:00 keep: because the hop needs a clean run".');
+  expect(holdOf({ ok: true, values: [] })).toBeUndefined();
+  // A hold and no trial: no trial question; the hold-offs line rides on every stall.
+  const held = new Reviewer({ xpWindows: 1 }, T0).review(play(T0, 20, 0, 100), [], T0 + 20 * MIN, { hold: seen.hold }).decision!;
+  expect(held).toContain("- the goal runner is on hold");
+  expect(held).not.toContain(TRIAL_QUESTION);
+  expect(new Reviewer({ xpWindows: 1 }, T0).review(play(T0, 20, 0, 100), [], T0 + 20 * MIN).decision).toContain(HOLD_OFFS);
+  // No stall: nothing about trials.
+  expect(new Reviewer({}, T0).review(play(T0, 20, 0, 100), [], T0 + 20 * MIN, seen).decision).toBeUndefined();
+  if (process.env.SHOW_STALL) console.log(message);
 });

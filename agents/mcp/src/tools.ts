@@ -10,7 +10,7 @@ import { z } from "zod";
 import { AgentError, type AgentClient } from "./client.ts";
 import { type Contract, contractNote } from "./contract.ts";
 import { LuaFiles, resolveLuaPath, type FileAnswer, FILE_MAX_CHARS, WORKSPACE_MAX_BYTES } from "./files.ts";
-import { type Judge, trials } from "./judge.ts";
+import { type EarlyKeep, type Judge, trials } from "./judge.ts";
 import { stateDir } from "./monitor.ts";
 import { characterKey, type SampleStore, type Sampler, scorecard } from "./scorecard.ts";
 import { EDIT_REFUSALS, overCapText, Scratchpad } from "./scratchpad.ts";
@@ -119,7 +119,7 @@ export interface ToolOptions {
   /** Offer read_events' wait_ms long-poll (default true). A host that wakes its agent on events
    *  itself turns it off, so the agent ends its turn instead of sleeping inside one. */
   longPoll?: boolean;
-  /** The scorecard and the judge: with them, character_scorecard, propose_file and judge_ledger. */
+  /** The scorecard and the judge: with them, character_scorecard, propose_file, end_trial and judge_ledger. */
   judging?: () => Judging | string;
   /** The server's state folder (the scratchpad): WRATHPLUS_MCP_STATE_DIR, else `mcp` beside the
    *  client's modules folder. */
@@ -143,7 +143,10 @@ trends: the last 15, 60 and 240 minutes and all of it, as counts and rates per h
 
 const PROPOSE_DESCRIPTION = `Propose a change to one of your Lua files, to be judged before it is kept.
 Give the file's path and whole new content, as write_file takes them, and the claim it should bear out ("pulls one mob at a time: fewer deaths, same xp/h"). The candidate is kept as a new version but not loaded. A deterministic judge then trials it against the module as it stands (the champion) in alternating windows of play (by default 12 minutes each, 3 pairs), loading one or the other between windows, and scores each window on the scorecard's objectives. The candidate is promoted only if it improves at least one objective and regresses none beyond that objective's tolerance; otherwise the champion is put back. Read the outcome with judge_ledger.
-Meanwhile do not write_file or edit_file the same file: a change mid-trial stops it. A loaded module that returns a table with a stop() function has it called before each swap; make the module safe to reload.`;
+A hand write_file or edit_file of the same file mid-trial stops the trial; to stop one on purpose (a stall outranks an unfinished trial), use end_trial. A loaded module that returns a table with a stop() function has it called before each swap; make the module safe to reload.`;
+
+const END_TRIAL_DESCRIPTION = `End a judge's trial early, by your own call, and say why.
+Measurement serves progress: when the character is stalled, waiting out a trial is a choice, not a duty. A running trial keeps what you name loaded, and that becomes the champion: keep "candidate" (the change under trial), "champion" (the version before it), or "as_is" (the client's copy as it stands, e.g. after your own edit). A queued trial is withdrawn. The ledger records it as "ended early by the agent: <reason>", with the numbers so far.`;
 
 const LEDGER_DESCRIPTION = `The judge's ledger: every module change proposed, how its trial went and the verdict.
 For each: the claim, the trial windows (arm, start, end, void and why, rates), and the verdict with each objective's champion and candidate values, the mean difference, the tolerance and the effect size (t, d), and the reasons. Also the trial running now and the queue.`;
@@ -523,7 +526,7 @@ export function buildTools(client: AgentClient, options: ToolOptions = {}): Tool
 }
 
 /** The scorecard and the judge's tools. Nothing here writes the judge's config or ledger but a
- *  proposal, which only appends. */
+ *  proposal or an early end, which only append. */
 function judgingTools(ready: () => Judging | string): ToolSpec[] {
   // The judge is set up once the client has said where its modules live; until then, why not.
   const withJudging = (run: (j: Judging) => Promise<CallToolResult>) =>
@@ -562,6 +565,18 @@ function judgingTools(ready: () => Judging | string): ToolSpec[] {
           const r = resolveLuaPath(path);
           return r.ok ? json(judge.propose(r.module, content, claim)) : textResult(r.error, true);
         }),
+    },
+    {
+      name: "end_trial",
+      title: "End a trial early",
+      description: END_TRIAL_DESCRIPTION,
+      ...declared({
+        trial: z.number().int().min(1).describe("The trial's number, from judge_ledger."),
+        keep: z.enum(["candidate", "champion", "as_is"]).describe("What stays loaded and becomes the champion (ignored for a queued trial)."),
+        reason: z.string().min(1).describe("Why you end it now, in a sentence."),
+      }),
+      run: ({ trial, keep, reason }: { trial: number; keep: EarlyKeep; reason: string }) =>
+        withJudging(async ({ judge }) => json(await judge.endEarly(trial, keep, reason))),
     },
     {
       name: "judge_ledger",
