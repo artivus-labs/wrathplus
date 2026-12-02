@@ -93,7 +93,7 @@ const client = Bun.serve({
     // As the client's control port answers: 307 to its stream port (here this same server), or
     // a redirect off this computer, which must not be followed with the token.
     if (path === "/redirect/stream") {
-      return new Response(null, { status: 307, headers: { Location: `http://127.0.0.1:${client.port}/stream${new URL(request.url).search}` } });
+      return new Response(null, { status: 307, headers: { Location: `${new URL(request.url).origin}/stream${new URL(request.url).search}` } });
     }
     if (path === "/away/stream") return new Response(null, { status: 307, headers: { Location: "http://example.invalid/stream" } });
     // One frame, then the response stays open with nothing more (a client that stalled).
