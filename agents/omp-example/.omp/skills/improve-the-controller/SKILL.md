@@ -10,7 +10,8 @@ failed goal actions with their reasons, refused pulls, how fights ended, the lat
 
 1. **Rank.** Which problem costs the most? Count times cost: a cast failing 40 times wastes a
    global cooldown each time and drags fights out; a goal action failing every few minutes
-   leaves a goal undone; one death outweighs many small errors. Check the scorecard
+   leaves a goal undone; an empty quest log outweighs them all (quests are your main progress).
+   A death costs its corpse run, no more: an occasional one while questing is normal. Check the scorecard
    (`character_scorecard`): which objective or need is weakest, and does it trace to the same problem?
 2. **Find the cause, in the code.** Do not guess:
    - who acts at that moment: `Goals.log`, `Goals.state`, `Agent.activity()`;
@@ -22,7 +23,9 @@ failed goal actions with their reasons, refused pulls, how fights ended, the lat
 3. **Decide the smallest change that addresses the cause**: a threshold on a built-in, a
    `when` condition on a rotation entry, your own rotation, an event listener that reacts, a fact
    or goal action the runner can plan with, a place it could not find (`Goals.learn_places`), a
-   moment handed to you with `Agent.ask`. No hidden judgment in the Lua: named numbers.
+   moment handed to you with `Agent.ask`. No hidden judgment in the Lua: named numbers. Often the
+   smallest change is removing one of your own modules: a wrapper or override that once fixed
+   something may now be the cause (the check-in lists them with their age).
 4. **Do it** (see `write-a-controller-module`): write and load a new module; `propose_file`
    with a claim when it changes how you play. A module on trial is not off limits: if the change
    cannot wait for the verdict (always, at a stall), end the trial with `end_trial` and a reason,

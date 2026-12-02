@@ -15,7 +15,7 @@ description: Write, load, test and keep a Lua controller module in the WrathPlus
    ```lua
    -- mage.drink: drink to <threshold> mana out of combat before the next pull.
    -- When: always on while levelling a mana user. Thresholds: M.below (0.35), M.upto (0.9).
-   -- Measured: (fill in from the ledger: trial N, idle share -0.03, deaths/h unchanged).
+   -- Measured: (fill in from the ledger: trial N, idle share -0.03, xp/h +8%).
    local M = { below = 0.35, upto = 0.9 }
    local frame = CreateFrame("Frame")
    local next_check = 0
@@ -33,7 +33,11 @@ description: Write, load, test and keep a Lua controller module in the WrathPlus
 3. **Thresholds are named numbers** on the module table, documented in the header. A hold-off or
    cooldown you set yourself (no hop for N seconds after a death) is a rule: a
    `-- rule: <what> | why: <reason> | set: <date>` line in the header, so its cost is shown and a
-   stall review weighs it. No hidden
+   stall review weighs it. The same goes for a module that overrides or turns off a built-in
+   (`Survive.fits = function`, `Revive.on = false`), replaces a built-in fact, wraps a stock game
+   function (`AcceptQuest = function`) or keeps a blacklist: it is a rule in code and needs a
+   `-- rule:` line with its why. Prefer tuning a built-in's fields; a wrapper hides its decisions
+   from you, and every review lists it until you retire it. No hidden
    judgment: when a moment needs judgment (someone talking, an odd mechanic), call
    `Agent.ask(question, context, on, {timeout = 60, default = ...})` and let the planner answer.
 4. **Load and test.** `write_file` (`mage/drink.lua` is module `mage.drink`), then

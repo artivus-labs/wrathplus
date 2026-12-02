@@ -130,7 +130,10 @@ to one needs number whose change per hour is an objective.
 when the rule was made, an optional `recorded:` when it was written), the cost since each was
 made from these samples (from its record, worded "since recorded", when no `set` is known), and
 stall detection over a harness's review windows.
-Both example harnesses use it; nothing in it enforces or removes a rule.
+Both example harnesses use it; nothing in it enforces or removes a rule. Beside it,
+`src/hygiene.ts` finds the modules that are rules in code (a built-in overridden or turned off, a
+built-in fact replaced, a stock function wrapped, a blacklist), for the reviews to list with their
+age.
 
 **The judge** (`src/judge.ts`) decides which module changes are kept. `propose_file` keeps the
 candidate as a version in the judge's folder and queues a trial. The champion is the module as
@@ -143,24 +146,30 @@ settle and are not scored. Each window is scored on these objectives:
 | Objective | Better | Tolerance (larger of) |
 |---|---|---|
 | `xp_per_hour` | higher | 10% of the champion |
-| `gold_per_hour` | higher | 1000 copper/h, 15% |
 | `quests_per_hour` | higher | 1/h, 15% |
+| `gold_per_hour` | higher | 1000 copper/h, 15% |
 | `exploration_per_hour` (new zones and subzones) | higher | 2/h, 20% |
 | `skill_per_hour` (profession skill-ups) | higher | 2/h, 15% |
-| `deaths_per_hour` | lower | 1/h, and 2 deaths apart |
+| `deaths_per_hour` (reported, not deciding) | lower | 1/h, and 2 deaths apart |
 | `idle_share` | lower | 0.05 |
 | `needs_gap_per_hour` | lower | 0.05/h |
 
-The verdict is Pareto-style: the candidate is promoted if at least one objective improves and none
-regresses, each beyond its tolerance and with the mean pair difference at least one standard error
+The verdict is Pareto-style: the candidate is promoted if at least one deciding objective improves
+and none regresses, each beyond its tolerance and with the mean pair difference at least one standard error
 from zero (`min_t`); otherwise the champion is put back. With fewer valid pairs than
 `min_valid_pairs` the trial is inconclusive and the champion stays. The ledger keeps, per
 objective, both means, the mean difference, its share of the champion, the tolerance, `n`, `sd`,
 `t` and `d` (Cohen's d of the pair differences).
 
+xp/h and quests/h are the primary progress objectives and lead the list. Deaths/h is
+`report_only`: computed, kept in the ledger and named in the reasons ("regressed (reported, not
+deciding)"), but it neither promotes nor vetoes. A death already costs every rate the time it
+takes, so a veto on deaths/h counted it twice and turned away bolder modules that level faster.
+(`"deaths_per_hour": { "report_only": false }` in `judge.json` makes it decide again.)
+
 A window is void when the client restarts, the UI reloads, the samples stop for long, another
 character plays or a stock function is replaced: what can't be measured. A void pair is replaced
-by a spare (`extra_pairs`). A death does not void its window: its deaths count in deaths/h and the
+by a spare (`extra_pairs`). A death does not void its window: its deaths count in deaths/h (reported) and the
 time it cost (dying, the corpse run) in every rate. (`void_on_death: true` in `judge.json` voids
 such windows for the rates, still counting their deaths.) A module written by hand during a
 trial stops it, leaving the module as saved. The agent may also end a trial on purpose with

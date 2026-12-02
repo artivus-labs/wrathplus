@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EMPTY_QUEST_LOG, OVERRIDES_HEAD } from "../../mcp/src/hygiene.ts";
 import { ModuleVersions } from "../src/modules.ts";
 import { Notes, sharedRule } from "../src/notes.ts";
 import type { Decision, HoldDecision, TimeShares } from "../src/policy.ts";
@@ -402,4 +403,29 @@ test("replay: a ban rewritten and kept every review for 30 h shows its whole his
   // The rule never kept is not in the history block.
   expect(decision).not.toContain('"no fishing"');
   rmSync(home, { recursive: true });
+});
+
+test("each review lists the modules that override built-ins or wrap stock functions; a stall with an empty quest log says so", () => {
+  const overrides = ["quests.gate: replaces global AcceptQuest; no rule line; unchanged for 3.0 d"];
+  const { clock, r } = setup({ overrides: () => overrides, stall: { xpWindows: 1 } });
+  const sampled = (quests: number, xp = 0) => {
+    const start = clock.now;
+    r.sample({ level: 14, xp: 65, max: 12_300, quests });
+    for (let m = 1; m <= 30; m++) {
+      clock.now = start + m * MIN;
+      r.sample({ level: 14, xp: 65 + (xp * m) / 30, max: 12_300, quests });
+    }
+    return r.reflect();
+  };
+  const moving = sampled(0, 600);
+  expect(moving).toContain(`${OVERRIDES_HEAD}\n- quests.gate: replaces global AcceptQuest`);
+  // Experience coming in: no stall, nothing said about the log.
+  expect(moving).not.toContain(EMPTY_QUEST_LOG);
+  const stuck = sampled(0);
+  expect(stuck).toContain("STALL:");
+  expect(stuck).toContain(EMPTY_QUEST_LOG);
+  // Quests in the log: the stall says nothing about it.
+  expect(sampled(3)).not.toContain(EMPTY_QUEST_LOG);
+  // No overrides: no list.
+  expect(setup().r.reflect()).not.toContain(OVERRIDES_HEAD);
 });

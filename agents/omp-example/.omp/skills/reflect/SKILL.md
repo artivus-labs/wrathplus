@@ -1,13 +1,15 @@
 ---
 name: reflect
-description: Review how the character is doing from the scorecard, needs and the judge's ledger, find the weakest objective, and propose module changes with claims. Use for a scheduled reflection or after a bad stretch (deaths, a stall, a regressing need).
+description: Review how the character is doing from the scorecard, needs and the judge's ledger, find the weakest objective, retire modules that no longer earn their keep, and propose module changes with claims. Use for a scheduled reflection or after a bad stretch (a stall, an empty quest log, a regressing need).
 ---
 
 # Reflect
 
 1. **Measure.** `character_scorecard {sample: true}`: read `current`, `needs` (every gap above 0 is
-   behind) and `trends` (15/60/240 minutes and all). Note the weakest objectives: deaths/h,
-   idle share, a need whose gap grows, xp/h falling, no exploration for hours.
+   behind) and `trends` (15/60/240 minutes and all). xp/h and quests/h come first: an empty
+   quest log or no quest handed in for hours is the weakest point there is. Then idle share, a need
+   whose gap grows, no exploration for hours. Deaths are part of questing at your level (about one
+   an hour is normal); they matter when they cost more time than they buy.
 2. **Evidence.** `judge_ledger`: what is on trial now, what was promoted, rolled back or inconclusive,
    and why (per-objective deltas and tolerances). Do not re-propose a rejected idea unchanged.
    A trial under way is evidence, not a gate: on a stall, weigh what waiting for its verdict buys
@@ -22,12 +24,17 @@ description: Review how the character is doing from the scorecard, needs and the
    (`-- rule:` headers, `notes/rules.md`) are candidates like any module: if they are the cause,
    revising or dropping one is the change. Keeping a rule takes an argument: first the strongest
    case for dropping or loosening it, then why it still holds, different from its last `kept:`
-   reason. A hold-off or cooldown in one of its own modules is such a rule, recorded or not. Otherwise:
-   e.g. a death cause (pull size, rest band, flee threshold), idle time (a goal that keeps
-   blocking), a need (a profession not trained, gear not upgraded, no travel to a fitting zone).
-   Prefer tuning named thresholds over rewriting logic.
+   reason. A hold-off or cooldown in one of its own modules is such a rule, recorded or not. So is
+   every module the task lists as overriding a built-in, wrapping a stock function or keeping a
+   blacklist: ask of each whether it still earns its keep, and retire the ones whose lesson has
+   passed (a ban set at a lower level, a wrapper around a built-in since fixed). Otherwise: e.g.
+   more quests (pick up, accept by default, move to a zone with quests at your level), idle time (a
+   goal that keeps blocking), a need (a profession not trained, gear not upgraded). Prefer tuning
+   named thresholds over rewriting logic, and removing a module over adding one on top.
 5. **Propose.** `propose_file(path, content, claim)` per change, with a claim the scorecard can
-   check ("fewer deaths per hour, xp/h no lower"). One trial runs at a time; others queue.
+   check ("more quests per hour", "xp/h up"). The judge decides on xp/h, quests/h and the other
+   progress objectives; deaths/h is reported but does not decide, since a death already costs
+   every rate its time. One trial runs at a time; others queue.
 6. **Record.** A dated entry in `notes/journal.md`: what you saw (numbers), what you proposed and
    why. If you learnt a procedure, write or improve a skill.
 7. **Report** in a few lines: the weakest objectives, the evidence, what you proposed, and what

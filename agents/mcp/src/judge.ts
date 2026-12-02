@@ -1,8 +1,10 @@
 // The judge: deterministic, and out of the agent's reach. A planner proposes a module change as a
 // candidate with a claim; the judge runs the champion (the module as it stands) and the candidate
 // in alternating time windows, scores each window from the scorecard, and keeps the candidate only
-// if it improves at least one objective and regresses none beyond that objective's tolerance
-// (Pareto-style). The planner may end a trial early (endEarly, the end_trial tool): measurement
+// if it improves at least one deciding objective and regresses none beyond that objective's
+// tolerance (Pareto-style). Deaths/h is reported, not deciding: a death already costs every rate
+// the time it takes (dying, the corpse run), so a veto on it would count it twice and turn away
+// bolder modules that progress faster. The planner may end a trial early (endEarly, the end_trial tool): measurement
 // serves progress, and a stall outranks an unfinished trial; the ledger says it was the agent's
 // call, never a verdict. Every attempt goes in an append-only ledger. Its files live in its own
 // folder, which neither Lua nor a module path reaches; no tool writes its config.
@@ -25,6 +27,9 @@ export interface Objective {
    *  it is neither a gain nor a loss. */
   abs: number;
   rel: number;
+  /** Shown in every verdict but never decides it: neither a gain that promotes nor a loss that
+   *  vetoes. */
+  report_only?: boolean;
 }
 
 export interface JudgeConfig {
@@ -58,13 +63,14 @@ export const DEFAULT_CONFIG: JudgeConfig = {
   min_t: 1,
   void_on_death: false,
   deaths_min_count: 2,
+  // xp/h and quests/h first: the progress that matters most. Deaths/h is report-only (see top).
   objectives: {
     xp_per_hour: { better: "higher", abs: 0, rel: 0.1 },
-    gold_per_hour: { better: "higher", abs: 1000, rel: 0.15 },
     quests_per_hour: { better: "higher", abs: 1, rel: 0.15 },
+    gold_per_hour: { better: "higher", abs: 1000, rel: 0.15 },
     exploration_per_hour: { better: "higher", abs: 2, rel: 0.2 },
     skill_per_hour: { better: "higher", abs: 2, rel: 0.15 },
-    deaths_per_hour: { better: "lower", abs: 1, rel: 0 },
+    deaths_per_hour: { better: "lower", abs: 1, rel: 0, report_only: true },
     idle_share: { better: "lower", abs: 0.05, rel: 0 },
     needs_gap_per_hour: { better: "lower", abs: 0.05, rel: 0 },
   },
@@ -219,7 +225,8 @@ function deaths(o: Objective, windows: WindowRecord[], config: JudgeConfig): Obj
   };
 }
 
-/** The verdict on a trial's windows: promoted only with a gain and no loss beyond tolerance. */
+/** The verdict on a trial's windows: promoted only with a gain and no loss beyond tolerance, among
+ *  the deciding objectives; report-only ones are listed in the reasons. */
 export function decide(windows: WindowRecord[], config: JudgeConfig): Verdict {
   const pairs = validPairs(windows);
   const objectives = (Object.entries(config.objectives) as [ObjectiveName, Objective][]).map(([name, o]) =>
@@ -227,11 +234,14 @@ export function decide(windows: WindowRecord[], config: JudgeConfig): Verdict {
   );
   const describe = (r: ObjectiveResult) =>
     `${r.objective} ${r.champion} -> ${r.candidate} (delta ${r.delta}, tolerance ${r.tolerance}${r.t !== null ? `, t ${r.t}` : r.sd === 0 ? ", every pair alike" : ""})`;
-  const improved = objectives.filter((r) => r.outcome === "improved");
-  const regressed = objectives.filter((r) => r.outcome === "regressed");
+  const deciding = (r: ObjectiveResult) => !config.objectives[r.objective]?.report_only;
+  const improved = objectives.filter((r) => r.outcome === "improved" && deciding(r));
+  const regressed = objectives.filter((r) => r.outcome === "regressed" && deciding(r));
+  const reported = objectives.filter((r) => (r.outcome === "improved" || r.outcome === "regressed") && !deciding(r));
   const reasons = [
     ...improved.map((r) => `improved: ${describe(r)}`),
     ...regressed.map((r) => `regressed: ${describe(r)}`),
+    ...reported.map((r) => `${r.outcome} (reported, not deciding): ${describe(r)}`),
   ];
   if (pairs.length < config.min_valid_pairs) {
     return {

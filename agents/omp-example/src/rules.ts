@@ -19,6 +19,7 @@ import {
   type StallOptions,
   waitingLines,
 } from "../../mcp/src/rules.ts";
+import { EMPTY_QUEST_LOG } from "../../mcp/src/hygiene.ts";
 import type { OpenTrial } from "../../mcp/src/judge.ts";
 import type { Sample } from "../../mcp/src/scorecard.ts";
 
@@ -67,9 +68,11 @@ export function holdOf(answer: unknown): Seen["hold"] {
 }
 
 /** What else the harness can see at a review: the judge's trials under way, the goal runner's hold,
- *  and the journal's last reasoned keep. */
+ *  the journal's last reasoned keep, and the modules that override built-ins or wrap stock
+ *  functions (agents/mcp/src/hygiene.ts `overrideLines`). */
 export interface Seen {
   trials?: OpenTrial[];
+  overrides?: string[];
   hold?: { reason: string; waited?: number; remaining?: number };
   lastKeep?: string;
 }
@@ -77,6 +80,10 @@ export interface Seen {
 /** What a check-in or reflection message adds: each rule with its cost, and a stall's decision. */
 export interface Review {
   rules: string[];
+  /** The modules that override built-ins, wrap stock functions or keep blacklists, with their age. */
+  overrides?: string[];
+  /** At a stall with an empty quest log: says so plainly. */
+  questLog?: string;
   /** Under the rules at a stall: a rule whose cost counts only from its record. */
   note?: string;
   decision?: string;
@@ -116,7 +123,10 @@ export class Reviewer {
       const from = costStart(r);
       return ruleLine(r, from === undefined ? undefined : costFromSamples(samples, from, this.maxGapMs));
     });
-    if (!stall) return { rules: lines };
+    const overrides = seen.overrides?.length ? { overrides: seen.overrides } : {};
+    if (!stall) return { rules: lines, ...overrides };
+    const last = samples.at(-1);
+    const empty = last && Object.keys(last.quests ?? {}).length === 0 ? { questLog: EMPTY_QUEST_LOG } : {};
     // Only the last keep of each rule is kept (its `kept:` field): one during the stall counts.
     const decision = decisionRequest(stall, KEEP, rules.length, "check-ins", {
       rules,
@@ -127,6 +137,8 @@ export class Reviewer {
     });
     return {
       rules: lines,
+      ...overrides,
+      ...empty,
       ...(rules.some(fromRecordOnly) ? { note: OLDER_THAN_RECORD } : {}),
       decision: rules.length ? decision : `${decision} ${NO_RULES}`,
     };

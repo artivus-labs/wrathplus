@@ -121,6 +121,10 @@ On the public beta realm, see [Play on the WrathPlus open beta](../../docs/BETA.
   planner is asked for the strongest case for dropping it before it decides; its last MEMORY.md
   `keep:` line is quoted back. It never suggests which change, and nothing removes, expires or
   refuses a rule or a keep: the planner decides.
+- **Overrides** (`agents/mcp/src/hygiene.ts`): every reflection also lists the modules that
+  override or turn off a built-in, replace a built-in fact, wrap a stock function or keep a
+  blacklist, with how long each has stood, and asks whether each still earns its keep. A stall
+  with an empty quest log says so plainly.
 
 ## Run it
 

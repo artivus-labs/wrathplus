@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Sample } from "../../mcp/src/scorecard.ts";
 import { sample } from "../../mcp/tests/fixtures.ts";
 import { openTrials, parseLedger } from "../../mcp/src/judge.ts";
+import { EMPTY_QUEST_LOG, OVERRIDES_HEAD } from "../../mcp/src/hygiene.ts";
 import { HOLD_OFFS, type Rule, TRIAL_QUESTION } from "../../mcp/src/rules.ts";
 import { holdOf, KEEP, lastKeep, NO_RULES, OLDER_THAN_RECORD, readRules, Reviewer } from "../src/rules.ts";
 import { wakeMessage } from "../src/wake.ts";
@@ -78,7 +79,7 @@ test("the review rides on check-ins and reflections only; a reflection passes it
   expect(checkin).toContain('Rules you set yourself, and what has happened since each was set:\n- rule "skip Redridge"');
   expect(checkin).toContain("\n\nSTALL: no experience");
   expect(checkin).not.toContain("Give the reflector");
-  expect(wakeMessage("reflect", [], "s", 20, [], review)).toContain("Give the reflector the rules and any stall above in its task.");
+  expect(wakeMessage("reflect", [], "s", 20, [], review)).toContain("Give the reflector the rules, the overrides and any stall above in its task.");
   expect(wakeMessage("events", ["You died."], "s", 20, [], review)).not.toContain("Rules you set yourself");
   expect(wakeMessage("checkin", [], "s", 20, [], { rules: [] })).not.toContain("Rules you set yourself");
 });
@@ -95,7 +96,7 @@ test("a rule line counts from set: (when made), else from recorded:, and a stall
   ]);
   expect(review.note).toBe(OLDER_THAN_RECORD);
   const message = wakeMessage("checkin", [], "s", 20, [], review);
-  expect(message).toContain(`since recorded: 0 XP over 1.0 h, 0 quests, 0 deaths, 0 new places\n${OLDER_THAN_RECORD}\n\nSTALL:`);
+  expect(message).toContain(`since recorded: 0 XP over 1.0 h, 0 quests, 0 deaths, 0 new places\n${OLDER_THAN_RECORD}\n\n${EMPTY_QUEST_LOG}\n\nSTALL:`);
   // No stall: no note; no record-only rule: no note.
   expect(new Reviewer({}, T0 + 100 * MIN).review(play(T0, 120, 0, 100), [only], T0 + 120 * MIN).note).toBeUndefined();
   expect(new Reviewer({ xpWindows: 1 }, T0 + 100 * MIN).review(play(T0, 120, 0, 100), [made], T0 + 120 * MIN).note).toBeUndefined();
@@ -163,4 +164,22 @@ test("a stall lists the trials under way and the runner's hold, and asks whether
   // No stall: nothing about trials.
   expect(new Reviewer({}, T0).review(play(T0, 20, 0, 100), [], T0 + 20 * MIN, seen).decision).toBeUndefined();
   if (process.env.SHOW_STALL) console.log(message);
+});
+test("a review lists the overrides it is given; at a stall an empty quest log is said plainly, a full one is not", () => {
+  const overrides = ["quests.gate: replaces global AcceptQuest; no rule line; unchanged for 3.0 d"];
+  const quiet = new Reviewer({}, T0).review(play(T0, 20, 400), [], T0 + 20 * MIN, { overrides });
+  expect(quiet.overrides).toEqual(overrides);
+  expect(quiet.questLog).toBeUndefined();
+  const message = wakeMessage("reflect", [], "s", 20, [], quiet);
+  expect(message).toContain(`\n\n${OVERRIDES_HEAD}\n- quests.gate: replaces global AcceptQuest`);
+  expect(message).toContain("Give the reflector the rules, the overrides and any stall above");
+  expect(wakeMessage("events", [], "s", 20, [], quiet)).not.toContain(OVERRIDES_HEAD);
+  // Stalled with nothing in the log: said before the stall's decision.
+  const empty = new Reviewer({ xpWindows: 1 }, T0).review(play(T0, 20, 0, 100), [], T0 + 20 * MIN);
+  expect(empty.questLog).toBe(EMPTY_QUEST_LOG);
+  expect(EMPTY_QUEST_LOG).toStartWith("Your quest log is empty: quests are your main progress.");
+  expect(wakeMessage("checkin", [], "s", 20, [], empty)).toContain(`${EMPTY_QUEST_LOG}\n\nSTALL:`);
+  // Stalled with a quest in the log: nothing said about it.
+  const held = play(T0, 20, 0, 100).map((x) => ({ ...x, quests: { "176": false } }));
+  expect(new Reviewer({ xpWindows: 1 }, T0).review(held, [], T0 + 20 * MIN).questLog).toBeUndefined();
 });

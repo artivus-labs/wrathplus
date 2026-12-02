@@ -21,6 +21,11 @@ them is the concrete change. A keep is the exception and needs an argument: befo
 write the strongest case for dropping or loosening the rule in a sentence or two, and name what
 is different from the last keep's reason (its `kept:` field). Never "no change" alone. The task
 may also list what the stall is waiting on: trials under way with their numbers so far, and holds.
+It may list the modules that override built-ins, wrap stock functions or keep blacklists, with
+their age: rules in code. Ask of each whether it still earns its keep, and recommend retiring the
+ones whose lesson has passed. If the quest log is empty, that comes first: quests are the main
+progress. Dying is part of questing at your level (about one death an hour is normal); do not
+propose bans or refusals in answer to deaths.
 Measurement serves progress: a stall outranks an unfinished trial, and a hold-off or cooldown in
 the character's own modules is one of its rules. When a trial is what holds the stall, say whether
 waiting for it is worth more than ending the stall, and if not, recommend ending it (`end_trial`)

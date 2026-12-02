@@ -24,6 +24,7 @@ import { haikuSpeak } from "./say.ts";
 import { Policy } from "./policy.ts";
 import { kickoff } from "./prompt.ts";
 import { costFromReflections, FACTS_LUA, Reflection, XP_LUA, type XpSample } from "./reflect.ts";
+import { overrideLines, overridesInFolder } from "../../mcp/src/hygiene.ts";
 import { costFromSamples, judgeFolder, latestSamplesFile, readSamples, rulesInFolder } from "../../mcp/src/rules.ts";
 import { RunnerLock } from "./runner.ts";
 import { SmallTalk, Triage } from "./triage.ts";
@@ -171,6 +172,7 @@ export async function runAgent(config: Config, options: RunOptions): Promise<voi
           versions,
           memory: () => notes.memory(),
           rules: () => [...notes.sharedRules(), ...(folder ? rulesInFolder(folder) : [])],
+          overrides: () => (folder ? overrideLines(overridesInFolder(folder), Date.now()) : []),
           // What each rule has cost: from the scorecard's samples when the MCP server keeps them
           // (every 30 s; a gap over 90 s is time away), else from the reflection windows.
           measure: () => {

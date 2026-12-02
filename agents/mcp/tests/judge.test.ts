@@ -141,7 +141,7 @@ describe("trials", () => {
     expect(trial).toMatchObject({ status: "promoted", valid_pairs: 2 });
   });
 
-  test("a death is scored in its window: deaths/h regress and the candidate is not kept", async () => {
+  test("a death is scored in its window, and reported: a bolder candidate with more xp is kept", async () => {
     const w = new World({ ...FAST, deaths_min_count: 1, extra_pairs: 0 });
     w.port.files.set(MODULE, CHAMPION);
     const xp = xpRate(200)(w);
@@ -155,7 +155,20 @@ describe("trials", () => {
     expect(trial!.valid_pairs).toBe(2);
     const deaths = (trial!.objectives as { objective: string; outcome: string }[]).find((o) => o.objective === "deaths_per_hour")!;
     expect(deaths.outcome).toBe("regressed");
-    expect(trial!.status).not.toBe("promoted");
+    expect(trial!.reasons).toContainEqual(expect.stringMatching(/^regressed \(reported, not deciding\): deaths_per_hour/));
+    expect(trial!.status).toBe("promoted");
+    expect(w.port.files.get(MODULE)).toBe(CANDIDATE);
+  });
+
+  test("judge.json can make deaths/h decide again: then the same deaths veto the candidate", async () => {
+    const w = new World({ ...FAST, deaths_min_count: 1, extra_pairs: 0, objectives: { deaths_per_hour: { report_only: false } } as unknown as JudgeConfig["objectives"] });
+    w.port.files.set(MODULE, CHAMPION);
+    const xp = xpRate(200)(w);
+    w.play = (source, step) => ({ ...xp(source), deaths: step === 8 || step === 13 ? 1 : 0 });
+    w.judge.propose(MODULE, CANDIDATE, "more xp");
+    await w.run(20);
+    const [trial] = w.ledger();
+    expect(trial!.status).toBe("rolled_back");
     expect(w.port.files.get(MODULE)).toBe(CHAMPION);
   });
 
@@ -346,6 +359,22 @@ describe("the Pareto rule", () => {
     const v = decide(windows([[{}, { idle_share: 0.01 }], [{}, { idle_share: 0.0 }]]), config);
     expect(v.objectives.find((o) => o.objective === "idle_share")!.outcome).toBe("improved");
     expect(v.verdict).toBe("promoted");
+  });
+
+  test("deaths/h is report-only by default: it neither vetoes a gain nor promotes alone", () => {
+    expect(DEFAULT_CONFIG.objectives.deaths_per_hour.report_only).toBe(true);
+    const counted = (w: WindowRecord[], champ: number, cand: number) => w.map((x) => ({ ...x, deaths: x.arm === "champion" ? champ : cand }));
+    const bolder = decide(counted(windows([[{}, { xp_per_hour: 1300 }], [{}, { xp_per_hour: 1300 }]]), 0, 3), config);
+    expect(bolder.objectives.find((o) => o.objective === "deaths_per_hour")!.outcome).toBe("regressed");
+    expect(bolder.verdict).toBe("promoted");
+    const safer = decide(counted(windows([[{}, {}], [{}, {}]]), 3, 0), config);
+    expect(safer.objectives.find((o) => o.objective === "deaths_per_hour")!.outcome).toBe("improved");
+    expect(safer.verdict).toBe("rolled_back");
+    expect(safer.reasons).toContain("no objective improved beyond its tolerance");
+  });
+
+  test("xp/h and quests/h lead the objectives", () => {
+    expect(Object.keys(DEFAULT_CONFIG.objectives).slice(0, 2)).toEqual(["xp_per_hour", "quests_per_hour"]);
   });
 
   test("too few valid pairs is inconclusive", () => {
