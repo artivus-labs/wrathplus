@@ -171,16 +171,24 @@ pub(crate) fn build_view(
         unmodified_points: true,
         ..ctx
     };
-    // The cost cell: `0x8012f0` for the view's caster (`0x623bc7`), named by power type, never a
-    // percentage. A pet with no unit costs -1 (`0x801301`), which shows as none. The player's
-    // level term is its skill in the spell's line (`0x6dc330`), read only where the cost scales.
-    let resolved_cost = match caster {
-        ViewCaster::Player => vctx.store.map_or(d.mana_cost, |s| {
-            let level = resolve::cost_reads_level(d).then(|| d.skill_level(skill(d.id)));
-            resolve::power_cost_at(d, &s.0, level.unwrap_or(0), vctx.spell_mods)
-        }),
-        ViewCaster::Pet(pet) => pet.map_or(0, |p| {
-            resolve::power_cost_at(d, p, pet_level(Some(p)), vctx.spell_mods)
+    // The cost cell: `0x8012f0` and `0x7ff100` for the view's caster (`0x623bc7`, `0x623be4`),
+    // named by power type, never a percentage. A pet with no unit costs -1 (`0x801301`), which
+    // shows as none. The player's level term is its skill in the spell's line (`0x6dc330`), read
+    // only where the cost scales.
+    let mods = vctx.spell_mods;
+    let (resolved_cost, per_second) = match caster {
+        ViewCaster::Player => vctx
+            .store
+            .map_or((d.mana_cost, d.mana_per_second as i32), |s| {
+                let level = resolve::cost_reads_level(d).then(|| d.skill_level(skill(d.id)));
+                let level = level.unwrap_or(0);
+                let per_second = resolve::per_second_cost(d, level, mods);
+                (resolve::power_cost_at(d, &s.0, level, mods), per_second)
+            }),
+        ViewCaster::Pet(pet) => pet.map_or((0, 0), |p| {
+            let level = pet_level(Some(p));
+            let per_second = resolve::per_second_cost(d, level, mods);
+            (resolve::power_cost_at(d, p, level, mods), per_second)
         }),
     };
     // The player's cost reads its percentage basis and its schools' cost modifiers; the pet's
@@ -196,7 +204,7 @@ pub(crate) fn build_view(
             deps.unit(UnitField::CostMods);
         }
     }
-    let cost = super::cost_cell::cost_cell(d, resolved_cost, &spells.catalog, vctx.get);
+    let cost = super::cost_cell::cost_cell(d, resolved_cost, per_second, &spells.catalog, vctx.get);
     // The range, cast and cooldown cells, 12340's (`super::cast_cells`). A melee row reads the
     // caster's and the auto-attack target's reaches; the pet views read the pet's own.
     let player_view = matches!(caster, ViewCaster::Player);
@@ -248,7 +256,6 @@ pub(crate) fn build_view(
             .ranged
             .filter(|_| player_view)
             .map(|(delay, _)| (delay, ranged_time));
-        let mods = vctx.spell_mods;
         let ms = super::cast_cells::cast_time_ms(d, spells, mods, level, haste_unit, player_ranged);
         let cooldown_ms =
             super::cast_cells::cooldown_ms(d, mods, weapons.main_hand_delay, ranged_time);

@@ -1,6 +1,6 @@
 //! A spell's values resolved for a caster as build 12340 computes them: the power cost
 //! `0x8012f0`, which `GetSpellInfo` (`0x540bc1`), the tooltip builder (`0x623bc7`) and the usable
-//! walk share.
+//! walk share, and the per-second cost `0x7ff100` (`0x540bd0`, `0x623be4`).
 //!
 //! Not applied, labelled: `0x8012f0`'s `AttributesEx4 & 0x400` weapon-speed term (`0x801371`,
 //! Shiv: the form row's attack time it reads first is not loaded), its non-player scaling by
@@ -107,7 +107,21 @@ pub fn cost_basis(d: &SpellDisplay) -> CostBasis {
     }
 }
 
-/// Whether [`power_cost_at`]'s level term moves the cost: only a spell with a per-level cost.
+/// `0x7ff100` at the level term `level` (as [`power_cost_at`]'s): `ManaPerSecond` and its
+/// per-level term, then, when positive, `SPELLMOD_COST`'s percentage alone (`0x7ff15d`: the flat
+/// out-parameter is never read). A caster with no unit answers 0 (`0x7ff10b`), the caller's.
+pub fn per_second_cost(d: &SpellDisplay, level: u32, mods: &SpellModifiers) -> i32 {
+    let v = (level as i32)
+        .wrapping_sub(d.base_level as i32)
+        .wrapping_mul(d.mana_per_second_per_level as i32)
+        .wrapping_add(d.mana_per_second as i32);
+    match mods.modifiers(d, OP_COST) {
+        Some(m) if v > 0 => v.wrapping_mul(m.pct) / 100,
+        _ => v,
+    }
+}
+
+/// Whether the level term moves [`power_cost_at`] or [`per_second_cost`]: only a per-level cost.
 pub fn cost_reads_level(d: &SpellDisplay) -> bool {
-    d.mana_cost_per_level != 0
+    d.mana_cost_per_level != 0 || d.mana_per_second_per_level != 0
 }

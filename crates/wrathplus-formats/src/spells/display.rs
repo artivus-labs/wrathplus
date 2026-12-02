@@ -117,8 +117,10 @@ pub struct SpellDisplay {
     pub mana_cost_pct: u32,
     /// `manaCostPerlevel` (column 33): the per-level cost term of `GetPowerCost` (`0x6e31b0`).
     pub mana_cost_per_level: u32,
-    /// `manaPerSecond` (column 34): the tooltip's "plus N per sec"; column 35 is 0 on every row.
+    /// `manaPerSecond` (column 34): the per-second cost `0x7ff100` starts from (`0x7ff13a`).
     pub mana_per_second: u32,
+    /// `manaPerSecondPerLevel` (column 35): `0x7ff100`'s per-level term, 0 on every 3.3.5a row.
+    pub mana_per_second_per_level: u32,
     /// `RuneCostID`: the `SpellRuneCost.dbc` row a rune-cost spell spends
     /// ([`SpellCatalog::rune_cost`]).
     pub rune_cost_id: u32,

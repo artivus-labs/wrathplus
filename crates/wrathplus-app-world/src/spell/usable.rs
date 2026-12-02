@@ -893,6 +893,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(power_cost(&physical, &modified, &mods), 63);
+        // The per-second cost takes the percentage alone (`0x7ff160`): 50 × 70%, the flat ignored.
+        mods.set(true, 5, OP_COST, -40);
+        let drain = SpellDisplay {
+            mana_per_second: 50,
+            mana_per_second_per_level: 1,
+            base_level: 10,
+            ..physical
+        };
+        let per_second = |level| crate::spell::resolve::per_second_cost(&drain, level, &mods);
+        assert_eq!((per_second(10), per_second(20)), (35, 42));
         assert!(
             can_afford(&d, &store, &mods),
             "the talent brings it inside the pool, so TryCast must send the cast"

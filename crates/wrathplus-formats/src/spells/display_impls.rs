@@ -52,6 +52,7 @@ impl Default for SpellDisplay {
             mana_cost_pct: 0,
             mana_cost_per_level: 0,
             mana_per_second: 0,
+            mana_per_second_per_level: 0,
             rune_cost_id: 0,
             power_display_id: 0,
             range_index: 0,
