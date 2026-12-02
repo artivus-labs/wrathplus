@@ -1,5 +1,5 @@
-//! The box's flush (`0x77d3e0`) in its place in the tick's walk: after the box's own `OnUpdate`
-//! (`0x77a790`), `OnCursorChanged` then `OnTextChanged`, on the dirty word `[E+0x31c]`.
+//! The box's flush (`0x967020`) in its place in the tick's walk: after the box's own `OnUpdate`
+//! (`0x967670`), `OnCursorChanged` then `OnTextChanged`, on the dirty word `[E+0x2a4]`.
 
 use crate::script::{
     EditAction, EditBoxAdvanceRequest, EditUnit, MeasureRequest, TextMeasure, UiScript,

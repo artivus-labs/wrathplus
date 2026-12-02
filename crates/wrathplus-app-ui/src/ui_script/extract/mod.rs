@@ -676,7 +676,7 @@ pub(super) fn paint_script(
         }
     }
     // The focused editbox's text UI: its Text quad, scroll window, caret and selection spans,
-    // and the blink phase (0.5 s, `0x77a790`).
+    // and the blink phase (0.5 s, `0x967670`).
     let text_ui = script.focused_editbox_text_ui();
     let _ = lap(); // re-arm: the editbox seam above is not the walk's cost
     let extracted = script.extract();
