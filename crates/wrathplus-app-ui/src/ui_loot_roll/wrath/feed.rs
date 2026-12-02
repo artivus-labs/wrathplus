@@ -213,14 +213,14 @@ pub(super) fn feed(
                 quality: Some(t.quality),
                 bind_on_pickup: t.bonding == 1,
                 time_left_ms: roll.remaining_ms,
-                // Native item links have enchant, three gems, signed random property, suffix and level.
-                link: Some(format!(
-                    "|c{}|Hitem:{}:0:0:0:0:{}:{}:0|h[{}]|h|r",
-                    crate::ui_items::quality_color(t.quality),
+                // `0x588c9d` links the roll's property and suffix factor (`0x61e360`).
+                link: Some(crate::ui_items::item_link_full(
                     roll.item.entry,
-                    roll.item.random_property,
+                    0,
+                    roll.item.random_property as u32,
                     roll.item.suffix_factor,
-                    t.name
+                    &t.name,
+                    t.quality,
                 )),
                 reasons,
                 disenchant_skill_required: Some(metadata.required_disenchant_skill),

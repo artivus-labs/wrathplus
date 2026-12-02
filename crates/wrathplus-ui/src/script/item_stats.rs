@@ -285,29 +285,29 @@ const QUALITY_COLORS: [(u8, u8, u8, &str); 8] = [
     (0xe6, 0xcc, 0x80, "|cffe6cc80"), // 7 Heirloom
 ];
 
-fn quality_row(quality: u32) -> (u8, u8, u8, &'static str) {
+pub(super) fn quality_row(quality: u32) -> (u8, u8, u8, &'static str) {
     *QUALITY_COLORS
         .get(quality as usize)
         .unwrap_or(&QUALITY_COLORS[1])
 }
 
-/// The client's item-link builder as the trade-skill link verbs call it:
-/// `|c<rrggbb>|Hitem:<id>:0:0:0|h[<name>]|h|r`, its colour bounded at 8 (`0x61e2d1`).
-pub(super) fn item_link(item_id: u32, name: &str, quality: u32) -> String {
-    format!(
-        "{}|Hitem:{item_id}:0:0:0|h[{name}]|h|r",
-        quality_row(quality).3
-    )
+/// An entry's link as the trade-skill verbs build it (`0x5dbb4f`, `0x5dbdca` → `0x61e360`): every
+/// field 0 but the local player's level.
+pub(super) fn item_link(model: &Model, item_id: u32, name: &str, quality: u32) -> String {
+    let level = model.unit("player").map_or(0, |u| u.level);
+    super::item_link(item_id, &Default::default(), level, name, quality)
 }
 
-/// `GetItemInfo`'s link (`0x61e290`): the nine-field hyperlink, the item string's enchant, random
-/// property and suffix kept, carrying the player's level.
+/// `GetItemInfo`'s link (`0x61e290`): the item string's enchant, suffix and unique kept.
 pub(super) fn info_link(id: u32, fields: [u32; 3], level: u32, t: &ItemTemplateView) -> String {
-    let ([enchant, random_property, suffix], hex) = (fields, quality_row(t.quality).3);
-    format!(
-        "{hex}|Hitem:{id}:{enchant}:0:0:0:0:{random_property}:{suffix}:{level}|h[{}]|h|r",
-        t.name
-    )
+    let [enchant, suffix, unique] = fields.map(|f| f as i32);
+    let f = super::ItemLinkFields {
+        enchant,
+        suffix,
+        unique,
+        ..Default::default()
+    };
+    super::item_link(id, &f, level, &t.name, t.quality)
 }
 
 /// `InventoryType` → `GetItemInfo`'s `itemEquipLoc`, the reference's 30-pointer table at
@@ -409,7 +409,8 @@ fn parse_item_arg(lua: &Lua, v: &Value) -> mlua::Result<ItemArg> {
         .split(':')
         .map(reference_atoi)
         .collect();
-    let field = |i: usize| u32::try_from(fields.get(i).copied().unwrap_or(0)).unwrap_or(0);
+    // `0x76f0d0` reads a field signed: the bits carry a negative suffix id into the link.
+    let field = |i: usize| fields.get(i).copied().unwrap_or(0) as u32;
     Ok(ItemArg::Id(
         fields.first().copied().unwrap_or(0),
         field(1),
@@ -805,12 +806,12 @@ mod get_item_info_tests {
 
         // An item string's enchant, suffix and unique fields carry into the link.
         let (name, link): (String, String) = s
-            .eval("local a,b = GetItemInfo(\"item:25:2564:0:0:0:0:7:3:80\") return a,b")
+            .eval("local a,b = GetItemInfo(\"item:25:2564:0:0:0:0:-7:3:80\") return a,b")
             .unwrap();
         assert_eq!(name, "Worn Shortsword");
         assert_eq!(
             link,
-            "|cffffffff|Hitem:25:2564:0:0:0:0:7:3:0|h[Worn Shortsword]|h|r"
+            "|cffffffff|Hitem:25:2564:0:0:0:0:-7:3:0|h[Worn Shortsword]|h|r"
         );
         // Short, inside a full hyperlink, or a cached name.
         for arg in [

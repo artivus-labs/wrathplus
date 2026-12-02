@@ -13,10 +13,11 @@
 //! vmangos narrows the four buff-split arrays with `uint32(float)` (`Object.cpp:759-763`), so a
 //! negative delta arrives as 0 from an arm64 server and intact from x86.
 
-use mlua::{Lua, MultiValue, Value};
+use mlua::{Lua, MultiValue, Value, Variadic};
 
 use super::binding_abi::flag;
 use super::stat_unit::{stat_unit_of, with_unit_stats, StatUnit};
+use super::storage_slots::inventory_args;
 use super::{binding_abi, Model};
 
 /// The `SkillLine.dbc` id behind weapon subclass `0..=20` (vmangos `Item.cpp:700-707`), `None`
@@ -330,6 +331,7 @@ impl super::UiScript {
         {
             let mut model = self.model_mut();
             model.inventory_slots = slots;
+            model.stamp_item_links();
             model.macro_records.items_moved = true;
             recompute_inventory_alerts(&mut model);
         }
@@ -341,7 +343,9 @@ impl super::UiScript {
     /// Push the six bank-bag slots. The caller fires `PLAYERBANKSLOTS_CHANGED` for a changed item:
     /// the stock bank buttons repaint only on it and `BANKFRAME_OPENED` (`BankFrame.lua:206-212`).
     pub fn set_bank_bag_slots(&mut self, slots: BankBagSlots) {
-        self.model_mut().bank_bag_slots = slots;
+        let mut model = self.model_mut();
+        model.bank_bag_slots = slots;
+        model.stamp_item_links();
     }
 
     /// Take the `UseInventoryItem` calls out of the call stream; the app sends each as
@@ -379,14 +383,19 @@ fn scaled_ap(value: i32, multiplier: f32) -> i64 {
     scaled.round_ties_even() as i64
 }
 
-/// `token`'s inventory slot, unit-keyed as in the reference so the inspect doll reuses these
-/// bindings: `"player"` reads our own items, the inspected unit its public
-/// `PLAYER_VISIBLE_ITEM_*` entries, which carry no counts or durability.
-fn player_inv_slot(lua: &Lua, token: &Option<String>, slot: i64) -> Option<InvSlotView> {
-    let token = token.as_deref()?;
-    let idx = usize::try_from(slot).ok()?;
+/// The item [`inventory_args`] names, unit-keyed as in the reference so the inspect doll reuses
+/// these bindings: `"player"` reads our own items, the inspected unit its public
+/// `PLAYER_VISIBLE_ITEM_*` entries, which carry no counts or durability. `None` is a refused slot.
+fn inventory_item(
+    lua: &Lua,
+    args: (Value, Value),
+    usage: &'static str,
+) -> mlua::Result<Option<Option<InvSlotView>>> {
+    let Some((token, slot)) = inventory_args(lua, args, usage)? else {
+        return Ok(None);
+    };
     let model = lua.app_data_ref::<Model>().expect("model app_data");
-    model.inv_slot(token, idx)
+    Ok(Some(model.inv_slot(&token, slot)))
 }
 
 /// The vault's container id; must match `ui_items::BANK_CONTAINER` in the app.
@@ -684,48 +693,45 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetInventoryItemTexture(unit, slot) → icon path, or nil until the item's template arrives.
+    // GetInventoryItemTexture(unit, slot) (`0x5e9bc0`) → icon path; nil for no item, or until
+    // the item's template arrives.
     g.set(
         "GetInventoryItemTexture",
-        lua.create_function(|lua, (token, slot): (Option<String>, i64)| {
-            match player_inv_slot(lua, &token, slot).and_then(|v| v.icon) {
-                Some(icon) => Ok(Value::String(lua.create_string(&icon)?)),
-                None => Ok(Value::Nil),
-            }
+        lua.create_function(|lua, args: (Value, Value)| {
+            let usage = "Usage: GetInventoryItemTexture(unit, slot)";
+            let item = inventory_item(lua, args, usage)?;
+            Ok(Variadic::from_iter(item.map(|v| v.and_then(|v| v.icon))))
         })?,
     )?;
 
-    // GetInventoryItemLink(unit, slot) → `|cff…|Hitem:…|h[Name]|h|r`, or nil until the template
-    // arrives with the name and quality.
+    // GetInventoryItemLink(unit, slot) (`0x5ea270`) → `|cff…|Hitem:…|h[Name]|h|r`; nothing for no
+    // item (`0x5ea2b3`, `0x5ea3d3`), or until the template arrives with the name and quality.
     g.set(
         "GetInventoryItemLink",
-        lua.create_function(|lua, (token, slot): (Option<String>, i64)| {
-            match player_inv_slot(lua, &token, slot).and_then(|v| v.link) {
-                Some(link) => Ok(Value::String(lua.create_string(&link)?)),
-                None => Ok(Value::Nil),
-            }
+        lua.create_function(|lua, args: (Value, Value)| {
+            let usage = "Usage: GetInventoryItemLink(unit, slot)";
+            let item = inventory_item(lua, args, usage)?;
+            Ok(Variadic::from_iter(item.flatten().and_then(|v| v.link)))
         })?,
     )?;
 
     // GetInventoryItemCount(unit, slot) (`0x5e9e40`): zero values, silently, for a slot the reader
     // (`0x5e7c00`) refuses; an empty slot pushes 1, a non-container its count, a container past
-    // 0-based slot `0x16` 0, a worn bag its `contents_count`. Labelled: slot names (`0xad4350`) are
-    // not read; 12340 answers a quiver's ammo count and 0 for any other bag.
+    // 0-based slot `0x16` 0, a worn bag its `contents_count`. Labelled: 12340 answers a quiver's
+    // ammo count and 0 for any other bag.
     g.set(
         "GetInventoryItemCount",
-        lua.create_function(|lua, (unit, slot): (Value, Value)| {
+        lua.create_function(|lua, args: (Value, Value)| {
             let usage = "Usage: GetInventoryItemCount(unit, slot)";
-            let token = super::binding_abi::string_arg(lua, unit, usage)?;
-            let slot0 = super::binding_abi::inventory_slot0(lua, slot)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            if !model.inventory_slot_reader_accepts(slot0) {
+            let Some((token, slot)) = inventory_args(lua, args, usage)? else {
                 return Ok(MultiValue::new());
-            }
-            let count = match model.inv_slot(&token, (slot0 + 1) as usize) {
+            };
+            let model = lua.app_data_ref::<Model>().expect("model");
+            let count = match model.inv_slot(&token, slot) {
                 None => 1,
                 Some(v) => match v.contents_count {
                     None => i64::from(v.count),
-                    Some(_) if slot0 > 0x16 => 0,
+                    Some(_) if slot > 0x17 => 0,
                     Some(n) => i64::from(n),
                 },
             };
@@ -733,25 +739,25 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetInventoryItemQuality(unit, slot) → 0..6, or nil for an empty slot (the wiki's shape).
+    // GetInventoryItemQuality(unit, slot) (`0x5ea040`) → 0..7, or nil for no item (`0x5ea14c`).
     g.set(
         "GetInventoryItemQuality",
-        lua.create_function(|lua, (token, slot): (Option<String>, i64)| {
-            match player_inv_slot(lua, &token, slot) {
-                Some(v) if v.item_id != 0 => Ok(Value::Integer(i64::from(v.quality))),
-                _ => Ok(Value::Nil),
-            }
+        lua.create_function(|lua, args: (Value, Value)| {
+            let usage = "Usage: GetInventoryItemQuality(unit, slot)";
+            let item = inventory_item(lua, args, usage)?;
+            let quality = |v: InvSlotView| (v.item_id != 0).then_some(i64::from(v.quality));
+            Ok(Variadic::from_iter(item.map(|v| v.and_then(quality))))
         })?,
     )?;
 
-    // GetInventoryItemBroken(unit, slot) → 1 or nil, per `slot_is_broken`.
+    // GetInventoryItemBroken(unit, slot) (`0x5e9d80`) → 1 or nil, per `slot_is_broken`.
     g.set(
         "GetInventoryItemBroken",
-        lua.create_function(|lua, (token, slot): (Option<String>, i64)| {
-            match player_inv_slot(lua, &token, slot) {
-                Some(v) if slot_is_broken(&v) => Ok(Value::Integer(1)),
-                _ => Ok(Value::Nil),
-            }
+        lua.create_function(|lua, args: (Value, Value)| {
+            let usage = "Usage: GetInventoryItemBroken(unit, slot)";
+            let item = inventory_item(lua, args, usage)?;
+            let broken = |v: InvSlotView| slot_is_broken(&v).then_some(1i64);
+            Ok(Variadic::from_iter(item.map(|v| v.and_then(broken))))
         })?,
     )?;
 
@@ -1527,6 +1533,11 @@ mod tests {
             link: Some("|cff1eff00|Hitem:2263:0:0:0|h[Brawler's Harness]|h|r".into()),
             ..Default::default()
         });
+        // The neck, the slot `0x5e7c00` reads for the name "HeadSlot".
+        slots[2] = Some(InvSlotView {
+            item_id: 7777,
+            ..Default::default()
+        });
         slots[0] = Some(InvSlotView {
             item_id: 2512,
             icon: Some("Interface\\Icons\\INV_Ammo_Arrow_01".into()),
@@ -1593,6 +1604,25 @@ mod tests {
         assert!(s
             .eval::<bool>(r#"return GetInventoryItemLink("player", -1) == nil"#)
             .unwrap());
+        // `0x5e7cf0`: a non-string unit raises, a number unit names nobody (Link and ID push
+        // nothing, the rest nil), and `false` is the head, the caller's 0 that `0x5e7c00` keeps.
+        s.run(
+            r##"for _, v in ipairs({"Link", "Texture", "Quality", "Broken", "ID"}) do
+                local verb = "GetInventoryItem" .. v
+                local ok, err = pcall(_G[verb], nil, 1)
+                assert(not ok and tostring(err):find("Usage: " .. verb .. "(unit, slot)", 1, true))
+                assert(select("#", _G[verb](5, 1)) == ((v == "Link" or v == "ID") and 0 or 1), v)
+            end
+            assert(GetInventoryItemLink("player", false):find("item:2263:", 1, true))
+            assert(GetInventoryItemID("player", false) == 2263)
+            assert(GetInventoryItemTexture("player", false):find("Bandana", 1, true))
+            assert(GetInventoryItemQuality("player", false) == 2)
+            assert(GetInventoryItemBroken("player", false) == nil)
+            assert(select("#", GetInventoryItemLink("player", 5)) == 0)
+            assert(GetInventoryItemID("player", "1") == 2263 and GetInventoryItemID("player", "Nope") == 2263)
+            assert(GetInventoryItemID("player", "headslot") == 7777)"##,
+        )
+        .unwrap();
     }
 
     #[test]

@@ -10,8 +10,9 @@
 //! `SMSG_INVENTORY_CHANGE_FAILURE`.
 
 use bevy::prelude::*;
-use wrathplus_protocol::types::{BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST};
-use wrathplus_ui::script::EQUIPMENT_BAG;
+use wrathplus_protocol::types::{Field, BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST};
+use wrathplus_protocol::ObjectFields;
+use wrathplus_ui::script::{ItemLinkFields, EQUIPMENT_BAG};
 
 use crate::app_core::schedule::UiInput;
 use crate::app_core::schedule::UnitFeed;
@@ -375,24 +376,33 @@ pub(crate) fn send_item_use(
     }
 }
 
-/// The client's quality colour escape for an item link: `0x52ad90` indexes the seven-entry table
-/// at `0x854124` (literals at `0x8546dc`) and clamps anything `>= 7` to index 1, white, which is
-/// the catch-all arm.
-pub(super) fn quality_color(quality: u32) -> &'static str {
-    match quality {
-        0 => "ff9d9d9d",
-        2 => "ff1eff00",
-        3 => "ff0070dd",
-        4 => "ffa335ee",
-        5 => "ffff8000",
-        6 => "ffe6cc80",
-        _ => "ffffffff",
+/// The link fields `0x61e3a0` reads off an item's descriptor: enchant slot 0, the socket enchants
+/// in slots 2..=4, `ITEM_FIELD_RANDOM_PROPERTIES_ID` and `ITEM_FIELD_PROPERTY_SEED`; a wrapped
+/// item (`ITEM_FIELD_FLAGS & 0x8`, `0x61e3e4`) carries none. Labelled: a descriptor flag that
+/// also zeroes the enchant and gems (bit 13 of the virtual call at `0x61e405`) is not read.
+pub(crate) fn instance_link_fields(fields: &ObjectFields) -> ItemLinkFields {
+    if fields.item_flags().unwrap_or(0) & 0x8 != 0 {
+        return ItemLinkFields::default();
+    }
+    let enchant = |slot| fields.item_enchant(slot).unwrap_or(0);
+    ItemLinkFields {
+        enchant: enchant(0),
+        gems: [enchant(2), enchant(3), enchant(4)],
+        suffix: fields.item_random_properties_id() as i32,
+        unique: fields.get(Field::ItemPropertySeed).unwrap_or(0) as i32,
     }
 }
 
-/// One item hyperlink, as the client's `0x52adb0` builds every one it shows: `SStrPrintf` over
-/// `"%s|Hitem:%d:%d:%d:%d|h[%s]|h%s"` (`0x8549c8`), the colour escape, item id, enchant id,
-/// random-property id, suffix factor, name, then the `|r` reset (`0x844538`).
+/// [`wrathplus_ui::script::item_link`] at level 0: the script writes the local player's level
+/// into every link it holds, as `0x61e290` reads it at each call.
+pub(super) fn unleveled_link(id: u32, fields: &ItemLinkFields, name: &str, quality: u32) -> String {
+    wrathplus_ui::script::item_link(id, fields, 0, name, quality)
+}
+
+/// [`unleveled_link`] for a link with no item object behind it, the roll in the suffix field and
+/// the suffix factor in the unique field, as `0x61e360` takes them. Labelled gap: 12340 writes the
+/// player's level there too; the merchant, quest, trade, auction and loot stores and the loot
+/// line carry 0.
 pub(super) fn item_link_full(
     item_id: u32,
     enchant_id: u32,
@@ -401,14 +411,17 @@ pub(super) fn item_link_full(
     name: &str,
     quality: u32,
 ) -> String {
-    format!(
-        "|c{}|Hitem:{item_id}:{enchant_id}:{random_property_id}:{suffix_factor}|h[{name}]|h|r",
-        quality_color(quality)
-    )
+    let (enchant, suffix, unique) = (enchant_id as i32, random_property_id as i32, suffix_factor);
+    let fields = ItemLinkFields {
+        enchant,
+        suffix,
+        unique: unique as i32,
+        ..Default::default()
+    };
+    unleveled_link(item_id, &fields, name, quality)
 }
 
-/// [`item_link_full`] with zero enchant, random-property and suffix ids, for a caller with no roll
-/// in hand; a rolled item's link carries the roll and its suffixed name (`0x5d8b00`).
+/// [`item_link_full`] with every field 0, for a caller with no roll in hand.
 pub(super) fn item_link(item_id: u32, name: &str, quality: u32) -> String {
     item_link_full(item_id, 0, 0, 0, name, quality)
 }

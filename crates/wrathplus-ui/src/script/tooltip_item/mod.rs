@@ -119,17 +119,18 @@ fn hyperlink_enchant_spell(link: &str) -> Option<u32> {
     tail[..end].parse().ok().filter(|&id: &u32| id != 0)
 }
 
+/// A link's id, enchant and roll, the fields `0x50f630` reads to `+0`, `+4` and `+0xb4` from
+/// `id:enchant:gem1:gem2:gem3:gem4:suffix:unique:level`.
 pub(super) fn hyperlink_item_fields(link: &str) -> Option<(u32, u32, u32)> {
     let at = link.find("item:")? + 5;
     let tail = &link[at..];
     let end = tail.find("|h").unwrap_or(tail.len());
-    let mut fields = tail[..end]
-        .split(':')
-        .map(|f| f.trim().parse().unwrap_or(0));
-    let item_id: u32 = fields.next()?;
-    let enchant_id = fields.next().unwrap_or(0);
-    let random_property_id = fields.next().unwrap_or(0);
-    (item_id != 0).then_some((item_id, enchant_id, random_property_id))
+    // Labelled: a negative (`ItemRandomSuffix`) roll, which `0x76f0d0` reads signed, reads 0 here.
+    let fields: Vec<u32> = (tail[..end].split(':'))
+        .map(|f| f.trim().parse().unwrap_or(0))
+        .collect();
+    let field = |i: usize| fields.get(i).copied().unwrap_or(0);
+    (field(0) != 0).then_some((field(0), field(1), field(6)))
 }
 
 /// Append a recipe product without clearing its spell/reagent head (`0x62526a`).
@@ -353,13 +354,11 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 clear_content(&mut model, h);
             }
             fire_cleared(lua, h);
-            // The reference's format is `"%s|Hitem:%d:%d:%d:%d|h[%s]|h%s"` (`0x8549c8`), and
-            // `SetHyperlink` (`0x532181`) parses it into a block (p6=1): the enchant id to slot 0
-            // (`+0x3d0`), the roll to `+0x424` (expanded into slots 2..6 by `0x52b7bf`), the
-            // unique id to `+0x420`, unread; a missing field is 0. So a link shows its roll's
-            // lines, never the placeholder (`0x52cc33`). The name is the link's own, built with
-            // the suffix joined (`0x5d8b00`). The enchant id is parsed, not rendered: naming it
-            // needs its `SpellItemEnchantment` row, and no link WrathPlus composes carries one.
+            // `SetHyperlink` (`0x62dae0`) parses the link into a block (`0x50f630`): the enchant
+            // id, the gems, and the roll (field 6), whose lines it shows, never the placeholder;
+            // a missing field is 0. The name is the link's own, built with the suffix joined
+            // (`0x706d70`). The enchant id is parsed, not rendered: naming it needs its
+            // `SpellItemEnchantment` row.
             let inst = render::ItemInstance {
                 name: link_name(&link).map(str::to_string),
                 enchants: roll_enchants(lua, roll),

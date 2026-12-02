@@ -1,20 +1,23 @@
 //! Wrath equipment-manager item queries, reading the app's existing instance snapshots.
 //! Installed EquipmentManager.lua:25,271-287 supplies the signatures, including the
 //! caller-owned empty-slot work table (not GetContainerNumFreeSlots's bag-family result).
+use super::storage_slots::inventory_args;
 use super::Model;
-use mlua::{Lua, MultiValue, Value};
+use mlua::{Lua, MultiValue, Value, Variadic};
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
+    // GetInventoryItemID(unit, slot) (`0x5ea3e0`) → the item's entry; nothing for no item.
     g.set(
         "GetInventoryItemID",
-        lua.create_function(|lua, (unit, slot): (String, i64)| {
+        lua.create_function(|lua, args: (Value, Value)| {
+            let usage = "Usage: GetInventoryItemID(unit, slot)";
+            let Some((unit, slot)) = inventory_args(lua, args, usage)? else {
+                return Ok(Variadic::new());
+            };
             let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(usize::try_from(slot)
-                .ok()
-                .and_then(|s| model.inv_slot(&unit, s))
-                .map(|s| s.item_id)
-                .filter(|&id| id != 0))
+            let id = model.inv_slot(&unit, slot).map(|s| s.item_id);
+            Ok(Variadic::from_iter(id.filter(|&id| id != 0)))
         })?,
     )?;
     g.set(

@@ -23,7 +23,7 @@ use crate::items::Items;
 use crate::net::{ClientCommand, NetCommands, Objects};
 use crate::pending_item_ops::PendingItemOps;
 use crate::portrait::PaperDollBooth;
-use crate::ui_items::{find_equip_slot, item_link};
+use crate::ui_items::{find_equip_slot, unleveled_link};
 use crate::ui_script::gate;
 
 /// Equipment slots, 0-based (`EQUIPMENT_SLOT_*`): main hand, off hand, ranged.
@@ -576,20 +576,17 @@ fn slot_view(
         }),
         rolls.enchants,
     );
-    // `ITEM_FIELD_RANDOM_PROPERTIES_ID`, the roll behind an "of the Bear" name; its enchants are
-    // already in the slots above.
-    let roll = obj.item_random_properties_id();
+    // The link's fields, the roll behind an "of the Bear" name among them.
+    let fields = crate::ui_items::instance_link_fields(obj);
     let t = items.template(entry, guid, commands);
     let (name, quality, display, link, equip_slots, kind, bar_placeable) = match t {
         Some(t) => {
-            let name = rolls.name(&t.name, roll);
+            let name = rolls.name(&t.name, fields.suffix as u32);
             (
                 Some(name.clone()),
                 t.quality as i32,
                 t.display_info_id,
-                Some(crate::ui_items::item_link_full(
-                    entry, 0, roll, 0, &name, t.quality,
-                )),
+                Some(unleveled_link(entry, &fields, &name, t.quality)),
                 find_equip_slot(t.inventory_type, has_relic_slot),
                 (t.class, t.subclass),
                 t.placeable_on_action_bar(),
@@ -691,7 +688,13 @@ fn inventory_slots(
                 Some(t.name.clone()),
                 t.quality as i32,
                 t.display_info_id,
-                Some(item_link(ammo_id, &t.name, t.quality)),
+                // `0x5ea30e` links the ammo by entry (`0x61e360`), every field 0.
+                Some(unleveled_link(
+                    ammo_id,
+                    &Default::default(),
+                    &t.name,
+                    t.quality,
+                )),
             ),
             None => (None, 0, 0, None),
         };

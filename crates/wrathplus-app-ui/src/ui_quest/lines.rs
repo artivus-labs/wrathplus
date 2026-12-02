@@ -84,6 +84,7 @@ fn feed_quest_lines(
     items: Res<Items>,
     commands: Res<NetCommands>,
     mut sink: MessageSink,
+    me: Query<&crate::app_core::session::ObjectStore, With<crate::app_core::session::SelfPlayer>>,
 ) {
     let Some(mut script) = script else {
         return;
@@ -91,11 +92,12 @@ fn feed_quest_lines(
     if lines.0.is_empty() {
         return;
     }
+    let level = me.iter().next().and_then(|s| s.0.unit_level()).unwrap_or(0);
     let get = |key: &str| wrathplus_ui::strings::global(script.lua(), key);
     let mut shown = Vec::new();
     let mut accepted = Vec::new();
     lines.0.retain(
-        |&line| match resolve(line, &quest_log, &items, &commands, &get) {
+        |&line| match resolve(line, &quest_log, &items, &commands, &get, level) {
             Resolved::Show(msg) => {
                 if let Some(text) = ui_error_text(&msg, &get) {
                     shown.push(Shown::keyed(msg.key, text));
@@ -134,6 +136,7 @@ fn resolve(
     items: &Items,
     commands: &NetCommands,
     get: &dyn Fn(&str) -> Option<String>,
+    level: u32,
 ) -> Resolved {
     match line {
         QuestLine::Accepted(id) => match quest(id, quest_log, commands) {
@@ -155,11 +158,11 @@ fn resolve(
             "ERR_QUEST_REWARD_MONEY_S",
             coin_text(copper, &|k| get(k).unwrap_or_default()),
         )),
-        // The name is `0x5d8b00`'s with no random property, the link `0x52adb0`'s.
+        // The name has no random property; the link is an entry's, built at the message.
         QuestLine::Item(entry) => match items.template(entry, 0, commands) {
             Some(t) => Resolved::Show(UiError::s(
                 "ERR_QUEST_REWARD_ITEM_S",
-                crate::ui_items::item_link(entry, &t.name, t.quality),
+                crate::items::wrath_item_link(entry, &t.name, t.quality, [0; 4], 0, 0, level),
             )),
             None if items.template_answered_unknown(entry) => Resolved::Drop,
             None => Resolved::Wait,
@@ -310,7 +313,7 @@ mod tests {
                 "Quest accepted: A Threat Within",
                 "Experience gained: 450.",
                 "Received 10 Silver, 25 Copper.",
-                "Received item: |cffffffff|Hitem:2580:0:0:0|h[Linen Cloth]|h|r.",
+                "Received item: |cffffffff|Hitem:2580:0:0:0:0:0:0:0:0|h[Linen Cloth]|h|r.",
             ]
         );
         assert_eq!(
@@ -347,7 +350,7 @@ mod tests {
             chat(&app)[4..],
             [
                 "Kobold Camp Cleanup completed.",
-                "Received item: |cffffffff|Hitem:6529:0:0:0|h[Shiny Bauble]|h|r.",
+                "Received item: |cffffffff|Hitem:6529:0:0:0:0:0:0:0:0|h[Shiny Bauble]|h|r.",
             ]
         );
         assert!(app.world().resource::<QuestLines>().queued().is_empty());

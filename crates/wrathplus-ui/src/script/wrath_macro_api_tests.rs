@@ -176,7 +176,7 @@ fn cursor_has_macro_answers_the_macro_mode_only() {
 #[test]
 fn a_carried_item_answers_its_own_name_and_link() {
     let mut s = seeded();
-    let link = "|cffffffff|Hitem:6948:0:0:0:0:0:0:0:80|h[Hearthstone of the Bear]|h|r";
+    let link = "|cffffffff|Hitem:6948:0:0:0:0:0:0:0:0|h[Hearthstone of the Bear]|h|r";
     s.set_container(
         1,
         Some(crate::script::ContainerState {

@@ -158,6 +158,7 @@ impl super::UiScript {
                     model.container_cooldowns.insert((bag, slot), abs);
                 }
                 model.containers.insert(bag, s);
+                model.stamp_item_links();
             }
             None => {
                 model.containers.remove(&bag);

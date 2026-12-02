@@ -828,7 +828,7 @@ fn the_link_verbs_answer_the_clients_shapes() {
     assert_eq!(
         link,
         format!(
-            "|cff1eff00|Hitem:{}:0:0:0|h[Copper Chain Belt]|h|r",
+            "|cff1eff00|Hitem:{}:0:0:0:0:0:0:0:0|h[Copper Chain Belt]|h|r",
             r.product_item
         )
     );
@@ -850,7 +850,7 @@ fn the_link_verbs_answer_the_clients_shapes() {
         s.eval::<String>("return GetTradeSkillReagentItemLink(2, 1)")
             .unwrap(),
         format!(
-            "|cffffffff|Hitem:{}:0:0:0|h[Copper Bar]|h|r",
+            "|cffffffff|Hitem:{}:0:0:0:0:0:0:0:0|h[Copper Bar]|h|r",
             r.reagents[0].item
         )
     );

@@ -302,7 +302,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 let payload = super::CursorItemId {
                     item_id: id,
                     texture: template.and_then(|t| t.icon.clone()),
-                    link: template.map(|t| super::item_stats::item_link(id, &t.name, t.quality)),
+                    link: template
+                        .map(|t| super::item_stats::item_link(&model, id, &t.name, t.quality)),
                 };
                 model.cursor = Some(super::CursorPayload::ItemId(payload));
                 super::cursor::queue_cursor_update(&mut model);

@@ -683,8 +683,8 @@ fn resolve_slot(
                 fields.item_flags().unwrap_or(0),
                 // `0x5da2c0`: soulbound, or carrying a binding enchant, off the raw descriptor.
                 crate::items::already_bound(fields, rolls.enchants),
-                // The roll behind the name's suffix; Wrath property enchants live in slots 7..11.
-                fields.item_random_properties_id(),
+                // The link's fields, the roll behind the name's suffix among them.
+                crate::ui_items::instance_link_fields(fields),
                 // Wrath Item.h: 12 slots include property enchants at 7..11, after sockets.
                 crate::items::enchant_lines(
                     (0..12).map(|s| {
@@ -741,14 +741,11 @@ fn resolve_slot(
         durability,
         quality: Some(t.quality),
         item_id: entry,
-        // The link carries the roll in `randomPropertyId` and in the suffixed name (`0x5d8b00`);
-        // the tooltip reads its name back off it.
-        link: Some(crate::ui_items::item_link_full(
+        // The roll is in the link and its suffixed name (`0x706d70`); the tooltip reads the name.
+        link: Some(crate::ui_items::unleveled_link(
             entry,
-            0,
-            roll,
-            0,
-            &rolls.name(&t.name, roll),
+            &roll,
+            &rolls.name(&t.name, roll.suffix as u32),
             t.quality,
         )),
         locked: false,

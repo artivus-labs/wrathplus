@@ -1860,25 +1860,25 @@ mod tests {
         // Common, single: `LOOT_ITEM_SELF`.
         assert_eq!(
             receive_line(&pending(2589, 1, false, false), "Linen Cloth", 1),
-            "You receive loot: |cffffffff|Hitem:2589:0:0:0|h[Linen Cloth]|h|r."
+            "You receive loot: |cffffffff|Hitem:2589:0:0:0:0:0:0:0:0|h[Linen Cloth]|h|r."
         );
         // Poor, stacked: `LOOT_ITEM_SELF_MULTIPLE`, with no space before `x2`.
         assert_eq!(
             receive_line(&pending(7092, 2, false, false), "Chipped Claw", 0),
-            "You receive loot: |cff9d9d9d|Hitem:7092:0:0:0|h[Chipped Claw]|h|rx2."
+            "You receive loot: |cff9d9d9d|Hitem:7092:0:0:0:0:0:0:0:0|h[Chipped Claw]|h|rx2."
         );
         // The (created, received) pair picks the verb, created winning over received.
         assert_eq!(
             receive_line(&pending(4306, 1, true, false), "Silk Cloth", 2),
-            "You receive item: |cff1eff00|Hitem:4306:0:0:0|h[Silk Cloth]|h|r."
+            "You receive item: |cff1eff00|Hitem:4306:0:0:0:0:0:0:0:0|h[Silk Cloth]|h|r."
         );
         assert_eq!(
             receive_line(&pending(2320, 4, true, true), "Coarse Thread", 1),
-            "You create: |cffffffff|Hitem:2320:0:0:0|h[Coarse Thread]|h|rx4."
+            "You create: |cffffffff|Hitem:2320:0:0:0:0:0:0:0:0|h[Coarse Thread]|h|rx4."
         );
     }
 
-    /// `|Hitem:id:0:randomPropertyId:suffixFactor|h`, `0x52adb0`'s argument order.
+    /// The roll in field 6 and the suffix factor in field 7, where `SetHyperlink` (`0x50f630`) reads.
     #[test]
     fn receive_line_carries_the_wire_random_property_fields() {
         let mut loot = LootState::default();
@@ -1890,7 +1890,7 @@ mod tests {
         let r = loot.receives.pop().expect("queued");
         assert_eq!(
             receive_line(&r, "Bloodrazor", 3),
-            "You receive loot: |cff0070dd|Hitem:15268:0:862:1234|h[Bloodrazor]|h|r."
+            "You receive loot: |cff0070dd|Hitem:15268:0:0:0:0:0:862:1234:0|h[Bloodrazor]|h|r."
         );
     }
 
@@ -1938,12 +1938,12 @@ mod tests {
         assert!(rolls.lines(0).is_empty(), "no roll, no lines");
     }
 
-    /// `0x52ad90` clamps a quality outside the table to 1, white.
+    /// `0x61e2d1` bounds the quality at 8: anything past the table is row 1, white.
     #[test]
     fn receive_line_clamps_an_out_of_range_quality_to_white() {
         assert_eq!(
             receive_line(&pending(1, 1, false, false), "Odd Thing", 9),
-            "You receive loot: |cffffffff|Hitem:1:0:0:0|h[Odd Thing]|h|r."
+            "You receive loot: |cffffffff|Hitem:1:0:0:0:0:0:0:0:0|h[Odd Thing]|h|r."
         );
     }
 
