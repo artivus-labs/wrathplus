@@ -216,10 +216,23 @@ impl SessionSources<'_> {
     }
 }
 
+/// `DISABLE_XP_GAIN`/`ENABLE_XP_GAIN` (`0x6e1236`/`0x6e123d`), no argument: the local player's
+/// `PLAYER_FLAGS` bit `0x2000000` set or cleared, in the flags watch (`0x6e0fd0`).
+fn flag_events(was: u32, now: u32) -> Vec<&'static str> {
+    let mut events = Vec::new();
+    match ((was ^ now) & 0x200_0000, now & 0x200_0000) {
+        (0, _) => {}
+        (_, 0) => events.push("ENABLE_XP_GAIN"),
+        _ => events.push("DISABLE_XP_GAIN"),
+    }
+    events
+}
+
 fn feed_char_state(
     script: Option<NonSendMut<UiScript>>,
     world: CharSources,
     session: SessionSources,
+    mut flags: Local<crate::app_core::vm_memo::VmMemo<Option<u32>>>,
 ) {
     let Some(mut script) = script else {
         return;
@@ -227,6 +240,15 @@ fn feed_char_state(
     let mut state = world.player_state();
     session.fill(&mut state);
     script.set_wrath_char_state(state);
+    // The watches fire on a move between two snapshots with the player, never on its create.
+    let now = world.self_q.single().ok().map(|(_, s)| s.0.player_flags());
+    let last = flags.get(&script);
+    if let (Some(was), Some(now)) = (*last, now) {
+        for event in flag_events(was, now) {
+            script.fire_event(event, vec![]);
+        }
+    }
+    *last = now;
     let guids = script.pushed_unit_guids();
     script.set_wrath_unit_extras(world.unit_extras(guids));
 }
