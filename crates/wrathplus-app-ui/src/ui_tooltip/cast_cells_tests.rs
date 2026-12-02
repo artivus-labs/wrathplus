@@ -2,6 +2,10 @@ use super::*;
 use std::collections::HashMap;
 use wrathplus_formats::{SpellCastTime, SpellCastTimeCatalog, SpellRange};
 use wrathplus_protocol::types::Field;
+use wrathplus_protocol::ObjectFields;
+
+use crate::app_core::state::Spells;
+use crate::spell::resolve::cast_time_ms;
 
 /// Build 12340's `GlobalStrings.lua` values for the keys the cells fill.
 fn get(key: &str) -> Option<String> {
@@ -228,7 +232,7 @@ fn the_cast_time_takes_haste_then_the_ranged_pad_and_weapon_scale() {
     let spells = spells_with(cast_row(2500));
     let haste = hasted(0.8);
     let time = |d: &SpellDisplay, unit: Option<&ObjectFields>, ranged| {
-        cast_time_ms(d, &spells, &mods, 80, unit, ranged)
+        cast_time_ms(d, &spells.cast_times, &mods, 80, unit, ranged)
     };
     assert_eq!(time(&spell(0), None, None), 2500);
     assert_eq!(time(&spell(0), Some(&haste), None), 2000);
@@ -239,10 +243,20 @@ fn the_cast_time_takes_haste_then_the_ranged_pad_and_weapon_scale() {
     );
     let instant = spells_with(cast_row(0));
     let shot = spell(0x2);
-    assert_eq!(cast_time_ms(&shot, &instant, &mods, 80, None, None), 500);
+    assert_eq!(
+        cast_time_ms(&shot, &instant.cast_times, &mods, 80, None, None),
+        500
+    );
     // 500 ms × ranged attack time 2400 / delay 3000, truncated.
     assert_eq!(
-        cast_time_ms(&shot, &instant, &mods, 80, None, Some((3000, 2400))),
+        cast_time_ms(
+            &shot,
+            &instant.cast_times,
+            &mods,
+            80,
+            None,
+            Some((3000, 2400))
+        ),
         400
     );
     let missing = SpellDisplay {
@@ -250,7 +264,7 @@ fn the_cast_time_takes_haste_then_the_ranged_pad_and_weapon_scale() {
         ..spell(0x2)
     };
     assert_eq!(
-        cast_time_ms(&missing, &instant, &mods, 80, None, None),
+        cast_time_ms(&missing, &instant.cast_times, &mods, 80, None, None),
         0,
         "no row"
     );

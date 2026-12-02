@@ -225,19 +225,18 @@ pub(crate) fn build_view(
         vctx.get,
     );
     let (cast_time, cooldown) = if super::cast_cells::has_cast_line(d) {
-        // The level term is `0x6e3130`'s; the player's is read only where the row scales by one.
-        if player_view
-            && spells
-                .cast_times
-                .get(d.casting_time_index)
-                .is_some_and(|row| row.reads_caster_level())
-        {
-            deps.borrow_mut().unit(UnitField::Level);
-        }
+        // The level term is `0x7ff070`'s: the player's skill in the spell's line (`0x6dc330`),
+        // read only where the row scales by one.
+        let scales = (spells.cast_times.get(d.casting_time_index))
+            .is_some_and(|row| row.reads_caster_level());
         let (level, haste_unit) = match caster {
             ViewCaster::Player => {
                 deps.borrow_mut().unit(UnitField::CastSpeed);
-                let level = vctx.store.and_then(|s| s.0.unit_level()).unwrap_or(0);
+                let level = if scales {
+                    d.skill_level(skill(d.id))
+                } else {
+                    0
+                };
                 (level, vctx.store.map(|s| &s.0))
             }
             ViewCaster::Pet(pet) => (pet_level(pet), pet),
@@ -256,7 +255,14 @@ pub(crate) fn build_view(
             .ranged
             .filter(|_| player_view)
             .map(|(delay, _)| (delay, ranged_time));
-        let ms = super::cast_cells::cast_time_ms(d, spells, mods, level, haste_unit, player_ranged);
+        let ms = resolve::cast_time_ms(
+            d,
+            &spells.cast_times,
+            mods,
+            level,
+            haste_unit,
+            player_ranged,
+        );
         let cooldown_ms =
             super::cast_cells::cooldown_ms(d, mods, weapons.main_hand_delay, ranged_time);
         (

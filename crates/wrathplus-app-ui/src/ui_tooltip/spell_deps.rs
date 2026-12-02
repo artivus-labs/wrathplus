@@ -96,7 +96,7 @@ impl UnitFields {
             base_mana: p.unit_base_mana().unwrap_or(0),
             base_health: p.unit_base_health().unwrap_or(0),
             ranged_time: p.unit_ranged_attack_time().unwrap_or(0),
-            cast_speed: super::cast_cells::cast_speed(p).to_bits(),
+            cast_speed: crate::spell::resolve::cast_speed(p).to_bits(),
             tokens: crate::ui_script::watched_inputs(player),
             cost_mods: crate::spell::resolve::school_cost_fields(p),
         }

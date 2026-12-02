@@ -1,31 +1,24 @@
 //! The spell tooltip's range, cast and cooldown cells as build 12340's builder `006238a0` writes
 //! them (`0x623ee0`-`0x6245d0`), on `GetMinMaxRange 007ff480`, `GetCastTime 007ff180` (argument 1,
-//! unclamped) and the category recovery `007fef60`, each with no unit target: the tooltip passes
-//! none.
+//! unclamped; both in [`crate::spell::resolve`], which `GetSpellInfo` shares) and the category
+//! recovery `007fef60`, each with no unit target: the tooltip passes none.
 //!
 //! Not applied, labelled: `007ff480`'s moving bonus (its `0x100d` movement test and `00716fa0` are
 //! not traced here), which reaches only a melee row whose range a spell modifier moves.
 
 use wrathplus_formats::MELEE_RANGE_FLOOR;
 use wrathplus_formats::{RangeUnit, SpellDisplay, SpellRangeCatalog, COMBAT_REACH_ADD};
-use wrathplus_protocol::ObjectFields;
 use wrathplus_ui::strings::Arg;
 
 use super::keyed;
-use crate::app_core::state::Spells;
-use crate::spell::{SpellModifiers, SpellsCastTime, OP_COOLDOWN, OP_RANGE};
+use crate::spell::resolve::spell_range;
+use crate::spell::{SpellModifiers, OP_COOLDOWN, OP_RANGE};
 
 /// `[0x00a258d8]`: a max at or past it reads `SPELL_RANGE_UNLIMITED`.
 const UNLIMITED_YARDS: f32 = 50_000.0;
 /// `[0x009ea27c]`, `00482900`'s tolerance: two values closer than it are the same.
 const SAME: f32 = f32::from_bits(0x3480_0000);
-/// `SpellRange.dbc` `Flags` bit 1: a ranged row, whose tooltip minimum is 5 yd past the column's
-/// (`007ff400`, `[0x009ebf34]`).
-const RANGE_FLAG_RANGED: u32 = 2;
 const ATTR_RANGED: u32 = 0x2;
-/// `Attributes & 0x30` (ability, trade spell) and `AttributesEx3 & 0x20000000` skip the haste.
-const ATTR_NO_HASTE: u32 = 0x30;
-const ATTR_EX3_NO_HASTE: u32 = 0x2000_0000;
 const ATTR_EX_CHANNELED: u32 = 0x44;
 const ATTR_TRADESPELL: u32 = 0x20;
 const ATTR_EX6_NO_COOLDOWN_CELL: u32 = 0x1;
@@ -134,38 +127,18 @@ pub(super) fn range_cell(
     if row.is_melee() && !range_modified(d, mods) {
         return keyed(get, "MELEE_RANGE", &[]).map_or(RangeCell::None, RangeCell::One);
     }
-    let friendly_pair = ranges.friendly(d.range_index).unwrap_or((row.min, row.max));
-    let pair = |friendly: bool| {
-        if friendly {
-            friendly_pair
-        } else {
-            (row.min, row.max)
-        }
-    };
+    // The melee arm pads a zero maximum with the two reaches; `0x7fe1b0`'s caster-target arm,
+    // which the ranged minimum follows, reads EffectApplyAuraName (+0x17c), never the radius.
     let column = |friendly: bool| -> (f32, f32) {
-        let (row_min, row_max) = pair(friendly);
-        let (min, mut max, pad) = if row.is_melee() {
-            let reach = attack_target.map_or(caster.reach, |u| u.reach);
-            let sum = f64::from(reach) + f64::from(caster.reach) + f64::from(COMBAT_REACH_ADD);
-            (0.0, 0.0, (sum as f32).max(MELEE_RANGE_FLOOR))
-        } else {
-            (row_min, row_max, 0.0)
-        };
-        if d.attributes & ATTR_RANGED != 0 {
-            if let Some(scale) = ranged_mod_range {
-                max *= scale * 0.01;
-            }
+        if !row.is_melee() {
+            return spell_range(d, ranges, mods, friendly, ranged_mod_range);
         }
-        (min, mods.apply_float(d, OP_RANGE, max) + pad)
+        let reach = attack_target.map_or(caster.reach, |u| u.reach);
+        let sum = f64::from(reach) + f64::from(caster.reach) + f64::from(COMBAT_REACH_ADD);
+        let pad = (sum as f32).max(MELEE_RANGE_FLOOR);
+        (0.0, mods.apply_float(d, OP_RANGE, 0.0) + pad)
     };
-    let (mut enemy, mut friend) = (column(false), column(true));
-    // `007ff3c0`/`007ff400`: both minimums read 5 yd past the column `0x7fe1b0` picks;
-    // its caster-target arm reads EffectApplyAuraName (+0x17c), never EffectRadiusIndex.
-    if row.flags & RANGE_FLAG_RANGED != 0 && !row.is_melee() {
-        let min = MELEE_RANGE_FLOOR + pair(d.is_helpful()).0;
-        enemy.0 = min;
-        friend.0 = min;
-    }
+    let (enemy, friend) = (column(false), column(true));
     let cell = |(min, max): (f32, f32), who: Option<&str>| -> Option<String> {
         if max <= 0.0 {
             return None;
@@ -197,44 +170,6 @@ pub(super) fn has_cast_line(d: &SpellDisplay) -> bool {
     let recipe =
         d.attributes & ATTR_TRADESPELL != 0 && d.effects.iter().any(|e| RECIPE_EFFECTS.contains(e));
     !recipe && !d.passive && !matches!(d.effects[0], EFFECT_TRADE_SKILL | EFFECT_ATTACK)
-}
-
-/// `UNIT_MOD_CAST_SPEED`, 1.0 unhasted (the descriptor default).
-pub(super) fn cast_speed(unit: &ObjectFields) -> f32 {
-    use wrathplus_protocol::types::Field;
-    unit.get_float(Field::UnitModCastSpeed, 0).unwrap_or(1.0)
-}
-
-/// `GetCastTime 007ff180` with argument 1 (no clamp): the level-scaled row and op 10, the haste
-/// of `haste_unit` (the player, or a pet view's pet), then a ranged spell's 500 ms and, for the
-/// player, its weapon's `rangedAttackTime / delay` scale (`0x7ff343`-`0x7ff354`, truncated).
-pub(super) fn cast_time_ms(
-    d: &SpellDisplay,
-    spells: &Spells,
-    mods: &SpellModifiers,
-    level: u32,
-    haste_unit: Option<&ObjectFields>,
-    player_ranged: Option<(u32, u32)>,
-) -> i32 {
-    if spells.cast_times.get(d.casting_time_index).is_none() {
-        return 0;
-    }
-    let mut t = spells.cast_time_unclamped_ms(d, level, mods);
-    if d.attributes & ATTR_NO_HASTE == 0 && d.attributes_ex3 & ATTR_EX3_NO_HASTE == 0 && t > 0 {
-        if let Some(unit) = haste_unit {
-            let haste = cast_speed(unit);
-            if (haste - 1.0).abs() >= SAME {
-                t = (t as f32 * haste).round_ties_even() as i32;
-            }
-        }
-    }
-    if d.attributes & ATTR_RANGED != 0 {
-        t += 500;
-        if let Some((delay, ranged_time)) = player_ranged.filter(|&(d, r)| d != 0 && r != 0) {
-            t = (f64::from(ranged_time) / f64::from(delay as i32) * f64::from(t)) as i32;
-        }
-    }
-    t
 }
 
 /// The cast cell (`0x62436c`-`0x6244a6`): a positive time in seconds or minutes, else the first of

@@ -1,18 +1,30 @@
 //! A spell's values resolved for a caster as build 12340 computes them: the power cost
 //! `0x8012f0`, which `GetSpellInfo` (`0x540bc1`), the tooltip builder (`0x623bc7`) and the usable
-//! walk share, and the per-second cost `0x7ff100` (`0x540bd0`, `0x623be4`).
+//! walk share, the per-second cost `0x7ff100` (`0x540bd0`, `0x623be4`), the cast time `0x7ff180`
+//! and the range `0x7ff480` with no target (`0x540c6a`/`0x624471`, `0x540cd8`/`0x623f8e`).
 //!
 //! Not applied, labelled: `0x8012f0`'s `AttributesEx4 & 0x400` weapon-speed term (`0x801371`,
 //! Shiv: the form row's attack time it reads first is not loaded), its non-player scaling by
 //! `gtNPCManaCostScaler` (`0x8014c9`, which a pet caster takes; the table is not loaded) and its
 //! summon-all-totems sum over the multi-cast slots (`0x80154a`).
 
-use wrathplus_formats::SpellDisplay;
+use wrathplus_formats::{SpellCastTimeCatalog, SpellDisplay, SpellRangeCatalog};
+use wrathplus_formats::{MELEE_RANGE_FLOOR, ON_NEXT_SWING_RANGE};
 use wrathplus_protocol::types::Field;
 use wrathplus_protocol::ObjectFields;
 
 use crate::app_core::session::ObjectStore;
-use crate::spell::{SpellModifiers, OP_COST};
+use crate::spell::mods::OP_CAST_TIME;
+use crate::spell::{SpellModifiers, OP_COST, OP_RANGE};
+
+const ATTR_RANGED: u32 = 0x2;
+/// `Attributes & 0x30` (ability, trade spell) and `AttributesEx3 & 0x20000000` skip the haste.
+const ATTR_NO_HASTE: u32 = 0x30;
+const ATTR_EX3_NO_HASTE: u32 = 0x2000_0000;
+/// `[0x009ea27c]`, `0x482900`'s tolerance: two values closer than it are the same.
+const SAME: f32 = f32::from_bits(0x3480_0000);
+/// `SpellRange.dbc` `Flags` bit 1 (`0x7ff3c0`): a ranged row, whose minimum `0x7ff400` rewrites.
+const RANGE_FLAG_RANGED: u32 = 2;
 
 /// The player's [`power_cost_at`], for leg 12 and the press-path gate (`0x609657` refuses an
 /// unaffordable cast without sending, so an unmodified cost refuses casts a talented character can
@@ -124,4 +136,75 @@ pub fn per_second_cost(d: &SpellDisplay, level: u32, mods: &SpellModifiers) -> i
 /// Whether the level term moves [`power_cost_at`] or [`per_second_cost`]: only a per-level cost.
 pub fn cost_reads_level(d: &SpellDisplay) -> bool {
     d.mana_cost_per_level != 0 || d.mana_per_second_per_level != 0
+}
+
+/// `UNIT_MOD_CAST_SPEED`, 1.0 unhasted (the descriptor default).
+pub fn cast_speed(unit: &ObjectFields) -> f32 {
+    unit.get_float(Field::UnitModCastSpeed, 0).unwrap_or(1.0)
+}
+
+/// `0x7ff180` with its last argument 1 (no clamp): the row at the level term `level` (the caster's
+/// `vfunc[+0x13c]` over 5, `0x7ff070`), `SPELLMOD_CASTING_TIME`, the haste of `haste_unit` (the
+/// player, or the pet for a pet's spell), then a ranged spell's 500 ms and, for the player, its
+/// ranged weapon's `(delay, rangedAttackTime)` scale (`0x7ff343`-`0x7ff354`, truncated). No row
+/// is 0 (`0x7ff1ba`).
+pub fn cast_time_ms(
+    d: &SpellDisplay,
+    cast_times: &SpellCastTimeCatalog,
+    mods: &SpellModifiers,
+    level: u32,
+    haste_unit: Option<&ObjectFields>,
+    player_ranged: Option<(u32, u32)>,
+) -> i32 {
+    let Some(row) = cast_times.get(d.casting_time_index) else {
+        return 0;
+    };
+    let mut t = mods.apply(d, OP_CAST_TIME, row.resolved_ms(level, d.base_level));
+    if d.attributes & ATTR_NO_HASTE == 0 && d.attributes_ex3 & ATTR_EX3_NO_HASTE == 0 && t > 0 {
+        if let Some(unit) = haste_unit {
+            let haste = cast_speed(unit);
+            if (haste - 1.0).abs() >= SAME {
+                t = (t as f32 * haste).round_ties_even() as i32;
+            }
+        }
+    }
+    if d.attributes & ATTR_RANGED != 0 {
+        t += 500;
+        if let Some((delay, ranged_time)) = player_ranged.filter(|&(d, r)| d != 0 && r != 0) {
+            t = (f64::from(ranged_time) / f64::from(delay as i32) * f64::from(t)) as i32;
+        }
+    }
+    t
+}
+
+/// `0x801650` → `0x7ff480` with no target, for any row but the melee one: the column `friendly`
+/// picks, on-next-swing's `(0, 100)` (`0x7ff4a5`), else the worn ranged weapon's `RangedModRange`
+/// on a ranged spell's maximum (`0x7ff71c`, the player's alone) and `SPELLMOD_RANGE` (`0x7ff73a`);
+/// no row reads `(0, 0)` before the modifier. A ranged row's minimum is then 5 yd past the column
+/// `0x7fe1b0` picks (`0x7ff400`), as both callers rewrite it.
+pub fn spell_range(
+    d: &SpellDisplay,
+    ranges: &SpellRangeCatalog,
+    mods: &SpellModifiers,
+    friendly: bool,
+    ranged_mod_range: Option<f32>,
+) -> (f32, f32) {
+    let row = ranges.get(d.range_index);
+    let pair = |friendly: bool| match friendly {
+        true => ranges.friendly(d.range_index),
+        false => row.map(|r| (r.min, r.max)),
+    };
+    let (mut min, max) = if d.on_next_swing() {
+        (0.0, ON_NEXT_SWING_RANGE)
+    } else {
+        let (min, mut max) = pair(friendly).unwrap_or((0.0, 0.0));
+        if let Some(scale) = ranged_mod_range.filter(|_| d.attributes & ATTR_RANGED != 0) {
+            max *= scale * 0.01;
+        }
+        (min, mods.apply_float(d, OP_RANGE, max))
+    };
+    if row.is_some_and(|r| r.flags & RANGE_FLAG_RANGED != 0 && !r.is_melee()) {
+        min = MELEE_RANGE_FLOOR + pair(d.is_helpful()).map_or(0.0, |p| p.0);
+    }
+    (min, max)
 }
