@@ -139,15 +139,21 @@ pub(super) fn feed_ui_input(
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-    // Each side apart, for `IsLeftShiftKeyDown` and its kin; the pairs follow from them.
-    script.set_modifier_sides(wrathplus_ui::script::ModifierKeys {
+    // Each side apart, for `IsLeftShiftKeyDown` and its kin; the pairs follow from them. Bevy's
+    // focus loss releases every key, which the reference clears with no event (`0x47fde0`).
+    let sides = wrathplus_ui::script::ModifierKeys {
         left_shift: keys.pressed(KeyCode::ShiftLeft),
         right_shift: keys.pressed(KeyCode::ShiftRight),
         left_ctrl: keys.pressed(KeyCode::ControlLeft),
         right_ctrl: keys.pressed(KeyCode::ControlRight),
         left_alt: keys.pressed(KeyCode::AltLeft),
         right_alt: keys.pressed(KeyCode::AltRight),
-    });
+    };
+    if window.focused {
+        script.set_modifier_sides(sides);
+    } else {
+        script.set_modifier_sides_quietly(sides);
+    }
     // ── Mouse ── A cursor off the window skips only the mouse feed.
     // The headless hover probe's aim stands in for a missing cursor, so `PointerOverUi` rises and
     // falls over a panel in an automated run as it does for a person; a real pointer always wins.
