@@ -717,8 +717,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     // GetInventoryItemCount(unit, slot) (`0x5e9e40`): zero values, silently, for a slot the reader
     // (`0x5e7c00`) refuses; an empty slot pushes 1, a non-container its count, a container past
-    // 0-based slot `0x16` 0, a worn bag its `contents_count`. Labelled: slot names (`0xad4350`) are
-    // not read; 12340 answers a quiver's ammo count and 0 for any other bag.
+    // 0-based slot `0x16` 0, a worn bag its `contents_count`. Labelled: 12340 answers a quiver's
+    // ammo count and 0 for any other bag.
     g.set(
         "GetInventoryItemCount",
         lua.create_function(|lua, args: (Value, Value)| {
@@ -1533,6 +1533,11 @@ mod tests {
             link: Some("|cff1eff00|Hitem:2263:0:0:0|h[Brawler's Harness]|h|r".into()),
             ..Default::default()
         });
+        // The neck, the slot `0x5e7c00` reads for the name "HeadSlot".
+        slots[2] = Some(InvSlotView {
+            item_id: 7777,
+            ..Default::default()
+        });
         slots[0] = Some(InvSlotView {
             item_id: 2512,
             icon: Some("Interface\\Icons\\INV_Ammo_Arrow_01".into()),
@@ -1613,7 +1618,9 @@ mod tests {
             assert(GetInventoryItemTexture("player", false):find("Bandana", 1, true))
             assert(GetInventoryItemQuality("player", false) == 2)
             assert(GetInventoryItemBroken("player", false) == nil)
-            assert(select("#", GetInventoryItemLink("player", 5)) == 0)"##,
+            assert(select("#", GetInventoryItemLink("player", 5)) == 0)
+            assert(GetInventoryItemID("player", "1") == 2263 and GetInventoryItemID("player", "Nope") == 2263)
+            assert(GetInventoryItemID("player", "headslot") == 7777)"##,
         )
         .unwrap();
     }
