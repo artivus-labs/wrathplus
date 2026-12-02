@@ -21,13 +21,23 @@ fn target(lua: &Lua, owner: &Table) -> mlua::Result<ZTarget> {
         .map(ZTarget::Region)
         .ok_or_else(|| mlua::Error::runtime("stale animation owner"))
 }
-pub(super) fn install(lua: &Lua, t: &Table, kind: &str) -> mlua::Result<()> {
+/// Scale's and Rotation's ctor state: the CENTER origin, unit scale, no turn.
+pub(super) fn init(t: &Table, kind: &str) -> mlua::Result<()> {
+    if matches!(kind, "Scale" | "Rotation") {
+        t.raw_set("_origin", "CENTER")?;
+        t.raw_set("_origin_x", 0.0)?;
+        t.raw_set("_origin_y", 0.0)?;
+        t.raw_set("_scale_x", 1.0)?;
+        t.raw_set("_scale_y", 1.0)?;
+        t.raw_set("_radians", 0.0)?;
+    }
+    Ok(())
+}
+/// Rotation's (`0xac19f0`) and Scale's (`0xac1a24`) own methods.
+pub(super) fn methods(lua: &Lua, t: &Table, kind: &str) -> mlua::Result<()> {
     if !matches!(kind, "Scale" | "Rotation") {
         return Ok(());
     }
-    t.raw_set("_origin", "CENTER")?;
-    t.raw_set("_origin_x", 0.0)?;
-    t.raw_set("_origin_y", 0.0)?;
     t.set(
         "SetOrigin",
         lua.create_function(|_, (t, point, x, y): (Table, String, f64, f64)| {
@@ -63,8 +73,6 @@ pub(super) fn install(lua: &Lua, t: &Table, kind: &str) -> mlua::Result<()> {
         })?,
     )?;
     if kind == "Scale" {
-        t.raw_set("_scale_x", 1.0)?;
-        t.raw_set("_scale_y", 1.0)?;
         t.set(
             "SetScale",
             lua.create_function(|_, (t, x, y): (Table, f64, f64)| {
@@ -82,7 +90,7 @@ pub(super) fn install(lua: &Lua, t: &Table, kind: &str) -> mlua::Result<()> {
             })?,
         )?;
     } else {
-        scalar(lua, t, "_radians", "Radians", 0.0)?;
+        scalar(lua, t, "_radians", "Radians")?;
         t.set(
             "SetDegrees",
             lua.create_function(|_, (t, v): (Table, f64)| {

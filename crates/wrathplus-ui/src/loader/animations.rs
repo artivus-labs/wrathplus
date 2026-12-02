@@ -48,6 +48,10 @@ impl Loader<'_> {
                         ("order", "SetOrder"),
                         ("change", "SetChange"),
                     ] {
+                        // `change` is Alpha's alone, as its SetChange is (`0xac1aa0`).
+                        if attr == "change" && !anim.tag.eq_ignore_ascii_case("Alpha") {
+                            continue;
+                        }
                         if let Some(value) = anim.attr(attr).and_then(|v| v.parse::<f64>().ok()) {
                             self.call(&a, method, value, dbg);
                         }
