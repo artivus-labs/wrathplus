@@ -22,10 +22,13 @@
 // ObjectMgr's gameobject spawns the same way, and portals (area triggers that teleport,
 // AgentNavPortals.h) from its area trigger tables. A spawn a game event brings out is told as such,
 // with whether its event has it out at the question (the active events are copied into each
-// request on the world thread): told, not left out, as the asker decides.
+// request on the world thread): told, not left out, as the asker decides. Hunting spots (the
+// `hunt` kind, AgentNavHunt.h) come from a second table read at startup, every standing spawn a
+// player could hunt, by map, grouped per question by the asker's level.
 
 #include "AgentNavProtocol.h"
 #include "AgentNavRoute.h"
+#include "AgentNavHunt.h"
 #include "AgentNavServices.h"
 #include "AuctionHouseMgr.h"
 #include "CreatureData.h"
@@ -74,6 +77,11 @@ static_assert(AgentNav::kFlagQuestGiver == UNIT_NPC_FLAG_QUESTGIVER && AgentNav:
 static_assert(AgentNav::kSkillCooking == SKILL_COOKING && AgentNav::kSkillFirstAid == SKILL_FIRST_AID, "skill lines");
 static_assert(AgentNav::kUnitFlagNotSelectable == UNIT_FLAG_NOT_SELECTABLE &&
     AgentNav::kFlagExtraTrigger == CREATURE_FLAG_EXTRA_TRIGGER, "usable spawn flags");
+static_assert(AgentNav::kUnitFlagNonAttackable == UNIT_FLAG_NON_ATTACKABLE &&
+    AgentNav::kUnitFlagNotAttackable1 == UNIT_FLAG_NOT_ATTACKABLE_1 && AgentNav::kUnitFlagImmuneToPc == UNIT_FLAG_IMMUNE_TO_PC &&
+    AgentNav::kCreatureTypeCritter == CREATURE_TYPE_CRITTER && AgentNav::kCreatureTypeNonCombatPet == CREATURE_TYPE_NON_COMBAT_PET &&
+    AgentNav::kFactionMaskAlliance == FACTION_MASK_ALLIANCE && AgentNav::kFactionMaskHorde == FACTION_MASK_HORDE,
+    "hunting spot flags");
 static_assert(AgentNav::kGameObjectTypeMailbox == GAMEOBJECT_TYPE_MAILBOX &&
     AgentNav::kGoFlagNotSelectable == GO_FLAG_NOT_SELECTABLE, "mailboxes");
 static_assert(std::tuple_size_v<decltype(AgentNav::Faction::enemies)> == MAX_FACTION_RELATIONS, "faction relations");
@@ -134,15 +142,17 @@ uint64 NowMs()
 class Service
 {
 public:
-    // `spawns`: the service spawn table, read once on the world thread; the search thread owns it.
-    void Start(std::string const& mmaps, Settings const& settings, std::vector<AgentNav::Spawn> spawns)
+    // `spawns`: the service spawn table, `hunts` the huntable creature spawns, read once on the
+    // world thread; the search thread owns them.
+    void Start(std::string const& mmaps, Settings const& settings, std::vector<AgentNav::Spawn> spawns,
+        AgentNav::HuntTable hunts)
     {
         Stop();
         _stop = false;
         _thread = std::thread([this, mmaps, nodes = int(settings.searchNodes), tiles = std::size_t(settings.maxLoadedTiles),
-                                  spawns = std::move(spawns)]
+                                  spawns = std::move(spawns), hunts = std::move(hunts)]
         {
-            Run(mmaps, nodes, tiles, spawns);
+            Run(mmaps, nodes, tiles, spawns, hunts);
         });
     }
 
@@ -184,7 +194,8 @@ public:
     }
 
 private:
-    void Run(std::string const& mmaps, int nodes, std::size_t tiles, std::vector<AgentNav::Spawn> const& spawns)
+    void Run(std::string const& mmaps, int nodes, std::size_t tiles, std::vector<AgentNav::Spawn> const& spawns,
+        AgentNav::HuntTable const& hunts)
     {
         AgentNav::MeshCache cache(mmaps, nodes, tiles);
         while (true)
@@ -204,8 +215,11 @@ private:
             done.map = job.map;
             if (job.request.verb == AgentNav::Verb::Services)
             {
-                done.lines = AgentNav::ServiceReply(job.request.id, AgentNav::SelectServices(spawns, job.services),
-                    AgentNav::kMaxPayload);
+                // Hunting spots follow the other kinds' places under the one cap, each spot's
+                // centre kept here.
+                std::vector<AgentNav::Spawn> centres;
+                done.lines = AgentNav::ServiceReply(job.request.id,
+                    AgentNav::SelectAnswer(spawns, hunts, job.services, centres), AgentNav::kMaxPayload);
                 done.ms = uint32(NowMs() - began);
                 std::lock_guard<std::mutex> guard(_lock);
                 _done.push_back(std::move(done));
@@ -292,6 +306,7 @@ AgentNav::ServiceQuery Asking(Player* player, AgentNav::Message const& message, 
     q.team = uint8(player->GetTeamId(true));
     q.dungeonDifficulty = uint8(player->GetDungeonDifficulty());
     q.raidDifficulty = uint8(player->GetRaidDifficulty());
+    q.level = player->GetLevel();
     return q;
 }
 
@@ -529,6 +544,35 @@ std::vector<AgentNav::Spawn> ServiceSpawns()
     return out;
 }
 
+// The creature spawns a player could hunt (AgentNavHunt.h): standing spawns (no game event's) of
+// normal, attackable, selectable creatures that are no critter, offer no service and belong to
+// neither side, with their templates' names, levels and factions. Read once, on the world thread
+// at startup, from what ObjectMgr has loaded.
+AgentNav::HuntTable HuntSpawns()
+{
+    AgentNav::HuntTable out;
+    std::unordered_map<ObjectGuid::LowType, std::vector<int16>> const events =
+        EventSpawns(sGameEventMgr->GameEventCreatureGuids);
+    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+    {
+        CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(data.id);
+        FactionTemplateEntry const* faction = info ? sFactionTemplateStore.LookupEntry(info->faction) : nullptr;
+        if (!faction || events.count(spawnId))
+            continue;
+        uint32 npcflag = 0, unitFlags = 0, dynamicFlags = 0;
+        ObjectMgr::ChooseCreatureFlags(info, npcflag, unitFlags, dynamicFlags, &data);
+        if (!AgentNav::Huntable(info->rank, info->type, npcflag, unitFlags, info->flags_extra, faction->ourMask))
+            continue;
+        AgentNav::MobKind kind;
+        kind.name = info->Name;
+        kind.minLevel = info->minlevel;
+        kind.maxLevel = info->maxlevel;
+        kind.faction = FactionOf(faction);
+        out.Add(data.mapid, AgentNav::Mob{data.id, data.phaseMask, data.posX, data.posY, data.posZ}, kind);
+    }
+    return out;
+}
+
 // One client line. Every line gets an answer, a refusal included.
 void Handle(Player* player, std::string_view payload)
 {
@@ -665,11 +709,13 @@ public:
             [](AgentNav::Spawn const& s) { return s.mailbox; });
         std::size_t const portals = std::count_if(spawns.begin(), spawns.end(),
             [](AgentNav::Spawn const& s) { return s.portal.has_value(); });
-        gService.Start(mmaps, settings, std::move(spawns));
+        AgentNav::HuntTable hunts = HuntSpawns();
+        std::size_t const mobs = hunts.Size();
+        gService.Start(mmaps, settings, std::move(spawns), std::move(hunts));
         LOG_INFO("server.loading",
-            ">> mod-agent-nav: answering route requests from {} ({} a second and {} a minute per character, {} yd, {} corners); {} service places ({} of them mailboxes, {} portals, {} game event spawns)",
+            ">> mod-agent-nav: answering route requests from {} ({} a second and {} a minute per character, {} yd, {} corners); {} service places ({} of them mailboxes, {} portals, {} game event spawns); {} huntable spawns",
             mmaps, settings.limits.perSecond, settings.limits.perMinute, uint32(settings.limits.maxDistance),
-            settings.limits.maxWaypoints, places, mailboxes, portals, evented);
+            settings.limits.maxWaypoints, places, mailboxes, portals, evented, mobs);
     }
 
     void OnShutdown() override { gService.Stop(); }

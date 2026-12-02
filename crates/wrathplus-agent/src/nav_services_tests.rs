@@ -242,3 +242,24 @@ fn portals_carry_where_they_lead_and_two_questions_are_answered_apart() {
     assert!(services(&rig, portals).unwrap().is_some());
     assert!(rig.realm(&[]).is_empty());
 }
+
+/// Hunting spots are asked for by name, and come with their mobs' levels and count.
+#[test]
+fn hunting_spots_carry_their_levels_and_how_many_mobs() {
+    let rig = Rig::in_world();
+    let hunt = "AgentServices({ 'hunt' })";
+    assert_eq!(services(&rig, hunt), Ok(None));
+    assert_eq!(rig.realm(&[]), ["S 1 hunt"]);
+    rig.realm(&[
+        "s 1 1 1 hunt 48 110.0 200.0 30.0 6 - - - - - 22-24 - Skeletal Warrior, Skeletal Mage",
+    ]);
+    let read: String = rig
+        .lua
+        .load(format!(
+            "local p = {hunt}[1] \
+             return string.format('%s %d %s x%d %d-%d', p.kind, p.entry, p.name, p.members, p.level, p.level_max)"
+        ))
+        .eval()
+        .unwrap();
+    assert_eq!(read, "hunt 48 Skeletal Warrior, Skeletal Mage x6 22-24");
+}
