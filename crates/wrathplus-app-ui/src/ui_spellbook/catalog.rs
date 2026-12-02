@@ -9,8 +9,8 @@ use wrathplus_ui::script::{SpellInfoView, UiScript};
 
 use crate::app_core::state::Spells;
 
-/// Seed static Spell.dbc metadata before FrameXML executes. No per-frame catalog walk.
-/// Character-specific cost/cast modifiers remain the live action/tooltip feeds' concern.
+/// Seed static Spell.dbc metadata before FrameXML executes, and the caster resolver over it
+/// ([`super::caster`]). No per-frame catalog walk.
 pub(crate) fn seed_spell_catalog(world: &World, script: &mut UiScript) {
     if let Some(spells) = world.get_resource::<Spells>() {
         script.set_spell_catalog(
@@ -20,6 +20,7 @@ pub(crate) fn seed_spell_catalog(world: &World, script: &mut UiScript) {
                 .map(|(id, def)| catalog_row(id, def, spells)),
         );
     }
+    super::caster::seed_spell_resolver(world, script);
 }
 
 fn catalog_row(id: u32, def: &SpellDisplay, spells: &Spells) -> SpellInfoView {
@@ -103,12 +104,29 @@ mod tests {
             range_index: 3,
             ..Default::default()
         };
+        // ManaCost 0 and 8% of base mana; a ranged shot on a ranged-flag row.
+        let fireball = SpellDisplay {
+            name: "Fireball".into(),
+            mana_cost_pct: 8,
+            range_index: 3,
+            casting_time_index: 2,
+            ..Default::default()
+        };
+        let shoot = SpellDisplay {
+            name: "Shoot".into(),
+            attributes: 0x2,
+            range_index: 4,
+            casting_time_index: 2,
+            ..Default::default()
+        };
         let range = |min, max, flags| SpellRange { min, max, flags };
         let spells = Spells {
             catalog: SpellCatalog::from_displays(HashMap::from([
                 (42, def),
                 (78, strike),
                 (2050, heal),
+                (133, fireball),
+                (75, shoot),
             ])),
             cast_times: wrathplus_formats::SpellCastTimeCatalog::from_rows([(
                 2,
@@ -121,19 +139,41 @@ mod tests {
             ranges: SpellRangeCatalog::from_rows(HashMap::from([
                 (2, range(0.0, 5.0, 1)),
                 (3, range(5.0, 30.0, 0)),
+                (4, range(0.0, 30.0, 2)),
             ]))
             .with_friendly(HashMap::from([(3, (0.0, 40.0))])),
             ..Spells::empty_for_tests()
         };
+        use wrathplus_protocol::types::Field;
+        let player = |base_mana: u32| {
+            crate::app_core::session::ObjectStore(wrathplus_protocol::ObjectFields::from_fields(&[
+                (Field::UnitBaseMana, base_mana),
+                (Field::UnitModCastSpeed, 0.8f32.to_bits()),
+            ]))
+        };
         let mut world = World::new();
         world.insert_resource(spells);
-        for _ in 0..2 {
+        // Before the player streams the catalog answers; after, the caster's values, for an id in
+        // the book or not.
+        for resolved in [false, true] {
+            if resolved {
+                world.spawn((crate::app_core::session::SelfPlayer, player(1000)));
+            }
             let mut script = UiScript::new().unwrap();
             seed_spell_catalog(&world, &mut script);
             script.set_unit_guids(&wrathplus_ui::script::UnitGuids {
                 player: 1,
                 ..Default::default()
             });
+            script.set_spellbook(wrathplus_ui::script::SpellBookState {
+                slots: vec![wrathplus_ui::script::SpellSlotView {
+                    spell_id: 133,
+                    name: "Fireball".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            script.run(&format!("R = {resolved}")).unwrap();
             script
                 .run(
                     r#"
@@ -142,15 +182,47 @@ mod tests {
                 assert(n == 'Unlearned' and r == 'Rank 2' and i == 'Interface\\Icons\\Test')
                 assert(c == 3 and f == true and p == -2 and t == 0 and min == 5 and max == 30)
                 assert(select('#', IsPassiveSpell(42)) == 0 and GetSpellInfo('Unlearned') == nil)
-                -- Rage divides by ten; a melee row answers (0, 0).
+                -- Rage divides by ten; a melee row answers (0, 0); the caster's haste.
                 _,_,i,c,f,p,t,min,max = GetSpellInfo(78)
-                assert(i == '' and c == 15 and f == false and p == 1 and t == 1500)
+                assert(i == '' and c == 15 and f == false and p == 1 and t == (R and 1200 or 1500))
                 assert(min == 0 and max == 0)
                 -- A helpful spell reads the friendly pair.
                 assert(select(9, GetSpellInfo(2050)) == 40 and select(8, GetSpellInfo(2050)) == 0)
+                -- 8% of base mana 1000, the same for the id and the book slot.
+                _,_,_,c,_,_,t = GetSpellInfo(133)
+                assert(c == (R and 80 or 0) and t == (R and 1200 or 1500))
+                assert(select(4, GetSpellInfo(1, 'spell')) == c)
+                -- A ranged spell: hasted, 500 ms more; the ranged row's minimum 5 yd past its own.
+                _,_,_,_,_,_,t,min,max = GetSpellInfo(75)
+                assert(t == (R and 1700 or 1500) and min == (R and 5 or 0) and max == 30)
             "#,
                 )
                 .unwrap();
         }
+        // The feed reinstalls on a frame the caster moved: twice the base mana, twice the cost.
+        let mut app = App::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        app.insert_resource(world.remove_resource::<Spells>().unwrap())
+            .insert_resource(crate::net::NetCommands(tx))
+            .init_resource::<crate::items::Items>()
+            .init_resource::<crate::net::GuidIndex>()
+            .init_resource::<crate::spell::SpellModifiers>()
+            .add_systems(Update, super::super::caster::feed_spell_caster);
+        let me = (app.world_mut())
+            .spawn((crate::app_core::session::SelfPlayer, player(1000)))
+            .id();
+        let mut script = UiScript::new().unwrap();
+        seed_spell_catalog(app.world(), &mut script);
+        app.insert_non_send_resource(script);
+        let cost = |app: &mut App| -> i64 {
+            app.update();
+            let script = app.world().non_send_resource::<UiScript>();
+            script
+                .eval("return (select(4, GetSpellInfo(133)))")
+                .unwrap()
+        };
+        assert_eq!(cost(&mut app), 80);
+        app.world_mut().entity_mut(me).insert(player(2000));
+        assert_eq!(cost(&mut app), 160);
     }
 }

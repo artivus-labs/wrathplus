@@ -469,7 +469,7 @@ pub(crate) struct Model {
     /// [`Self::ui_errors`] whose message takes one string, its `%s`.
     pub(crate) ui_errors_s: Vec<(&'static str, String)>,
 
-    pub(crate) spell_catalog: std::collections::HashMap<u32, super::spell_info::SpellInfoView>,
+    pub(crate) spell_catalog: super::spell_info::SpellCatalogState,
     pub(crate) spellbook: spellbook::SpellBookState,
     pub(crate) wrath_lfg: super::wrath_lfg::State,
     /// The cast and channel snapshots `UnitCastingInfo`/`UnitChannelInfo` read.

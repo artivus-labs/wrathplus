@@ -453,7 +453,7 @@ pub use skills::{SkillEntry, SkillsState};
 pub use social::{FriendInfo, SocialRequest, SocialState, WhoInfo};
 pub use sound::{MusicRequest, SoundRequest};
 pub use spell_cooldown::{CooldownKey, CooldownLeg, SpellCooldownFacts};
-pub use spell_info::SpellInfoView;
+pub use spell_info::{SpellCasterValues, SpellInfoView};
 pub use spellbook::{
     resolve_spell_by_name, PetBookState, SpellBookState, SpellSlotView, SpellTabView,
 };

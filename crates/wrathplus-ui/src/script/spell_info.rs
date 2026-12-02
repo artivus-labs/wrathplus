@@ -2,12 +2,16 @@
 //! Stock MultiCastActionBarFrame.lua reads all nine GetSpellInfo returns; SpellBookFrame.lua
 //! passes a slot and book type, while PetPaperDollFrame.lua passes an unlearned spell ID.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use super::binding_abi::flag;
+use super::worldmap::Hook;
 use super::{Model, SpellSlotView};
 use mlua::{IntoLuaMulti, Lua, MultiValue, Value};
 
-/// Resolved Spell.dbc metadata, as GetSpellInfo (`0x540a30`) answers it with no talent, level or
-/// haste applied. The app supplies the full catalog, not just learned spells.
+/// Spell.dbc metadata, as GetSpellInfo (`0x540a30`) answers it with no caster resolver installed:
+/// no talent, level or haste applied. The app supplies the full catalog, not just learned spells.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpellInfoView {
     pub spell_id: u32,
@@ -43,10 +47,49 @@ pub struct SpellInfoView {
     pub cooldown: super::SpellCooldownFacts,
 }
 
+/// GetSpellInfo's values resolved for the caster (`0x540bc1`-`0x540d24`), each cost already over
+/// its power type's divisor (`0x7fde00`, unsigned); the cast time is unclamped (`0x7ff180` with 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpellCasterValues {
+    pub cost: i32,
+    pub cost_per_second: i32,
+    pub cast_time_ms: i32,
+    pub min_range: f64,
+    pub max_range: f64,
+}
+
+/// The host's resolver: a spell id, known or not, and whether the pet casts it (`0x540b08`), to
+/// its caster's values; `None` answers the catalog's.
+pub(crate) type SpellResolver = Hook<dyn Fn(u32, bool) -> Option<SpellCasterValues>>;
+
+/// The VM's spell catalog, read as its map, and the host's resolver over it.
+#[derive(Default)]
+pub(crate) struct SpellCatalogState {
+    rows: HashMap<u32, SpellInfoView>,
+    resolver: Option<SpellResolver>,
+}
+
+impl std::ops::Deref for SpellCatalogState {
+    type Target = HashMap<u32, SpellInfoView>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
 impl super::UiScript {
-    /// Replace the VM's spell catalog. It includes spells absent from either book.
+    /// Replace the VM's spell catalog, keeping its resolver. It includes spells absent from either
+    /// book.
     pub fn set_spell_catalog(&mut self, rows: impl IntoIterator<Item = SpellInfoView>) {
-        self.model_mut().spell_catalog = rows.into_iter().map(|row| (row.spell_id, row)).collect();
+        self.model_mut().spell_catalog.rows =
+            rows.into_iter().map(|row| (row.spell_id, row)).collect();
+    }
+
+    /// Install the host's resolver of GetSpellInfo's caster values, replacing any before it.
+    pub fn set_spell_resolver(
+        &mut self,
+        resolve: impl Fn(u32, bool) -> Option<SpellCasterValues> + 'static,
+    ) {
+        self.model_mut().spell_catalog.resolver = Some(Hook(Rc::new(resolve)));
     }
 
     /// The spells `IsCurrentSpell` answers true for this frame.
@@ -123,11 +166,22 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     .or(row.texture),
                 false => row.texture,
             };
+            // The caster's values, for any id (`0x540ac8`: no known-spell check), else the row's.
+            let resolver = model.spell_catalog.resolver.as_ref();
+            let v = resolver
+                .and_then(|r| (r.0)(spell_id, pet))
+                .unwrap_or(SpellCasterValues {
+                    cost: row.cost as i32,
+                    cost_per_second: row.cost_per_second as i32,
+                    cast_time_ms: row.cast_time_ms as i32,
+                    min_range: row.min_range,
+                    max_range: row.max_range,
+                });
             // A positive per-second cost replaces the cost, and the fifth return says so; the
             // reference pushes it with `lua_pushboolean` (`0x540c2e`), not 1/nil.
-            let (cost, per_second) = match row.cost_per_second {
-                0 => (row.cost, false),
-                n => (n, true),
+            let (cost, per_second) = match v.cost_per_second {
+                n if n > 0 => (n, true),
+                _ => (v.cost, false),
             };
             let mut out = vec![
                 Value::String(lua.create_string(&row.name)?),
@@ -136,9 +190,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 Value::Integer(i64::from(cost)),
                 Value::Boolean(per_second),
                 Value::Integer(i64::from(row.power_type)),
-                Value::Integer(i64::from(row.cast_time_ms)),
-                Value::Number(row.min_range),
-                Value::Number(row.max_range),
+                Value::Integer(i64::from(v.cast_time_ms)),
+                Value::Number(v.min_range),
+                Value::Number(v.max_range),
             ];
             // No player, or no pet for a pet-book spell, stops before the range (`0x540c84`).
             let unit = match pet {
@@ -148,11 +202,6 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if unit == 0 {
                 out.truncate(7);
             }
-            // Labelled: the cost, per-second cost, cast time and range are the row's. The
-            // reference resolves them for the caster (`0x8012f0`: level scaling, ManaCostPercentage
-            // of base mana or health, the cost spell mods; `0x7ff100`, `0x7ff180` with haste, range
-            // mods and the ranged min of `0x7ff400`), so a percentage-cost spell, most 3.3.5 caster
-            // spells, answers cost 0 here.
             Ok(MultiValue::from_vec(out))
         })?,
     )?;
@@ -349,6 +398,24 @@ mod tests {
         s.set_current_spells(vec![134]);
         s.run("assert(IsCurrentSpell(133.5) == 1 and IsCurrentSpell(133.9, nil) == nil)")
             .unwrap();
+        // The host's resolver answers for the caster, unclamped; its `None` keeps the row's.
+        s.set_spell_resolver(|id, _| {
+            (id == 133).then_some(SpellCasterValues {
+                cost: 45,
+                cast_time_ms: -500,
+                min_range: 5.0,
+                max_range: 35.0,
+                ..Default::default()
+            })
+        });
+        s.run(
+            r#"
+            local _,_,_,c,f,_,t,m,x = GetSpellInfo(133)
+            assert(c == 45 and f == false and t == -500 and m == 5 and x == 35)
+            assert(select(4, GetSpellInfo(6603)) == 3)
+        "#,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -374,6 +441,22 @@ mod tests {
         }]);
         s.run("assert(GetSpellInfo(42) == 'Catalog skill')")
             .unwrap();
+        // A pet-book spell resolves for the pet (`0x540b11`); a reseed keeps the resolver.
+        s.set_spell_resolver(|_, pet| {
+            Some(SpellCasterValues {
+                cost: if pet { 7 } else { 9 },
+                ..Default::default()
+            })
+        });
+        s.set_spell_catalog([SpellInfoView {
+            spell_id: 42,
+            name: "Catalog skill".into(),
+            ..Default::default()
+        }]);
+        s.run(
+            "assert(select(4, GetSpellInfo(1, 'pet')) == 7 and select(4, GetSpellInfo(42)) == 9)",
+        )
+        .unwrap();
         s.set_spell_catalog([]);
         s.run("assert(GetSpellInfo(42) == nil)").unwrap();
     }

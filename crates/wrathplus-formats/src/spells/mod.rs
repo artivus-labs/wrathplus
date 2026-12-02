@@ -293,7 +293,8 @@ pub const SPELL_EFFECT_PROSPECTING: u32 = 127;
 /// `Spell.dbc` joined with `SpellIcon.dbc`, plus the learn-spell map: a trainer offers a learn
 /// wrapper, and [`Self::learned_spell`] follows it to the ability it teaches.
 pub struct SpellCatalog {
-    spells: HashMap<u32, SpellDisplay>,
+    /// Shared, so a resolver the UI keeps can read the rows ([`Self::displays`]).
+    spells: std::sync::Arc<HashMap<u32, SpellDisplay>>,
     learned_spell: HashMap<u32, u32>,
     /// Learn effects in slot order, for spells that have any.
     learn_effects: HashMap<u32, Vec<LearnEffect>>,
@@ -328,7 +329,7 @@ impl SpellCatalog {
             })
             .collect();
         Self {
-            spells,
+            spells: spells.into(),
             learned_spell,
             learn_effects,
             declared_language: HashMap::new(),
@@ -366,6 +367,11 @@ impl SpellCatalog {
 
     pub fn get(&self, id: u32) -> Option<&SpellDisplay> {
         self.spells.get(&id)
+    }
+
+    /// Every row by id, shared.
+    pub fn displays(&self) -> std::sync::Arc<HashMap<u32, SpellDisplay>> {
+        self.spells.clone()
     }
 
     /// The dispel class's name, for the aura tooltip and the debuff border's `debuffType`; `None`
@@ -721,7 +727,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
         );
     }
     Ok(SpellCatalog {
-        spells,
+        spells: spells.into(),
         learned_spell,
         learn_effects,
         declared_language,
