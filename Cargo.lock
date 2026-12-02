@@ -8781,6 +8781,7 @@ dependencies = [
  "bevy",
  "crossbeam-channel",
  "image",
+ "libc",
  "mlua",
  "serde_json",
  "tiny_http",

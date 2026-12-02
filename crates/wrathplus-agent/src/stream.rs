@@ -10,12 +10,19 @@
 //! read back once nobody watches. Parts carry `X-Agent-Frame: {frame, time, width, height}`:
 //! the time is when the frame reached the game loop, seconds since the port opened. Frames are
 //! not kept for `/point`; a screenshot is.
+//!
+//! A watcher keeps its place (at most [`MAX_WATCHERS`]) only while it is there and reading: the
+//! socket is written at least every [`Timing::resend`] (the last part again, or before the first a
+//! blank preamble line), so one that left fails a write; a send that cannot finish within
+//! [`Timing::send`] (one that stopped reading) fails too (`peer`); and a stream with no new frame
+//! that encodes for [`Timing::stale`] ends with the closing boundary.
 
 use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::render_resource::TextureFormat;
 use serde_json::json;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -28,8 +35,29 @@ pub(crate) const MAX_WATCHERS: usize = 4;
 /// A readback lands a few frames after it is asked for: it is switched on this much before a
 /// watcher is due, so a watcher below the render rate gets its frames on time.
 pub(crate) const LOOKAHEAD: f64 = 0.1;
-/// With no new frame for this long the last one is sent again (`serve`).
-const RESEND: Duration = Duration::from_secs(2);
+/// How a watcher is kept honest (`serve`); [`Timing::default`] outside tests.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timing {
+    /// With no new part for this long, the last one is sent again (before the first, a blank
+    /// line of the multipart preamble): a watcher that left is noticed by the failed write.
+    pub resend: Duration,
+    /// With no new part for this long (no frame, or none that encoded) the stream ends; the
+    /// watcher may reconnect.
+    pub stale: Duration,
+    /// A single send that cannot finish in this long (a watcher that stopped reading) fails, and
+    /// the watcher is dropped.
+    pub send: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            resend: Duration::from_secs(2),
+            stale: Duration::from_secs(10),
+            send: Duration::from_secs(5),
+        }
+    }
+}
 const BOUNDARY: &str = "wrathplus-frame";
 
 /// What a watcher asks for: `fps` (1-60, default 30), `scale` (0-1, default 1) and JPEG `quality`
@@ -102,6 +130,7 @@ pub(crate) struct Hub {
     watchers: Mutex<Vec<Watcher>>,
     ids: AtomicU64,
     seq: AtomicU64,
+    pub(crate) timing: Timing,
 }
 
 /// A watcher's place in the [`Hub`]; dropping it stops its frames.
@@ -253,11 +282,11 @@ pub(crate) fn encode(raw: &Raw, scale: f32, quality: u8) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
-/// Serve one watcher until it hangs up. The response is written by hand on the request's socket
-/// so each part is flushed whole as it is made. With no new frame for [`RESEND`] the last part is
-/// sent again: a watcher that left is noticed by the failed write, as it is noticed while frames
-/// come, and a client that stopped rendering shows its last frame.
-pub(crate) fn serve(hub: &Arc<Hub>, request: tiny_http::Request, ask: Ask) {
+/// Serve one watcher until it hangs up, stops reading, or has had no new frame for
+/// [`Timing::stale`]. The response is written by hand on the request's socket so each part is
+/// flushed whole as it is made; the socket (`peer`) gets a send timeout and is shut down at the
+/// end. `local` is this port's address, to find the socket by.
+pub(crate) fn serve(hub: &Arc<Hub>, request: tiny_http::Request, ask: Ask, local: SocketAddr) {
     let Some(watch) = hub.subscribe(ask.fps) else {
         let body = json!({"error": format!("{MAX_WATCHERS} streams are open; close one")});
         let _ = request.respond(
@@ -270,46 +299,61 @@ pub(crate) fn serve(hub: &Arc<Hub>, request: tiny_http::Request, ask: Ask) {
         );
         return;
     };
+    let timing = hub.timing;
+    let peer = request
+        .remote_addr()
+        .and_then(|remote| crate::peer::Peer::find(local, *remote));
+    if let Some(peer) = &peer {
+        peer.send_timeout(timing.send);
+    }
     let mut out = request.into_writer();
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={BOUNDARY}\r\n\
          Cache-Control: no-store\r\nConnection: close\r\nX-Stream-Fps: {}\r\n\r\n",
         ask.fps
     );
-    if out
+    let mut ok = out
         .write_all(head.as_bytes())
         .and_then(|()| out.flush())
-        .is_err()
-    {
-        return;
-    }
-    let mut last: Vec<u8> = Vec::new();
-    loop {
-        if let Some(raw) = watch.next(RESEND) {
-            let Ok(jpeg) = encode(&raw, ask.scale, ask.quality) else {
-                continue;
-            };
-            let (width, height) = crate::look::scaled(raw.width, raw.height, ask.scale);
-            let meta = json!({"frame": raw.seq, "time": (raw.time * 1000.0).round() / 1000.0,
-                "width": width, "height": height});
-            last.clear();
-            last.extend_from_slice(
-                format!(
-                    "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\
-                     X-Agent-Frame: {meta}\r\n\r\n",
-                    jpeg.len()
-                )
-                .as_bytes(),
-            );
-            last.extend_from_slice(&jpeg);
-            last.extend_from_slice(b"\r\n");
-        } else if last.is_empty() {
-            continue;
+        .is_ok();
+    // Before the first part, a blank line: the multipart preamble, which readers skip.
+    let mut last: Vec<u8> = b"\r\n".to_vec();
+    let mut fresh = Instant::now();
+    while ok {
+        let new = watch
+            .next(timing.resend)
+            .and_then(|raw| part(&raw, ask).ok());
+        if let Some(part) = new {
+            last = part;
+            fresh = Instant::now();
+        } else if fresh.elapsed() >= timing.stale {
+            let _ = write!(out, "--{BOUNDARY}--\r\n").and_then(|()| out.flush());
+            break;
         }
-        if out.write_all(&last).and_then(|()| out.flush()).is_err() {
-            return;
-        }
+        ok = out.write_all(&last).and_then(|()| out.flush()).is_ok();
     }
+    drop(watch);
+    drop(out);
+    if let Some(peer) = peer {
+        peer.shutdown();
+    }
+}
+
+/// One frame as a multipart part: its headers (`X-Agent-Frame`), the JPEG and the line after.
+fn part(raw: &Raw, ask: Ask) -> Result<Vec<u8>, String> {
+    let jpeg = encode(raw, ask.scale, ask.quality)?;
+    let (width, height) = crate::look::scaled(raw.width, raw.height, ask.scale);
+    let meta = json!({"frame": raw.seq, "time": (raw.time * 1000.0).round() / 1000.0,
+        "width": width, "height": height});
+    let mut part = format!(
+        "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\
+         X-Agent-Frame: {meta}\r\n\r\n",
+        jpeg.len()
+    )
+    .into_bytes();
+    part.extend_from_slice(&jpeg);
+    part.extend_from_slice(b"\r\n");
+    Ok(part)
 }
 
 /// The game loop's side: the hub, the clock the port counts from, and the readback entity.

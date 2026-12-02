@@ -112,14 +112,14 @@ pub(crate) fn start(port: u16, shared: Port) -> Result<std::net::SocketAddr, Str
                 let shared = shared.clone();
                 let _ = std::thread::Builder::new()
                     .name("agent-request".into())
-                    .spawn(move || handle(&shared, request));
+                    .spawn(move || handle(&shared, request, address));
             }
         })
         .map_err(|e| e.to_string())?;
     Ok(address)
 }
 
-fn handle(shared: &Port, mut request: HttpRequest) {
+fn handle(shared: &Port, mut request: HttpRequest, local: std::net::SocketAddr) {
     let response = if !authorized(&request, &shared.token)
         && !view_with_token(&request, &shared.token)
     {
@@ -128,7 +128,7 @@ fn handle(shared: &Port, mut request: HttpRequest) {
         json_response(409, &json!({"error": why}))
     } else if *request.method() == Method::Get && request.url().split('?').next() == Some("/stream")
     {
-        return stream(shared, request);
+        return stream(shared, request, local);
     } else {
         route(shared, &mut request)
     };
@@ -137,7 +137,7 @@ fn handle(shared: &Port, mut request: HttpRequest) {
 
 /// `GET /stream[?fps=30][&scale=1][&quality=75]`: MJPEG on this request's thread until the
 /// watcher hangs up (`stream`).
-fn stream(shared: &Port, request: HttpRequest) {
+fn stream(shared: &Port, request: HttpRequest, local: std::net::SocketAddr) {
     let Some(hub) = &shared.stream else {
         let _ = request.respond(json_response(
             501,
@@ -154,7 +154,7 @@ fn stream(shared: &Port, request: HttpRequest) {
             .map(|(_, v)| v)
     };
     let ask = crate::stream::Ask::parse(param("fps"), param("scale"), param("quality"));
-    crate::stream::serve(hub, request, ask);
+    crate::stream::serve(hub, request, ask, local);
 }
 
 /// Why a request is refused for the contract it expects (`X-Agent-Contract`), if it is: a caller

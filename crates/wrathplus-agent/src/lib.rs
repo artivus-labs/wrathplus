@@ -63,6 +63,7 @@ mod look;
 mod lua;
 mod nav;
 mod npc;
+mod peer;
 mod point;
 mod quest_poi;
 mod search;

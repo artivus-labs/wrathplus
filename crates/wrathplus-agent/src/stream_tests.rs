@@ -170,9 +170,19 @@ const TOKEN: &str = "test-token-0123456789";
 
 /// A control port with a stream hub, frames offered to it every few milliseconds.
 fn streaming(contract: Option<crate::contract::AgentContract>) -> (std::net::SocketAddr, Arc<Hub>) {
-    let (jobs, _queue) = crossbeam_channel::unbounded();
     let hub = Arc::new(Hub::default());
-    let address = start(
+    let address = serving(contract, hub.clone());
+    feed(&hub, |_| raw(64, 32, 256, [90, 160, 30, 255], false));
+    (address, hub)
+}
+
+/// A control port streaming from `hub`.
+fn serving(
+    contract: Option<crate::contract::AgentContract>,
+    hub: Arc<Hub>,
+) -> std::net::SocketAddr {
+    let (jobs, _queue) = crossbeam_channel::unbounded();
+    start(
         0,
         Port {
             token: TOKEN.into(),
@@ -181,24 +191,52 @@ fn streaming(contract: Option<crate::contract::AgentContract>) -> (std::net::Soc
             scripts: std::env::temp_dir(),
             contract,
             world: Default::default(),
-            stream: Some(hub.clone()),
+            stream: Some(hub),
         },
     )
-    .unwrap();
-    let feeder = hub.clone();
+    .unwrap()
+}
+
+/// Offer `frame(seq)` to `hub` every 5 ms, until the flag returned is set.
+fn feed(
+    hub: &Arc<Hub>,
+    frame: impl Fn(u64) -> Raw + Send + 'static,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (feeder, stopped) = (hub.clone(), stop.clone());
     std::thread::spawn(move || {
         let started = Instant::now();
-        while Arc::strong_count(&feeder) > 1 {
+        while !stopped.load(Ordering::Relaxed) {
             let now = started.elapsed().as_secs_f64();
             feeder.offer(now, |seq| Raw {
                 time: now,
                 seq,
-                ..raw(64, 32, 256, [90, 160, 30, 255], false)
+                ..frame(seq)
             });
             std::thread::sleep(Duration::from_millis(5));
         }
     });
-    (address, hub)
+    stop
+}
+
+/// Wait up to `within` for `hub` to have no watchers.
+fn emptied(hub: &Hub, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while hub.watching() > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hub.watching() == 0
+}
+
+fn quick(resend_ms: u64, stale_ms: u64, send_ms: u64) -> Arc<Hub> {
+    Arc::new(Hub {
+        timing: Timing {
+            resend: Duration::from_millis(resend_ms),
+            stale: Duration::from_millis(stale_ms),
+            send: Duration::from_millis(send_ms),
+        },
+        ..Default::default()
+    })
 }
 
 fn open(address: std::net::SocketAddr, path: &str, extra: &str) -> BufReader<std::net::TcpStream> {
@@ -316,4 +354,72 @@ fn the_stream_needs_the_token_serves_under_a_contract_and_needs_a_headless_clien
         answer.starts_with("HTTP/1.1 501") && answer.contains("/screenshot"),
         "{answer}"
     );
+}
+
+/// A watcher that took the headers and left before any frame still frees its place: the
+/// preamble's blank lines meet the closed socket.
+#[test]
+fn watchers_that_leave_before_the_first_frame_are_dropped() {
+    let hub = quick(50, 60_000, 1_000);
+    let address = serving(None, hub.clone());
+    for _ in 0..MAX_WATCHERS {
+        let mut stream = open(address, "/stream", "");
+        assert!(head(&mut stream)[0].starts_with("HTTP/1.1 200"));
+    }
+    assert!(
+        emptied(&hub, Duration::from_secs(5)),
+        "{} watchers left",
+        hub.watching()
+    );
+    let mut again = open(address, "/stream", "");
+    assert!(head(&mut again)[0].starts_with("HTTP/1.1 200"));
+}
+
+/// Frames that never encode are no frames: the stream ends at the stale deadline, closed with
+/// the final boundary, and the watcher is dropped.
+#[test]
+fn a_stream_whose_frames_never_encode_ends() {
+    let hub = quick(50, 300, 1_000);
+    let address = serving(None, hub.clone());
+    let stop = feed(&hub, |_| Raw {
+        data: vec![0; 3],
+        ..raw(4, 4, 16, [0; 4], false)
+    });
+    let mut stream = open(address, "/stream", "");
+    let mut rest = String::new();
+    stream.read_to_string(&mut rest).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert!(rest.starts_with("HTTP/1.1 200"), "{rest}");
+    assert!(rest.trim_end().ends_with("--wrathplus-frame--"), "{rest}");
+    assert!(emptied(&hub, Duration::from_secs(2)));
+}
+
+/// A watcher still connected but not reading: once the socket's buffers are full a send cannot
+/// finish within the budget, the write fails and the place is freed.
+#[test]
+fn a_watcher_that_stops_reading_is_dropped() {
+    let hub = quick(50, 60_000, 300);
+    let address = serving(None, hub.clone());
+    // Noise compresses badly: about a megabyte a frame.
+    let stop = feed(&hub, |seq| {
+        let mut x = seq as u32 | 1;
+        let mut frame = raw(1280, 720, 1280 * 4, [0; 4], false);
+        for byte in &mut frame.data {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *byte = x as u8;
+        }
+        frame
+    });
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
+    write!(socket, "GET /stream?fps=60&quality=100 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").unwrap();
+    let mut first = [0u8; 12];
+    socket.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"HTTP/1.1 200");
+    // From here the socket stays open and unread.
+    let dropped = emptied(&hub, Duration::from_secs(20));
+    stop.store(true, Ordering::Relaxed);
+    assert!(dropped, "a watcher that stopped reading kept its place");
+    drop(socket);
 }
