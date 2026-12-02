@@ -13,9 +13,6 @@ use crate::dbc::{parse, str_at, u32_at};
 
 const STATIONERY: &str = "DBFilesClient\\Stationery.dbc";
 
-/// vmangos `MAIL_STATIONERY_DEFAULT`; the server stores every player mail with it.
-pub const STATIONERY_DEFAULT: u32 = 41;
-
 /// One `Stationery.dbc` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StationeryRow {
@@ -54,6 +51,12 @@ impl StationeryCatalog {
     /// Every row, in DBC order.
     pub fn rows(&self) -> &[StationeryRow] {
         &self.rows
+    }
+
+    /// Fixture constructor for tests; the live path is [`load_stationery_catalog`].
+    pub fn from_rows(rows: Vec<StationeryRow>) -> Self {
+        let by_id = rows.iter().map(|r| (r.id, r.texture.clone())).collect();
+        Self { rows, by_id }
     }
 }
 

@@ -112,7 +112,7 @@ fn mail_list(mails: Vec<MailListEntry>, mail: &mut MailOpen) {
 
 /// `MAIL_CHECK_MASK_COD_PAYMENT` (`byte[rec+0x148] & 8`): the money a COD taker paid; taking it
 /// empties the mail (`0x4ad6b0`).
-const CHECKED_COD_PAYMENT: u32 = 8;
+pub(super) const CHECKED_COD_PAYMENT: u32 = 8;
 
 /// Whether a take leaves the mail empty, which the client then deletes itself: `CMSG_MAIL_DELETE`,
 /// then `CLOSE_INBOX_ITEM(index)`, then `MAIL_INBOX_UPDATE`. The money leg (`0x4ad6b0`) purges a

@@ -14,16 +14,17 @@ use super::Model;
 /// position in [`MailState::inbox`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MailInboxRow {
-    /// `packageIcon`, the enclosed item's icon; `None` with no item or while its template loads.
+    /// `packageIcon`: one stack's item icon, the crate for more (`0x56e5a2`); `None` for none or
+    /// while the item's template loads.
     pub package_icon: Option<String>,
     pub stationery_icon: Option<String>,
-    /// `sender`, from the name cache; `None` while in flight or for a non-player sender.
+    /// `sender` by message type (`0x56d960`); `None` while its cache asks.
     pub sender: Option<String>,
     pub subject: String,
     pub money: u32,
     pub cod: u32,
     pub days_left: f32,
-    /// The enclosed stack's count, answered as `hasItem`; 0 (nil) is no item.
+    /// The slots holding an item (`0x56d240`), answered as `itemCount`; 0 (nil) is none.
     pub item_count: u32,
     /// `checked & READ(0x1)`.
     pub was_read: bool,
@@ -31,21 +32,22 @@ pub struct MailInboxRow {
     pub was_returned: bool,
     /// `checked & COPIED(0x4)`: the letter was copied to an item (`textCreated`).
     pub text_created: bool,
-    /// `sender_guid.is_some() && !was_returned`, the Reply button's gate (`MailFrame.lua:281`).
+    /// `canReply` (`0x56e8b2`): a player's mail (type 0) off GM stationery, returned or not.
     pub can_reply: bool,
     /// `stationery == 61`: a GM mail (vmangos `MAIL_STATIONERY_GM`, `Mail.h:85`).
     pub is_gm: bool,
-    /// The letter body; `None` until fetched, while `GetInboxText` answers `""`.
+    /// `GetInboxText`'s text, as the app derives it per message type (`0x570c56`); `None` is nil.
     pub body: Option<String>,
-    pub stationery_texture: String,
+    /// The `Stationery.dbc` row's texture basename (`0x570e15`); `None` without the row.
+    pub stationery_texture: Option<String>,
     /// `isInvoice`: only an auction won (result 1) or sold (2), not an outbid or expiry notice
     /// (`0x4af2eb`).
     pub is_invoice: bool,
     /// `GetInboxInvoiceInfo`'s answer; `None`, the reference's miss, also while the body or the
     /// counterparty's name is in flight.
     pub invoice: Option<MailInvoice>,
-    /// `item_text_id != 0`: the mail has a letter body to fetch.
-    pub has_body: bool,
+    /// `isTakeable` (`0x570e54`): the letter can still be copied to an item.
+    pub is_takeable: bool,
     /// The enclosed item's template entry, 0 for none; the key `SetInboxItem`'s tooltip reads.
     pub item_id: u32,
     /// The enclosed item's random-suffix id (the wire `randomPropId`), 0 for none, which the
@@ -317,6 +319,12 @@ fn row_at(model: &Model, index: usize) -> Option<MailInboxRow> {
         .map(|row| row.header.clone())
 }
 
+/// A string or nil.
+fn opt_str(lua: &Lua, s: &Option<String>) -> mlua::Result<Value> {
+    s.as_deref()
+        .map_or(Ok(Value::Nil), |v| Ok(Value::String(lua.create_string(v)?)))
+}
+
 /// Register the mail globals.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
@@ -349,31 +357,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 miss[4..7].fill(Value::Integer(0));
                 return Ok(MultiValue::from_vec(miss));
             };
-            let opt_str = |s: &Option<String>| -> mlua::Result<Value> {
-                Ok(match s {
-                    Some(v) => Value::String(lua.create_string(v)?),
-                    None => Value::Nil,
-                })
-            };
             let model = lua.app_data_ref::<Model>().expect("model app_data");
+            // The one slot with an item, for a one-stack mail (`0x56e8d6`, `0x56d420`).
             let first_quantity = model
                 .wrath_mail
                 .as_ref()
                 .and_then(|m| index.checked_sub(1).and_then(|i| m.rows.get(i)))
-                .filter(|r| r.attachments.len() == 1)
-                .map_or(Value::Nil, |r| {
-                    Value::Integer(i64::from(r.attachments[0].count))
-                });
-            // Stock MailFrame.lua:154 reads the count and the first stack, given for one attachment.
-            let package_icon = if r.item_count != 0 && !r.is_gm {
-                opt_str(&r.package_icon)?
-            } else {
-                Value::Nil
-            };
+                .filter(|_| r.item_count == 1)
+                .and_then(|r| r.attachments.iter().find(|a| a.entry != 0))
+                .map_or(Value::Nil, |a| Value::Integer(i64::from(a.count)));
             let values = vec![
-                package_icon,
-                opt_str(&r.stationery_icon)?,
-                opt_str(&r.sender)?,
+                opt_str(lua, &r.package_icon)?,
+                opt_str(lua, &r.stationery_icon)?,
+                opt_str(lua, &r.sender)?,
                 Value::String(lua.create_string(&r.subject)?),
                 Value::Integer(i64::from(r.money)),
                 Value::Integer(i64::from(r.cod)),
@@ -394,11 +390,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetInboxText(index): body, stationeryTexture, isTakeable, isInvoice (`MailFrame.lua:292`);
-    // reading a mail queues its open; isTakeable gates the copy button (`MailFrame.lua:366`).
+    // GetInboxText(index) (`0x570bd0`): body, stationeryTexture, isTakeable, isInvoice; reading a
+    // mail queues its open; a miss is four nils (`0x570ee4`).
     g.set(
         "GetInboxText",
-        lua.create_function(|lua, index: usize| {
+        lua.create_function(|lua, index: Value| {
+            let index = number_arg(lua, index, "Usage: GetInboxText(index)")?;
+            let index = usize::try_from(index).unwrap_or(0);
             let row = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 let row = row_at(&model, index);
@@ -412,18 +410,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 row
             };
             let Some(r) = row else {
-                return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                return Ok(MultiValue::from_vec(vec![Value::Nil; 4]));
             };
             Ok(MultiValue::from_vec(vec![
-                // An invoice's body is nil (`0x4af1cf`): its text is the auction house's
-                // bookkeeping, which only `GetInboxInvoiceInfo` parses.
-                if r.is_invoice {
-                    Value::Nil
-                } else {
-                    Value::String(lua.create_string(r.body.as_deref().unwrap_or(""))?)
-                },
-                Value::String(lua.create_string(&r.stationery_texture)?),
-                flag(r.has_body),
+                opt_str(lua, &r.body)?,
+                opt_str(lua, &r.stationery_texture)?,
+                flag(r.is_takeable),
                 flag(r.is_invoice),
             ]))
         })?,
@@ -972,10 +964,10 @@ mod tests {
             can_reply: true,
             is_gm: false,
             body: Some("Lok'tar.".into()),
-            stationery_texture: "STATIONERYTEST".into(),
+            stationery_texture: Some("STATIONERYTEST".into()),
             is_invoice: false,
             invoice: None,
-            has_body: true,
+            is_takeable: true,
             item_id,
             item_name: (item_id != 0).then(|| "Linen Cloth".to_string()),
             item_texture: (item_id != 0)
@@ -1025,7 +1017,7 @@ mod tests {
         let mut s = UiScript::new().unwrap();
         let mut st = state();
         st.inbox[0].is_invoice = true;
-        st.inbox[0].body = Some("6C:10000:10000:25:500".into());
+        st.inbox[0].body = None; // the app's answer for any auction notice (`0x570c6d`)
         s.set_wrath_mail(Some(wrath(st)));
 
         assert_eq!(

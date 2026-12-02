@@ -11,6 +11,7 @@
 //! re-asks the server.
 
 use bevy::prelude::*;
+use wrathplus_assets::{AssetSet, LockRecover, WorldAssets};
 use wrathplus_protocol::types::mail_error;
 
 use wrathplus_ui::script::{MailInboxRow, ScriptValue, StationeryView, UiScript};
@@ -26,6 +27,7 @@ use crate::names::NameCache;
 use crate::net::{ClientCommand, NetCommands, Objects};
 use crate::ui_session::{close_npc_session_out_of_range, NpcSession};
 
+mod header;
 mod net;
 mod pending;
 mod wrath;
@@ -43,11 +45,6 @@ const STATIONERY_GM: u32 = 61;
 
 /// `CheckInbox`'s client-side rate limit on `CMSG_GET_MAIL_LIST`, in seconds (`0x4aeab0`).
 const CHECK_INBOX_THROTTLE_SECS: f64 = 60.0;
-
-/// The letter-row icon: the stationery's item icon (`Stationery.dbc` 41 → item 9311, display
-/// 7798; 61 → item 18154, display 30658).
-const STATIONERY_ICON_NORMAL: &str = "Interface\\Icons\\INV_Misc_Note_01";
-const STATIONERY_ICON_GM: &str = "Interface\\Icons\\Mail_GMIcon";
 
 pub(crate) use crate::app_core::interaction::{MailOpen, MailSendAck, Packages, Stationery};
 /// A package row as the engine answers it: the icon under `StringLookups.dbc` row 3's folder
@@ -82,6 +79,7 @@ impl Plugin for UiMailPlugin {
         net::register(app);
         app.init_resource::<MailOpen>()
             .init_resource::<MailPending>()
+            .add_systems(Startup, load_mail_templates.after(AssetSet::Open))
             .add_systems(
                 Update,
                 (
@@ -95,6 +93,21 @@ impl Plugin for UiMailPlugin {
                     send_query_next_mail_time_on_enter,
                 ),
             );
+    }
+}
+
+/// `MailTemplate.dbc`: a template mail's subject and body.
+#[derive(Resource)]
+pub(crate) struct MailTemplates(pub(crate) wrathplus_formats::MailTemplateCatalog);
+
+fn load_mail_templates(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
+    let Some(assets) = assets else { return };
+    let loaded = wrathplus_formats::load_mail_templates(&mut assets.chain.lock_recover());
+    match loaded {
+        Ok(catalog) => commands.insert_resource(MailTemplates(catalog)),
+        Err(e) => {
+            warn!("ui_mail: MailTemplate.dbc failed to load, template mail reads empty: {e:#}")
+        }
     }
 }
 
@@ -271,20 +284,22 @@ struct MailFeedExtras<'w, 's> {
     packages_pushed: Local<'s, crate::app_core::vm_memo::VmMemo<bool>>,
     /// `GetLatestThreeSenders`' auction-house names and the list this VM last heard.
     auction_houses: Option<Res<'w, crate::ui_auction::AuctionHouses>>,
+    go_templates: Option<Res<'w, crate::go_templates::GameObjectTemplates>>,
+    mail_templates: Option<Res<'w, MailTemplates>>,
+    world_states: Option<Res<'w, crate::app_core::state::WorldStates>>,
     senders_pushed: Local<'s, crate::app_core::vm_memo::VmMemo<Option<Vec<String>>>>,
 }
 
 /// `GetLatestThreeSenders`' names (`0x56f3a0` over `0x56d960`): the delivered previews
-/// (`delay <= 0`) in wire order, each named by kind. Normal (0) and item (5) mail: the GM
+/// (`delay <= 0`) in wire order, each named by kind. Normal (0) and calendar (5) mail: the GM
 /// stationery (61) is `GM_EMAIL_NAME`, else the sender's player name; auction (2): the
-/// `AuctionHouse.dbc` row's name; creature (3): its template name. A name still being asked is
-/// skipped until it lands. Labelled, not built: game-object senders (4), whose template cache is
-/// keyed by spawn here, not by entry.
+/// `AuctionHouse.dbc` row's name; creature (3) and game object (4): the template name by entry. A
+/// name still being asked is skipped until it lands.
 fn latest_senders(
     previews: &[wrathplus_protocol::wrath_mail::MailPreview],
     names: &NameCache,
     commands: &NetCommands,
-    houses: Option<&crate::ui_auction::AuctionHouses>,
+    cat: header::RowCatalogs,
     gm_name: Option<&str>,
 ) -> Vec<String> {
     previews
@@ -293,10 +308,11 @@ fn latest_senders(
         .filter_map(|p| match p.kind {
             0 | 5 if p.stationery == 61 => gm_name.map(str::to_string),
             0 | 5 => names.resolve(p.sender, commands).map(str::to_string),
-            2 => houses?.0.get(p.entry).map(|h| h.name.clone()),
+            2 => cat.houses?.0.get(p.entry).map(|h| h.name.clone()),
             3 => names
                 .resolve_creature(p.entry, 0, commands)
                 .map(str::to_string),
+            4 => header::object_name(cat.objects?, p.entry, commands),
             _ => None,
         })
         .collect()
@@ -335,6 +351,9 @@ fn feed_mail(
         mut packages_pushed,
         auction_houses,
         mut senders_pushed,
+        go_templates,
+        mail_templates,
+        world_states,
     } = extras;
     if let Some(packages) = packages.as_deref() {
         let pushed = packages_pushed.get(&script);
@@ -381,6 +400,23 @@ fn feed_mail(
     let opened = last_mailbox.is_none() && mail.mailbox.is_some();
     let closed = last_mailbox.is_some() && mail.mailbox.is_none();
     let show_requested = std::mem::take(&mut mail.show_requested);
+    // Resolved only with a mailbox open: the snapshot is its one reader.
+    let player = mail
+        .mailbox
+        .and_then(|_| crate::npc_text::player_identity(&self_q, &names, &commands));
+    let macros = world_states
+        .as_deref()
+        .map(|states| crate::npc_text::MacroContext {
+            subject: player.as_ref(),
+            states,
+        });
+    let cat = header::RowCatalogs {
+        houses: auction_houses.as_deref(),
+        stationery: stationery.as_deref().map(|s| &s.0),
+        objects: go_templates.as_deref(),
+        templates: mail_templates.as_deref().map(|t| &t.0),
+        macros: macros.as_ref(),
+    };
     let changed = {
         let native = {
             // Scoped, as above: the resolver borrows the VM.
@@ -397,7 +433,7 @@ fn feed_mail(
                     .ok()
                     .and_then(|(store, _)| store.0.unit_level()),
                 &get_text,
-                auction_houses.as_deref(),
+                cat,
             )
         };
         let changed = native != *last_wrath;
@@ -411,7 +447,7 @@ fn feed_mail(
             &pending.previews,
             &names,
             &commands,
-            auction_houses.as_deref(),
+            cat,
             gm_name.as_deref(),
         );
         let last = senders_pushed.get(&script);
@@ -655,6 +691,7 @@ mod latest_senders_tests {
             stationery,
             delay,
         };
+        let cat = header::RowCatalogs::NONE;
         let previews = [
             preview(0x42, 0, 0, 41, -5.0),
             preview(0x43, 0, 0, 61, 0.0),
@@ -664,11 +701,19 @@ mod latest_senders_tests {
             preview(0x99, 0, 0, 41, -1.0),
         ];
         assert_eq!(
-            latest_senders(&previews, &names, &commands, None, Some("Game Master")),
+            latest_senders(&previews, &names, &commands, cat, Some("Game Master")),
             ["Arthas", "Game Master"]
         );
-        assert!(
-            latest_senders(&[preview(0, 7, 4, 41, -1.0)], &names, &commands, None, None).is_empty()
+        let mut objects = crate::go_templates::GameObjectTemplates::default();
+        objects.insert(7, 19, "Mailbox".into(), &[0; 24]);
+        let cat = header::RowCatalogs {
+            objects: Some(&objects),
+            ..cat
+        };
+        let game_object = [preview(0, 7, 4, 41, -1.0)];
+        assert_eq!(
+            latest_senders(&game_object, &names, &commands, cat, None),
+            ["Mailbox"]
         );
     }
 }

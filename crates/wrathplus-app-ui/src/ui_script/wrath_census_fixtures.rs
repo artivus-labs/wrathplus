@@ -90,7 +90,7 @@ pub(super) fn seed(s: &mut UiScript) {
         item_count: 1,
         can_reply: true,
         body: Some("Body".into()),
-        has_body: true,
+        is_takeable: true,
         text_created: true,
         item_id: 6948,
         item_name: Some("Hearthstone".into()),

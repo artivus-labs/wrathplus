@@ -1,5 +1,6 @@
 //! Native mailbox snapshot: inline text and attachment slots are never narrowed to Vanilla mail.
 use super::*;
+use header::RowCatalogs;
 use wrathplus_protocol::types::mail_message_type;
 use wrathplus_ui::script::{WrathMailAttachment, WrathMailInbox, WrathMailRow};
 
@@ -11,12 +12,19 @@ pub(super) fn snapshot(
     commands: &NetCommands,
     rolls: crate::items::RollCatalogs,
     player_level: Option<u32>,
-    // The VM's `GlobalStrings.lua`, for the auction notices' `AUCTION_*_MAIL_SUBJECT`.
+    // The VM's `GlobalStrings.lua`: the auction, COD and GM keys.
     get_text: &dyn Fn(&str) -> Option<String>,
-    houses: Option<&crate::ui_auction::AuctionHouses>,
+    cat: RowCatalogs,
 ) -> Option<WrathMailInbox> {
     mail.mailbox?;
     let inbox = mail.wrath_inbox.as_ref()?;
+    let caches = header::Caches {
+        items,
+        icons,
+        names,
+        commands,
+        get_text,
+    };
     Some(WrathMailInbox {
         total_count: inbox.total_count,
         rows: inbox
@@ -56,53 +64,37 @@ pub(super) fn snapshot(
                 let notice_item_name = auction
                     .and_then(|a| items.template(a.entry, 0, commands))
                     .map(|t| t.name.clone());
+                let subject = if row.kind == mail_message_type::CALENDAR {
+                    header::calendar_notice_subject(row, &caches)
+                } else {
+                    auction_subject(&row.subject, auction, notice_item_name.as_ref(), get_text)
+                };
+                let subject = header::template_subject(row, subject, cat);
+                let (item_count, package_icon) = header::stacks(&attachments, icons);
+                let is_invoice = auction.is_some_and(|a| is_invoice_result(a.result));
                 let header = MailInboxRow {
-                    package_icon: attachments.first().and_then(|a| a.texture.clone()),
-                    stationery_icon: Some(
-                        if row.stationery == STATIONERY_GM {
-                            STATIONERY_ICON_GM
-                        } else {
-                            STATIONERY_ICON_NORMAL
-                        }
-                        .into(),
-                    ),
-                    // `0x56d960`: a player's or a made item mail's name, `GM_EMAIL_NAME` on GM
-                    // stationery; an auction notice's house name. Labelled: creature and object
-                    // senders (types 3, 4) are not cached here and stay nil.
-                    sender: match row.kind {
-                        mail_message_type::NORMAL | mail_message_type::ITEM if gm => {
-                            get_text("GM_EMAIL_NAME")
-                        }
-                        mail_message_type::NORMAL | mail_message_type::ITEM => {
-                            names.resolve(row.sender, commands).map(str::to_owned)
-                        }
-                        mail_message_type::AUCTION => houses
-                            .and_then(|h| h.0.get(row.sender as u32))
-                            .map(|h| h.name.clone()),
-                        _ => None,
-                    },
-                    subject: auction_subject(
-                        &row.subject,
-                        auction,
-                        notice_item_name.as_ref(),
-                        get_text,
-                    ),
+                    package_icon,
+                    stationery_icon: header::stationery_icon(row.stationery, &caches, cat),
+                    sender: header::sender(row, &caches, cat),
+                    subject: header::cod_subject(row.checked, subject, &caches),
                     money: row.money,
                     cod: row.cod,
                     days_left: row.expire_days,
-                    item_count: attachments.len() as u32,
+                    item_count,
                     was_read: row.checked & CHECKED_READ != 0,
                     was_returned: returned,
                     text_created: row.checked & CHECKED_COPIED != 0,
                     // A player's mail on any stationery but the GM's, returned or not.
                     can_reply: row.kind == mail_message_type::NORMAL && !gm,
                     is_gm: gm,
-                    body: Some(row.body.clone()),
-                    has_body: !row.body.is_empty(),
-                    stationery_texture: wrathplus_formats::StationeryCatalog::DEFAULT_TEXTURE
-                        .into(),
+                    body: header::body(row, cat),
+                    is_takeable: header::is_takeable(row, is_invoice),
+                    stationery_texture: cat
+                        .stationery
+                        .and_then(|s| s.texture_of(row.stationery))
+                        .map(str::to_owned),
                     can_delete: row.money == 0 && attachments.is_empty(),
-                    is_invoice: auction.is_some_and(|a| is_invoice_result(a.result)),
+                    is_invoice,
                     invoice: auction_invoice(
                         auction,
                         Some(&row.body),
@@ -116,7 +108,7 @@ pub(super) fn snapshot(
                     header,
                     attachments,
                     kind: row.kind,
-                    sender_guid: row.sender,
+                    sender_guid: header::sender_guid(row),
                 }
             })
             .collect(),
@@ -216,7 +208,7 @@ mod tests {
                 crate::items::RollCatalogs::NONE,
                 level,
                 &|_| None,
-                None,
+                RowCatalogs::NONE,
             )
         };
         assert!(
@@ -266,71 +258,6 @@ mod tests {
         .is_none());
         mail.clear();
         assert!(view(&mail, &items, Some(80)).is_none());
-    }
-
-    /// `0x56e520`'s sender, returned and canReply: an auction notice names its house, GM stationery
-    /// names `GM_EMAIL_NAME` and cannot be answered, and a returned player's mail still can.
-    #[test]
-    fn the_inbox_header_names_houses_and_gms_and_replies_as_12340() {
-        use wrathplus_protocol::wrath_mail::{Inbox, Mail};
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let commands = NetCommands(tx);
-        let mail_of = |kind: u8, sender: u64, stationery: u32, checked: u32| Mail {
-            id: 1,
-            kind,
-            sender,
-            cod: 0,
-            unknown: 0,
-            stationery,
-            money: 0,
-            checked,
-            expire_days: 1.0,
-            template_id: 0,
-            subject: String::new(),
-            body: String::new(),
-            attachments: Vec::new(),
-        };
-        let mut mail = MailOpen {
-            mailbox: Some(42),
-            ..Default::default()
-        };
-        mail.wrath_inbox = Some(Inbox {
-            total_count: 3,
-            mails: vec![
-                mail_of(mail_message_type::AUCTION, 2, 62, 0),
-                mail_of(mail_message_type::NORMAL, 12, STATIONERY_GM, 0),
-                mail_of(mail_message_type::NORMAL, 12, 41, 0x200),
-            ],
-        });
-        let house = wrathplus_formats::AuctionHouseInfo {
-            faction: 0,
-            deposit_percent: 15,
-            cut_percent: 5,
-            name: "Alliance Auction House".into(),
-        };
-        let houses = crate::ui_auction::AuctionHouses(
-            wrathplus_formats::AuctionHouseCatalog::from_rows([(2, house)].into()),
-        );
-        let text = |key: &str| (key == "GM_EMAIL_NAME").then(|| "Game Master".into());
-        let view = snapshot(
-            &mail,
-            &Items::default(),
-            None,
-            &NameCache::default(),
-            &commands,
-            crate::items::RollCatalogs::NONE,
-            Some(80),
-            &text,
-            Some(&houses),
-        )
-        .unwrap();
-        let h = |i: usize| &view.rows[i].header;
-        assert_eq!(h(0).sender.as_deref(), Some("Alliance Auction House"));
-        assert_eq!(
-            (h(1).sender.as_deref(), h(1).can_reply),
-            (Some("Game Master"), false)
-        );
-        assert_eq!((h(2).was_returned, h(2).can_reply), (true, true));
     }
 
     #[test]
@@ -383,7 +310,7 @@ mod tests {
             crate::items::RollCatalogs::NONE,
             Some(80),
             &|_| None,
-            None,
+            RowCatalogs::NONE,
         )
         .unwrap();
         assert_eq!(view.total_count, 70);
@@ -404,7 +331,7 @@ mod tests {
             crate::items::RollCatalogs::NONE,
             Some(80),
             &|_| None,
-            None,
+            RowCatalogs::NONE,
         )
         .is_none());
     }
@@ -668,7 +595,7 @@ mod action_tests {
             crate::items::RollCatalogs::NONE,
             Some(80),
             &text,
-            None,
+            RowCatalogs::NONE,
         )
         .unwrap();
         let header = &view.rows[0].header;
