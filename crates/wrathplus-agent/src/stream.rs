@@ -219,7 +219,7 @@ pub(crate) fn encode(raw: &Raw, scale: f32, quality: u8) -> Result<Vec<u8>, Stri
         if halve {
             let top = &raw.data[2 * y * raw.stride..][..width * 4];
             let bottom = &raw.data[(2 * y + 1) * raw.stride..][..width * 4];
-            for (x, o) in out.chunks_exact_mut(3).enumerate() {
+            for (x, o) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 for (c, at) in [r, 1, b].into_iter().enumerate() {
                     let i = 8 * x + at;
                     let sum = u16::from(top[i])
@@ -231,7 +231,12 @@ pub(crate) fn encode(raw: &Raw, scale: f32, quality: u8) -> Result<Vec<u8>, Stri
             }
         } else {
             let row = &raw.data[y * raw.stride..][..width * 4];
-            for (px, o) in row.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
+            for (px, o) in row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<3>().0)
+            {
                 o.copy_from_slice(&[px[r], px[1], px[b]]);
             }
         }

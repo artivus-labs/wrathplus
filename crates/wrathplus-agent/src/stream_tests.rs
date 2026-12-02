@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read};
 fn raw(width: u32, height: u32, stride: usize, px: [u8; 4], bgra: bool) -> Raw {
     let mut data = vec![0u8; stride * height as usize];
     for row in data.chunks_mut(stride) {
-        for p in row[..width as usize * 4].chunks_exact_mut(4) {
+        for p in row[..width as usize * 4].as_chunks_mut::<4>().0 {
             p.copy_from_slice(&px);
         }
     }
