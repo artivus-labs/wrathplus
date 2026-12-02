@@ -1,4 +1,4 @@
-import { createEffect, createSignal, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
 import { boundaryOf, type FrameMeta, partsOf } from "../../server/mjpeg";
 import { api } from "../lib/api";
 import type { AgentSummary, Recordings } from "../lib/types";
@@ -80,7 +80,9 @@ export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: nu
     await Promise.all([loop(), loop(), loop()]);
   }
 
-  createEffect(on([() => p.a.id, scale, polling], () => {
+  // The agent is a new object every refresh: only a new id restarts the stream.
+  const id = createMemo(() => p.a.id);
+  createEffect(on([id, scale, polling], () => {
     const abort = new AbortController();
     times = [];
     void (polling() ? poll(abort.signal) : stream(abort.signal));

@@ -79,7 +79,8 @@ A value the harness has not measured shows as "–" and counts as nothing in the
     `GET …/recordings/:name[?download=1]` (byte ranges), `DELETE …/recordings/:name`. The stream
     goes into ffmpeg (`WRATHPLUS_FFMPEG`, else the PATH or Homebrew's) as H.264 MP4, yuv420p,
     faststart, at a constant 30 fps laid out from the frames' own times (a stall repeats the last
-    frame). Clips are `recordings/<agent>/<UTC time>.mp4` in the state home; one recording per
+    frame; a client without `/stream` is recorded from polled screenshots, about 9 a second).
+    Clips are `recordings/<agent>/<UTC time>.mp4` in the state home; one recording per
     agent, at most `WRATHPLUS_RECORD_MAX_SECONDS` (default 600) each, none started with under
     1 GiB free. Stopping the server finishes the clips running. From a terminal:
     `bun run agent record <agent> [--seconds 30] [--out clip.mp4] [--scale 1]`.
