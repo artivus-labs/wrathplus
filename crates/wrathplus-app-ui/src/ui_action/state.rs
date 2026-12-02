@@ -97,7 +97,8 @@ pub(super) fn feed_action_state(
     selection: Res<Selection>,
     // One param for the guid index and the item store, for the same ceiling.
     objects: crate::net::Objects,
-    units: Query<(&ObjectStore, &Transform), Without<SelfPlayer>>,
+    // The player too: the range evaluator looks its target up with no test for the caster (`0x809610`).
+    units: Query<(&ObjectStore, &Transform)>,
     factions: Option<Res<crate::app_core::state::Factions>>,
     reputations: Res<crate::net::Reputations>,
     items: Res<Items>,
