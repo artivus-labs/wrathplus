@@ -135,6 +135,53 @@ fn a_cast_starts_for_every_token_then_succeeds_and_stops() {
         ]
     );
     assert!(app.world().resource::<UnitCasts>().casts.is_empty());
+
+    // `0x80b556`: SENT once, as "player", the target the block's object by name (`0x74d750`).
+    let mut names = crate::names::NameCache::default();
+    names.insert_player(MOB, "Hogger".into(), None);
+    app.insert_resource(names);
+    let sent = |target| CastEdge::Sent {
+        spell_id: FIREBALL,
+        target,
+    };
+    edges(&mut app, [sent(None), sent(Some(MOB)), sent(Some(0x99))]);
+    assert_eq!(
+        seen(&app),
+        [
+            "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,",
+            "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,Hogger",
+            "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,UKNOWNOBJECT",
+        ]
+    );
+    app.update();
+    assert!(seen(&app).is_empty(), "an unchanged frame fires nothing");
+
+    // The block's object guid (`0x9ab8d2`, mask `0x18a02`); a dest, or another command, is none.
+    use crate::net::ClientCommand as C;
+    use wrathplus_protocol::types::UseItemTarget;
+    let mut queued = CastEdges::default();
+    for cmd in [
+        C::CastSpellGameObject {
+            spell_id: FIREBALL,
+            go_guid: 5,
+        },
+        C::CastSpellAtDest {
+            spell_id: FIREBALL,
+            dest: [0.0; 3],
+        },
+        C::UseItem {
+            bag_index: 255,
+            slot: 24,
+            spell_id: FIREBALL,
+            item_guid: 7,
+            glyph_index: 0,
+            target: UseItemTarget::Unit(MOB),
+        },
+        C::CancelCast { spell_id: FIREBALL },
+    ] {
+        queued.sent(&cmd);
+    }
+    assert_eq!(queued.0, [sent(Some(5)), sent(None), sent(Some(MOB))]);
 }
 
 /// The reason ladder; a result that is not the displayed cast fires no STOP; a hidden spell shows

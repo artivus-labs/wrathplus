@@ -357,6 +357,7 @@ fn drain_duel(
     self_q: Query<&Guid, With<SelfPlayer>>,
     names: Res<NameCache>,
     commands: Res<NetCommands>,
+    mut sent: Option<ResMut<crate::spell::CastEdges>>,
 ) {
     let Some(mut script) = script else {
         return;
@@ -390,14 +391,18 @@ fn drain_duel(
                     "player" => self_guid,
                     _ => None,
                 };
-                challenge(guid, self_guid, &index, &spells, &actions, &commands);
+                challenge(
+                    guid, self_guid, &index, &spells, &actions, &commands, &mut sent,
+                );
             }
             DuelRequest::StartByName(name) => {
                 // `/duel <name>`: `StartDuel` (`0x4d4c40`) matches the name through `0x493aa0`
                 // with typemask `0x10` (`0x4d4c66`), players only; here, the streamed guid index
                 // named through the cache.
                 let guid = streamed_player_named(&name, &index, &names);
-                challenge(guid, self_guid, &index, &spells, &actions, &commands);
+                challenge(
+                    guid, self_guid, &index, &spells, &actions, &commands, &mut sent,
+                );
             }
         }
     }
@@ -427,6 +432,7 @@ fn challenge(
     spells: &Option<Res<Spells>>,
     actions: &crate::app_core::state::PlayerActions,
     commands: &NetCommands,
+    sent: &mut Option<ResMut<crate::spell::CastEdges>>,
 ) {
     let Some(guid) = guid.filter(|g| *g != 0 && Some(*g) != own) else {
         return;
@@ -437,10 +443,12 @@ fn challenge(
     let Some(spell_id) = duel_spell(spells, actions) else {
         return;
     };
-    let _ = commands.0.send(ClientCommand::CastSpell {
+    let cmd = ClientCommand::CastSpell {
         spell_id,
         target: Some(guid),
-    });
+    };
+    sent.iter_mut().for_each(|e| e.sent(&cmd));
+    let _ = commands.0.send(cmd);
 }
 
 /// The learned spell whose `Effect[0]` is [`SPELL_EFFECT_DUEL`], the reference's `[0xb71130]`.

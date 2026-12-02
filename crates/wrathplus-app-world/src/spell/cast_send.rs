@@ -77,6 +77,8 @@ pub struct CastLadder<'w, 's> {
     pub(crate) trade_skill_opens: ResMut<'w, crate::app_core::interaction::TradeSkillOpens>,
     pub ground: ResMut<'w, super::targeting::SpellTargeting>,
     pub(crate) held_for_pick: ResMut<'w, HeldForPick>,
+    /// `UNIT_SPELLCAST_SENT`'s queue; `Option` for harnesses without the unit-cast feed.
+    pub(crate) sent: Option<ResMut<'w, super::CastEdges>>,
 }
 
 /// What a targeting-cursor click bound: what `BindLocation 0x6e60f0` or `BindTarget 0x6e5b40`
@@ -190,6 +192,7 @@ impl CastLadder<'_, '_> {
                 },
             },
         };
+        self.sent.iter_mut().for_each(|e| e.sent(&cmd));
         let _ = self.commands.0.send(cmd);
         let now = Instant::now();
         if let CastCommit::Item { item_guid, .. } = commit {
@@ -282,6 +285,7 @@ impl CastLadder<'_, '_> {
             &mut self.ground,
             &mut self.held_for_pick,
             self.book.as_deref(),
+            self.sent.as_deref_mut(),
             continuation,
         );
     }
@@ -340,6 +344,7 @@ fn send_spell_cast(
     ground: &mut super::targeting::SpellTargeting,
     held_for_pick: &mut HeldForPick,
     book: Option<&crate::app_core::state::PlayerActions>,
+    sent: Option<&mut super::CastEdges>,
     continuation: bool,
 ) {
     let now = Instant::now();
@@ -733,7 +738,7 @@ fn send_spell_cast(
         }
     }
     // `SendCast 0x6e54f0`: one targets block, two opcodes.
-    let _ = commands.0.send(match commit {
+    let cmd = match commit {
         // A pet's spell reaches the wire only through its cursor commit.
         CastCommit::Pet { .. } => return,
         CastCommit::Spell => match (explicit_object, item_target) {
@@ -765,7 +770,9 @@ fn send_spell_cast(
                 (None, None, None) => UseItemTarget::SelfImplicit,
             },
         },
-    });
+    };
+    sent.into_iter().for_each(|e| e.sent(&cmd));
+    let _ = commands.0.send(cmd);
     // One in-flight id for every commit (`0xceca88`, written at `0x6e5026`): every class is
     // recorded, so the `modalNextSpell` test (`0x6e7408`) can match a ranged shot; only
     // `normal_cast` and the item arm guard. The item arm's deadline is shorter because vmangos
@@ -888,6 +895,7 @@ mod tests {
         world.init_resource::<crate::app_core::interaction::TradeSkillOpens>();
         world.init_resource::<crate::spell::SpellTargeting>();
         world.init_resource::<crate::spell::HeldForPick>();
+        world.init_resource::<crate::spell::CastEdges>();
         // A bare World has no message storage until it is asked for.
         world.init_resource::<Messages<crate::creature_anim::SheathRequest>>();
         world.init_resource::<Messages<crate::player::StandStateRequest>>();
@@ -1534,6 +1542,8 @@ mod tests {
                 ..
             })
         ));
+        let sent = world.resource::<crate::spell::CastEdges>().0.len();
+        assert_eq!(sent, 3, "`0x80b556`: one SENT per send, an item use's too");
     }
 
     /// The power gate (`0x60962c`): an unaffordable spell refuses NO_POWER locally; an item press
@@ -1717,6 +1727,13 @@ mod tests {
                 ..
             })
         ));
+        let pet = CastCommit::Pet { caster: 9 };
+        commit(&mut world, pet, TargetedBind::Object(GO));
+        let sent = world.resource::<crate::spell::CastEdges>().0.len();
+        assert_eq!(
+            sent, 6,
+            "one SENT per player commit, none for a pet's (`0x80b514`)"
+        );
     }
 }
 
