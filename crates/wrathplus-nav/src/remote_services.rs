@@ -1,8 +1,27 @@
 //! Where services are, asked of the realm (`mod-agent-nav`'s `AgentNavServices.h` states the
 //! format): the request line, and the realm's answer one place a line.
 
-/// The kinds a request may name.
-pub const KINDS: [&str; 13] = [
+/// The kinds a request may name: the services, and `hunt` (hunting spots for the asker's level,
+/// `AgentNavHunt.h`), which a realm without it refuses: it is only asked for by name.
+pub const KINDS: [&str; 14] = [
+    "vendor",
+    "repair",
+    "trainer",
+    "flightmaster",
+    "innkeeper",
+    "banker",
+    "questgiver-hub",
+    "trainer_cooking",
+    "trainer_first_aid",
+    "trainer_profession",
+    "auctioneer",
+    "mailbox",
+    "portal",
+    "hunt",
+];
+
+/// The kinds an empty request means: every service, not `hunt`.
+pub const SERVICES: [&str; 13] = [
     "vendor",
     "repair",
     "trainer",
@@ -18,8 +37,8 @@ pub const KINDS: [&str; 13] = [
     "portal",
 ];
 
-/// A services request: `kinds` (from [`KINDS`]; empty: all of them) within `radius` yards (none:
-/// the realm's own limit). `Err` names an unknown kind.
+/// A services request: `kinds` (from [`KINDS`]; empty: the [`SERVICES`]) within `radius` yards
+/// (none: the realm's own limit). `Err` names an unknown kind.
 pub fn request(id: u16, kinds: &[String], radius: Option<u32>) -> Result<String, String> {
     if let Some(unknown) = kinds.iter().find(|k| !KINDS.contains(&k.as_str())) {
         return Err(format!(
@@ -28,7 +47,7 @@ pub fn request(id: u16, kinds: &[String], radius: Option<u32>) -> Result<String,
         ));
     }
     let list = if kinds.is_empty() {
-        KINDS.join(",")
+        SERVICES.join(",")
     } else {
         kinds.join(",")
     };
@@ -62,6 +81,9 @@ pub struct Place {
     pub house: Option<String>,
     /// A portal's volume, destination and requirement; `None` for any other kind.
     pub portal: Option<Portal>,
+    /// A hunting spot's mobs' levels, lowest and highest (`members` is how many there are, `entry`
+    /// the most common creature, `name` their names); `None` for any other kind.
+    pub level: Option<(u32, u32)>,
 }
 
 /// A portal (`AgentNavPortals.h`): an area trigger that teleports, used by walking into its
@@ -222,16 +244,21 @@ pub(super) fn decode(payload: &str) -> Option<Line> {
         word @ ("alliance" | "horde" | "neutral") => Some(word.to_string()),
         _ => return None,
     };
-    let portal = portal(
-        kind,
-        [
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-        ],
-    )
-    .ok()?;
+    let four = [
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    ];
+    // A hunting spot fills only the level: its mobs', "<min>-<max>" or "<n>".
+    let (portal, level) = match (kind, four) {
+        ("hunt", ["-", "-", level, "-"]) => match levels(level)? {
+            (Some(low), high) => (None, Some((low, high.unwrap_or(low)))),
+            (None, _) => return None,
+        },
+        ("hunt", _) => return None,
+        _ => (portal(kind, four).ok()?, None),
+    };
     let name = fields.next().unwrap_or("").trim().to_string();
     Some(Line {
         id,
@@ -247,6 +274,7 @@ pub(super) fn decode(payload: &str) -> Option<Line> {
             event,
             house,
             portal,
+            level,
         }),
     })
 }
@@ -279,3 +307,7 @@ impl Collect {
 #[cfg(test)]
 #[path = "remote_services_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "remote_hunt_tests.rs"]
+mod hunt_tests;

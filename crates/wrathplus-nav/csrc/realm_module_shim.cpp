@@ -5,6 +5,7 @@
 // the linker leaves it out of the game.
 #include "AgentNavProtocol.h"
 #include "AgentNavRoute.h"
+#include "AgentNavHunt.h"
 #include "AgentNavServices.h"
 
 #include <cstdio>
@@ -310,7 +311,7 @@ void Marks(std::vector<std::string_view>& w, AgentNav::Spawn& s)
 }
 
 // Takes the query's "+word=n" words out of `w`: "+team=" (TeamId), "+dungeon=", "+raid=" (the
-// asker's difficulties).
+// asker's difficulties), "+level=" (the asker's level).
 void QueryMarks(std::vector<std::string_view>& w, AgentNav::ServiceQuery& q)
 {
     for (auto at = w.begin(); at != w.end();)
@@ -331,8 +332,32 @@ void QueryMarks(std::vector<std::string_view>& w, AgentNav::ServiceQuery& q)
             q.dungeonDifficulty = value;
         else if (key == "raid")
             q.raidDifficulty = value;
+        else if (key == "level")
+            q.level = value;
         at = w.erase(at);
     }
+}
+
+// A query: "kinds map phase x y radius class cap faction our friendly hostile [enemy...]", with an
+// "@e,e,..." word of active events and "+word=n" marks (QueryMarks) anywhere.
+AgentNav::ServiceQuery Query(const char* query)
+{
+    std::vector<std::string_view> w = Words(query);
+    AgentNav::ServiceQuery q;
+    QueryMarks(w, q);
+    for (long const e : Events(w))
+        q.activeEvents.push_back(static_cast<std::uint16_t>(e));
+    std::sort(q.activeEvents.begin(), q.activeEvents.end());
+    q.kinds = AgentNav::ParseKinds(w[0]);
+    q.map = U(w[1]);
+    q.phaseMask = U(w[2]);
+    q.x = F(w[3]);
+    q.y = F(w[4]);
+    q.radius = F(w[5]);
+    q.playerClass = static_cast<std::uint8_t>(U(w[6]));
+    q.cap = U(w[7]);
+    q.faction = FactionFrom(w, 8);
+    return q;
 }
 }
 
@@ -388,23 +413,44 @@ int realm_services(const char* spawns, const char* query, char* out, int out_len
                 c = ' ';
         table.push_back(s);
     }
-    std::vector<std::string_view> w = Words(query);
-    AgentNav::ServiceQuery q;
-    QueryMarks(w, q);
-    for (long const e : Events(w))
-        q.activeEvents.push_back(static_cast<std::uint16_t>(e));
-    std::sort(q.activeEvents.begin(), q.activeEvents.end());
-    q.kinds = AgentNav::ParseKinds(w[0]);
-    q.map = U(w[1]);
-    q.phaseMask = U(w[2]);
-    q.x = F(w[3]);
-    q.y = F(w[4]);
-    q.radius = F(w[5]);
-    q.playerClass = static_cast<std::uint8_t>(U(w[6]));
-    q.cap = U(w[7]);
-    q.faction = FactionFrom(w, 8);
+    AgentNav::ServiceQuery const q = Query(query);
     std::string joined;
     for (std::string const& line : AgentNav::ServiceReply(9, AgentNav::SelectServices(table, q), AgentNav::kMaxPayload))
+        joined += (joined.empty() ? "" : "\n") + line;
+    return Put(joined, out, out_len);
+}
+
+// The module's hunting spots (AgentNavHunt.h) for a fixture of huntable spawns and a query, as
+// reply lines, after the other kinds' places (as the module answers). mobs: one per line, "entry
+// map phase x y z minLevel maxLevel faction our friendly hostile [enemy...] name" (the name one
+// word, underscores for spaces); query: as realm_services', its level a "+level=" mark.
+int realm_hunts(const char* mobs, const char* query, char* out, int out_len)
+{
+    AgentNav::HuntTable table;
+    std::string_view rest(mobs);
+    while (!rest.empty())
+    {
+        std::size_t const end = rest.find('\n');
+        std::string_view const line = rest.substr(0, end);
+        rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
+        if (line.empty())
+            continue;
+        std::vector<std::string_view> const w = Words(line);
+        AgentNav::MobKind kind;
+        kind.minLevel = static_cast<std::uint8_t>(U(w[6]));
+        kind.maxLevel = static_cast<std::uint8_t>(U(w[7]));
+        kind.faction = FactionFrom({w.begin() + 8, w.end() - 1}, 0);
+        kind.name = std::string(w.back());
+        for (char& c : kind.name)
+            if (c == '_')
+                c = ' ';
+        table.Add(U(w[1]), AgentNav::Mob{U(w[0]), U(w[2]), F(w[3]), F(w[4]), F(w[5])}, kind);
+    }
+    AgentNav::ServiceQuery const q = Query(query);
+    std::vector<AgentNav::Spawn> centres;
+    std::string joined;
+    for (std::string const& line :
+        AgentNav::ServiceReply(9, AgentNav::SelectHunts(table, q, centres), AgentNav::kMaxPayload))
         joined += (joined.empty() ? "" : "\n") + line;
     return Put(joined, out, out_len);
 }

@@ -10,7 +10,8 @@
 //                                  questgiver-hub, trainer_cooking, trainer_first_aid,
 //                                  trainer_profession (any profession trainer), auctioneer,
 //                                  mailbox, portal (a teleporting area trigger,
-//                                  AgentNavPortals.h); radius in yards (default and most:
+//                                  AgentNavPortals.h), hunt (a hunting spot for the asker's
+//                                  level, AgentNavHunt.h); radius in yards (default and most:
 //                                  AgentNav.ServiceRadius); the nearest two of the asker's
 //                                  class trainers, Cooking and First Aid trainers (those asked
 //                                  for) are told however far, on its map (SelectServices)
@@ -18,10 +19,11 @@
 //     <level> <needs> <name>
 //                                  the i-th of n places, nearest first; entry: the creature's
 //                                  template entry, a mailbox's gameobject entry, a portal's area
-//                                  trigger id; area, to, level, needs: a portal's volume, where it
-//                                  leads and what it asks (AgentNavPortals.h), "-" each for any
-//                                  other kind; members: the quest givers in a hub (1 for anything
-//                                  else); profession: the skill a profession trainer teaches,
+//                                  trigger id, a hunting spot's most common creature entry; area,
+//                                  to, level, needs: a portal's volume, where it leads and what it
+//                                  asks (AgentNavPortals.h), "-" each for any other kind but hunt,
+//                                  whose level is its mobs' ("22-24"); members: the quest givers in
+//                                  a hub, the mobs at a hunting spot (1 for anything else); profession: the skill a profession trainer teaches,
 //                                  spaces as underscores ("First_Aid"), "-" for anything else;
 //                                  event: "-" for a standing spawn, "on" or
 //                                  "off" for one a game event spawns (game_event_creature,
@@ -145,6 +147,7 @@ enum Kind : std::uint16_t
     KindAuctioneer = 1 << 10,
     KindMailbox = 1 << 11,
     KindPortal = 1 << 12,
+    KindHunt = 1 << 13,
 };
 
 struct KindName
@@ -153,7 +156,7 @@ struct KindName
     std::string_view name;
 };
 
-constexpr std::array<KindName, 13> kKindNames{{
+constexpr std::array<KindName, 14> kKindNames{{
     {KindVendor, "vendor"},
     {KindRepair, "repair"},
     {KindTrainer, "trainer"},
@@ -167,6 +170,7 @@ constexpr std::array<KindName, 13> kKindNames{{
     {KindAuctioneer, "auctioneer"},
     {KindMailbox, "mailbox"},
     {KindPortal, "portal"},
+    {KindHunt, "hunt"},
 }};
 
 // A comma list of kind names as a mask; 0 for an empty list or an unknown name.
@@ -297,6 +301,8 @@ struct ServiceQuery
     std::uint8_t team = kTeamNeutral;
     std::uint8_t dungeonDifficulty = 0;
     std::uint8_t raidDifficulty = 0;
+    // The asker's level: which mobs a hunting spot counts (AgentNavHunt.h).
+    std::uint8_t level = 1;
 };
 
 struct Place

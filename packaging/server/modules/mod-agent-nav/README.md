@@ -74,8 +74,8 @@ has seen.
 
 | Line | Meaning |
 | --- | --- |
-| `S <id> <kinds> [radius]` | Kinds, a comma list: `vendor`, `repair`, `trainer` (the asker's own class trainer), `flightmaster`, `innkeeper`, `banker`, `questgiver-hub`, `trainer_cooking`, `trainer_first_aid`, `trainer_profession` (any profession trainer), `auctioneer`, `mailbox`, `portal` (an area trigger that teleports). Radius in yards; none (and at most) `AgentNav.ServiceRadius`. |
-| `s <id> <i> <n> <kind> <entry> <x> <y> <z> <members> <profession> <event> <house> <area> <to> <level> <needs> <name>` | The `i`-th of `n` places, nearest first. `entry`: the creature's template entry, a mailbox's gameobject entry, a portal's area trigger id. `area`, `to`, `level`, `needs`: a portal's (below), `-` each otherwise. `members`: the quest givers in a hub (1 otherwise). `profession`: the skill a profession trainer teaches, spaces as underscores (`First_Aid`), `-` otherwise. `event`: `-` for a standing spawn; `on` or `off` for one a game event spawns, whether it is out as the events stand when the question is asked. `house`: the auction house an auctioneer serves, `alliance`, `horde` or `neutral`; `-` otherwise. The name is the rest of the line (a portal's: its destination map's). |
+| `S <id> <kinds> [radius]` | Kinds, a comma list: `vendor`, `repair`, `trainer` (the asker's own class trainer), `flightmaster`, `innkeeper`, `banker`, `questgiver-hub`, `trainer_cooking`, `trainer_first_aid`, `trainer_profession` (any profession trainer), `auctioneer`, `mailbox`, `portal` (an area trigger that teleports), `hunt` (a hunting spot for the asker's level, below; a realm without it refuses the whole line, so clients ask for it on its own). Radius in yards; none (and at most) `AgentNav.ServiceRadius`. |
+| `s <id> <i> <n> <kind> <entry> <x> <y> <z> <members> <profession> <event> <house> <area> <to> <level> <needs> <name>` | The `i`-th of `n` places, nearest first. `entry`: the creature's template entry, a mailbox's gameobject entry, a portal's area trigger id. `area`, `to`, `level`, `needs`: a portal's (below), `-` each otherwise, but a hunting spot's `level` (its mobs', `22-24` or `23`). `members`: the quest givers in a hub, the mobs at a hunting spot (1 otherwise). `profession`: the skill a profession trainer teaches, spaces as underscores (`First_Aid`), `-` otherwise. `event`: `-` for a standing spawn; `on` or `off` for one a game event spawns, whether it is out as the events stand when the question is asked. `house`: the auction house an auctioneer serves, `alliance`, `horde` or `neutral`; `-` otherwise. The name is the rest of the line (a portal's: its destination map's). |
 | `s <id> 0 0` | Nothing of those kinds within the radius. |
 
 How places are chosen (`src/AgentNavServices.h`, tested against a fixture by the client's tests):
@@ -129,6 +129,20 @@ How places are chosen (`src/AgentNavServices.h`, tested against a fixture by the
   their events has them out now (a positive event while it is active, a negative one while it is
   not, as `GameEventMgr` spawns them), else `off`. Which spawns an event owns is read at startup;
   which events are active, at each question. Game-event pools are not looked at.
+
+- `hunt` (`src/AgentNavHunt.h`): where the mobs for the asker's level are. At startup, every
+  standing creature spawn (no game event's) whose template is normal (rank 0: no elite, rare or
+  boss), not a critter nor a non-combat pet, offers no NPC service, can be selected and attacked
+  by a player (no `UNIT_FLAG_NON_ATTACKABLE`, `NOT_ATTACKABLE_1`, `IMMUNE_TO_PC`,
+  `NOT_SELECTABLE`, not a trigger) and belongs to neither side (its faction template's ourMask has
+  no Alliance or Horde bit: no town guard is a hunting spot for anyone) goes in a table by map.
+  For a question, those on the asker's map and phase within the radius, whose template levels
+  reach into the asker's level - 2 to + 1 and that are not friendly to it either way
+  (`FactionTemplateEntry::IsFriendlyTo`), are counted in 80-yard squares; a square with 3 or more
+  is a spot: `entry` its most common creature, `x y z` the spawn nearest the square's mean,
+  `members` how many, `level` their templates' range, the name their names, most common first.
+  Nearest first, at most `AgentNav.MaxServices`; asked with other kinds, the spots follow their
+  places.
 
 The spawn table is read once at startup, on the world thread, from what ObjectMgr has already
 loaded (no database query, then or per request), and handed to the module's thread, which answers
