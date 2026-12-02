@@ -78,6 +78,10 @@ impl Plugin for UiPetPlugin {
     }
 }
 
+/// Our pet's `SMSG_PET_UPDATE_COMBO_POINTS`, counted: `0x5d34b0` fires `PET_BAR_UPDATE_USABLE`.
+#[derive(Resource, Default)]
+pub struct PetComboSignals(pub u32);
+
 /// The unit behind [`PetBar`]'s cached guid, plus our own guid for the ownership tests the
 /// reference makes before trusting the pet's fields (`0x5ff780`, `0x612e33`), and the usability
 /// predicate every pet-bar verb the reference guards asks of them ([`PetUnit::usable_pet`]).

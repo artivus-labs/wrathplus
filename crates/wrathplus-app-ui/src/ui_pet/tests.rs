@@ -762,6 +762,7 @@ fn a_cooldown_alone_is_pushed_with_no_event_from_the_bar_feed() {
             local f = CreateFrame("Frame")
             f:RegisterEvent("PET_BAR_UPDATE")
             f:RegisterEvent("PET_BAR_UPDATE_COOLDOWN")
+            f:RegisterEvent("PET_BAR_UPDATE_USABLE")
             f:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) table.insert(SEEN, event) end)
         "#,
         )
@@ -783,6 +784,12 @@ fn a_cooldown_alone_is_pushed_with_no_event_from_the_bar_feed() {
         "the bar arrives"
     );
     assert_eq!(seen(&mut app), Vec::<String>::new(), "nothing moved");
+    app.insert_resource(super::PetComboSignals(1));
+    assert_eq!(
+        seen(&mut app),
+        ["PET_BAR_UPDATE_USABLE"],
+        "our pet's combo points"
+    );
 
     app.world_mut()
         .resource_mut::<PetBar>()
