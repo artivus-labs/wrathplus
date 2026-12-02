@@ -125,6 +125,7 @@ pub(super) fn hyperlink_item_fields(link: &str) -> Option<(u32, u32, u32)> {
     let at = link.find("item:")? + 5;
     let tail = &link[at..];
     let end = tail.find("|h").unwrap_or(tail.len());
+    // Labelled: a negative (`ItemRandomSuffix`) roll, which `0x76f0d0` reads signed, reads 0 here.
     let fields: Vec<u32> = (tail[..end].split(':'))
         .map(|f| f.trim().parse().unwrap_or(0))
         .collect();

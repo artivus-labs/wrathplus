@@ -409,7 +409,8 @@ fn parse_item_arg(lua: &Lua, v: &Value) -> mlua::Result<ItemArg> {
         .split(':')
         .map(reference_atoi)
         .collect();
-    let field = |i: usize| u32::try_from(fields.get(i).copied().unwrap_or(0)).unwrap_or(0);
+    // `0x76f0d0` reads a field signed: the bits carry a negative suffix id into the link.
+    let field = |i: usize| fields.get(i).copied().unwrap_or(0) as u32;
     Ok(ItemArg::Id(
         fields.first().copied().unwrap_or(0),
         field(1),
@@ -805,12 +806,12 @@ mod get_item_info_tests {
 
         // An item string's enchant, suffix and unique fields carry into the link.
         let (name, link): (String, String) = s
-            .eval("local a,b = GetItemInfo(\"item:25:2564:0:0:0:0:7:3:80\") return a,b")
+            .eval("local a,b = GetItemInfo(\"item:25:2564:0:0:0:0:-7:3:80\") return a,b")
             .unwrap();
         assert_eq!(name, "Worn Shortsword");
         assert_eq!(
             link,
-            "|cffffffff|Hitem:25:2564:0:0:0:0:7:3:0|h[Worn Shortsword]|h|r"
+            "|cffffffff|Hitem:25:2564:0:0:0:0:-7:3:0|h[Worn Shortsword]|h|r"
         );
         // Short, inside a full hyperlink, or a cached name.
         for arg in [
