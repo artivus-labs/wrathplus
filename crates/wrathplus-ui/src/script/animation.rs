@@ -43,14 +43,16 @@ fn script_kind(t: &Table, name: &str) -> mlua::Result<Option<&'static str>> {
         .find(|k| k.eq_ignore_ascii_case(name)))
 }
 
+/// The object's name for an error line, `<unnamed>` without one (`0x9ea280`).
+fn owner(t: &Table) -> String {
+    let name = t.raw_get::<Option<String>>("_name").ok().flatten();
+    name.unwrap_or_else(|| "<unnamed>".to_string())
+}
+
 /// [`script_kind`], else the shared raise: `<name> doesn't have a "<script>" script`.
 fn required_script_kind(t: &Table, name: &str) -> mlua::Result<&'static str> {
     script_kind(t, name)?.ok_or_else(|| {
-        let owner = t
-            .raw_get::<Option<String>>("_name")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "<unnamed>".to_string());
+        let owner = owner(t);
         mlua::Error::RuntimeError(format!("{owner} doesn't have a \"{name}\" script"))
     })
 }
@@ -145,13 +147,24 @@ fn group(lua: &Lua, parent: Table, name: Option<String>) -> mlua::Result<Table> 
         "GetAnimations",
         lua.create_function(|_, t: Table| list(&t, "_animations"))?,
     )?;
+    // SetLooping(type) (`0x4a7130`): `lua_isstring` or the usage line (`0x9eda90`), then a
+    // case-insensitive lookup (`0x8152a0`, `_strnicmp`) in `0xa440a4`, else `0x9eda60`; the
+    // canonical name is stored, which GetLooping answers (`0x8152f0`).
     t.set(
         "SetLooping",
-        lua.create_function(|_, (t, v): (Table, String)| {
-            if !matches!(v.as_str(), "NONE" | "REPEAT" | "BOUNCE") {
-                return Err(mlua::Error::runtime("invalid looping type"));
-            }
-            t.raw_set("_looping", v)
+        lua.create_function(|lua, (t, v): (Table, Value)| {
+            let Some(v) = lua.coerce_string(v)?.map(|s| s.to_string_lossy()) else {
+                let usage = format!("Usage: {}:SetLooping(\"loopType\")", owner(&t));
+                return Err(mlua::Error::RuntimeError(usage));
+            };
+            let Some(kind) = ["NONE", "REPEAT", "BOUNCE"]
+                .into_iter()
+                .find(|k| k.eq_ignore_ascii_case(&v))
+            else {
+                let error = format!("{}:SetLooping(): Unknown loop type specified", owner(&t));
+                return Err(mlua::Error::RuntimeError(error));
+            };
+            t.raw_set("_looping", kind)
         })?,
     )?;
     t.set(
@@ -544,11 +557,14 @@ mod tests {
     #[test]
     fn alpha_bounce_pause_and_stop_restore_owner() {
         let mut s = UiScript::new().unwrap();
-        s.run(r#"f=CreateFrame('Frame','AnimationTest'); g=f:CreateAnimationGroup(); g:SetLooping('BOUNCE'); a=g:CreateAnimation('ALPHA'); a:SetChange(-0.7); a:SetDuration(1); a:Play()"#).unwrap();
+        s.run(r#"f=CreateFrame('Frame','AnimationTest'); g=f:CreateAnimationGroup(); g:SetLooping('bounce'); a=g:CreateAnimation('ALPHA'); a:SetChange(-0.7); a:SetDuration(1); a:Play()"#).unwrap();
         assert_eq!(
             s.eval::<String>("local h = f:CreateAnimationGroup() return a:GetObjectType()..h:CreateAnimation('Spin'):GetObjectType()..h:CreateAnimation(''):GetObjectType()").unwrap(),
             "AlphaAnimationAnimation"
         );
+        s.run(r#"assert(g:GetLooping() == 'BOUNCE')
+            assert(select(2, pcall(g.SetLooping, g, 'x')):find('<unnamed>:SetLooping(): Unknown loop type specified', 1, true))
+            assert(select(2, pcall(g.SetLooping, g)):find('Usage: <unnamed>:SetLooping("loopType")', 1, true))"#).unwrap();
         s.tick(0.5);
         assert!((s.eval::<f64>("return f:GetAlpha()").unwrap() - 165.0 / 255.0).abs() < 1e-9);
         s.run("a:Pause()").unwrap();
