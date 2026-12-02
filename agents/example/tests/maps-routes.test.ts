@@ -77,7 +77,7 @@ test("nearby units come through the server with the token added there; an old cl
   const body = await response.text();
   expect(body).not.toContain(TOKEN);
   expect(JSON.parse(body)).toEqual({
-    state: "ok", yards: 80, total: 1, truncated: false, error: null,
+    state: "ok", me: { map: 0, x: 1500, y: 0 }, yards: 80, total: 1, truncated: false, error: null,
     units: [{ guid: "0xF1", kind: "unit", name: "Invented Wolf", level: 5, x: 1510, y: 5, reaction: "hostile", dead: false, combat: false, quest: null, npc: [], critter: false }],
   });
   expect(((await (await fetch(`${base}/api/agents/AGENTOLD/nearby`)).json()) as { state: string }).state).toBe("unsupported");

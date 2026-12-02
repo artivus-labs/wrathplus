@@ -11,6 +11,7 @@
 
 import { createEffect, createSignal, type JSX, onCleanup, onMount } from "solid-js";
 import { type Box, clampView, fitTo, isDoubleTap, type LayerKey, layerDue, pinchView, type Screen, type Touch, type View, zoomAt } from "../lib/map/mapview";
+import { type ArtEntry, browserArt } from "../lib/map/artcache";
 import type { GroundLayer, GroundSource } from "../lib/map/atlas";
 
 /** What a parent can do to the view. */
@@ -22,18 +23,19 @@ export interface MapControl {
   zoomBy: (factor: number) => void;
 }
 
-interface Art { img: HTMLImageElement; ok: boolean; feathered?: HTMLCanvasElement }
-/** Images by URL, kept across maps (a few dozen at most: one per map with art). */
-const ART = new Map<string, Art>();
+/** Images by URL, shared by every map on the page (a few dozen at most: one per map with art);
+ *  each map is told when one it asked for lands or fails, and failures are retried (`artcache.ts`). */
+const ART = browserArt();
 
 /** The image with its edges faded out (8% of each side), so zone art blends into the continent's. */
-function feathered(a: Art): HTMLCanvasElement {
-  if (a.feathered) return a.feathered;
+function feathered(a: ArtEntry<HTMLImageElement>): HTMLCanvasElement {
+  if (a.derived) return a.derived as HTMLCanvasElement;
+  const img = a.image!;
   const c = document.createElement("canvas");
-  c.width = a.img.naturalWidth;
-  c.height = a.img.naturalHeight;
+  c.width = img.naturalWidth;
+  c.height = img.naturalHeight;
   const ctx = c.getContext("2d")!;
-  ctx.drawImage(a.img, 0, 0);
+  ctx.drawImage(img, 0, 0);
   ctx.globalCompositeOperation = "destination-in";
   for (const horizontal of [true, false]) {
     const len = horizontal ? c.width : c.height;
@@ -45,7 +47,7 @@ function feathered(a: Art): HTMLCanvasElement {
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, c.width, c.height);
   }
-  a.feathered = c;
+  a.derived = c;
   return c;
 }
 
@@ -120,19 +122,15 @@ export function MapCanvas(p: {
     return ctx;
   }
 
+  // Every image this map asked for tells it when it lands, fails or lands on a retry.
+  const wanted = new Set<string>();
+  const landed = () => setRev((r) => r + 1);
+  onCleanup(() => { for (const src of wanted) ART.release(src, landed); });
   function art(layer: GroundLayer): HTMLImageElement | HTMLCanvasElement | null {
-    let a = ART.get(layer.src);
-    if (!a) {
-      const img = new Image();
-      a = { img, ok: false };
-      ART.set(layer.src, a);
-      const entry = a;
-      img.onload = () => { entry.ok = true; setRev((r) => r + 1); };
-      img.onerror = () => setRev((r) => r + 1);
-      img.src = layer.src;
-    }
-    if (!a.ok) return null;
-    return layer.feather ? feathered(a) : a.img;
+    wanted.add(layer.src);
+    const a = ART.get(layer.src, landed);
+    if (a.state !== "ok") return null;
+    return layer.feather ? feathered(a) : a.image;
   }
 
   function draw() {

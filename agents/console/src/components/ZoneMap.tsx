@@ -14,7 +14,8 @@ import { useNavigate } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, untrack } from "solid-js";
 import { BADGE, classColor } from "../lib/format";
 import { artBox, continentOf, paintedArt, zoneOf } from "../lib/map/atlas";
-import { centreOn, type DrawnPose, fitTo, headingOnScreen, hitTest, nearbyNamesShown, posesMoved, project, type Screen, type View } from "../lib/map/mapview";
+import { centreOn, type DrawnPose, fitTo, headingOnScreen, hitTest, nearbyNamesShown, project, type Screen, type View } from "../lib/map/mapview";
+import { type MarksDrawn, marksDue, marksKey, NearbyFeed } from "../lib/map/nearbyfeed";
 import { TILE_PX, TILE_SIZE, worldToPixel } from "../lib/map/worldmap";
 import { api } from "../lib/api";
 import type { AgentSummary, NearbyAnswer, NearbyUnit } from "../lib/types";
@@ -57,20 +58,36 @@ export function ZoneMap(p: { a: AgentSummary }) {
 
   // The other agents, for those on the same map; and what the client sees around it.
   const [others, { refetch: refetchOthers }] = createResource(api.agents);
+  // `/nearby` belongs to the agent and the map it was asked on (`NearbyFeed`): a switch drops what
+  // is held, and an answer to a request from before the switch, or from somewhere else, is ignored.
+  const feed = new NearbyFeed();
   const [near, setNear] = createSignal<NearbyAnswer | null>(null);
-  let asking = false;
+  const [hoverUnit, setHoverUnit] = createSignal<NearbyUnit | null>(null);
+  const forget = () => { setNear(null); setHoverUnit(null); };
+  createEffect(() => {
+    const w = world();
+    if (feed.switchTo(w ? { agent: p.a.id, map: w.map } : null)) forget();
+  });
+  createEffect(() => { if (!live()) { feed.clear(); forget(); } });
+  createEffect(on(() => p.a.id, () => centre(), { defer: true }));
+  let inFlight: number | null = null;
   const ask = async () => {
-    if (asking || document.hidden || !live() || !world()) return;
-    asking = true;
+    const ticket = feed.begin();
+    if (!ticket || document.hidden || !live() || inFlight === ticket.generation) return;
+    inFlight = ticket.generation;
     try {
-      setNear(await api.nearby(p.a.id, YARDS));
+      const answer = await api.nearby(ticket.identity.agent, YARDS);
+      if (feed.land(ticket, answer, untrack(world))) {
+        setNear(answer);
+        setHoverUnit((h) => (h && answer.units.find((u) => u.guid === h.guid)) || null);
+      }
     } catch {
       // The console server did not answer; the next poll tries again.
     } finally {
-      asking = false;
+      if (inFlight === ticket.generation) inFlight = null;
     }
   };
-  void ask();
+  queueMicrotask(() => void ask());
   const timers = [setInterval(ask, NEARBY_MS), setInterval(() => refetchOthers(), OTHERS_MS)];
   onCleanup(() => timers.forEach(clearInterval));
 
@@ -78,11 +95,10 @@ export function ZoneMap(p: { a: AgentSummary }) {
   const mates = createMemo(() => (others.latest ?? []).filter((o) => o.id !== p.a.id && o.status?.world && o.status.world.map === world()?.map));
   const units = createMemo(() => (near()?.state === "ok" ? near()!.units : []).filter((u) => !(u.kind === "player" && agentNames().has(u.name ?? ""))));
 
-  const [hoverUnit, setHoverUnit] = createSignal<NearbyUnit | null>(null);
   const [marksRev, setMarksRev] = createSignal(0);
   const [ctl, setCtl] = createSignal<MapControl>();
-  // Redraw the marks only when something moved enough to show (WrathBench's `posesMoved`).
-  let lastPoses = new Map<string, DrawnPose>();
+  // Redraw the marks when a unit's look changed or a mark moved enough to show (`marksDue`).
+  let lastDrawn: MarksDrawn | null = null;
   const poses = (v: View) => {
     const m = new Map<string, DrawnPose>();
     const w = world();
@@ -90,9 +106,10 @@ export function ZoneMap(p: { a: AgentSummary }) {
     for (const u of units()) m.set(`${u.guid}:${unitClass(u)}`, { ...project(v, u.x, u.y), o: null });
     return m;
   };
+  const drawnFor = (v: View): MarksDrawn => ({ key: marksKey(units(), unitClass), poses: poses(v) });
   createEffect(on([units, world, ctl], () => {
     const c = ctl();
-    if (c && posesMoved(lastPoses, poses(untrack(c.view)))) setMarksRev((r) => r + 1);
+    if (c && marksDue(lastDrawn, drawnFor(untrack(c.view)))) setMarksRev((r) => r + 1);
   }));
   const centre = () => {
     const w = world(), c = ctl();
@@ -109,7 +126,7 @@ export function ZoneMap(p: { a: AgentSummary }) {
   }));
 
   function drawMarks(ctx: CanvasRenderingContext2D, v: View, s: Screen) {
-    lastPoses = poses(v);
+    lastDrawn = drawnFor(v);
     const shown = units().map((u) => ({ u, ...project(v, u.x, u.y) })).filter((d) => d.sx > -20 && d.sy > -20 && d.sx < s.w + 20 && d.sy < s.h + 20);
     const r = 3;
     for (const cls of ["critter", "friendly", "neutral", "player", "hostile"] as const) {

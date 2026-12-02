@@ -105,6 +105,9 @@ const NEARBY = {
 test("the client's /nearby becomes units and players; game objects and unplaced rows are left out", () => {
   const read = unitsFromClient(NEARBY)!;
   expect([read.yards, read.total, read.truncated]).toEqual([120, 4, false]);
+  // Where the client was when it looked, so the page can refuse an answer from another map.
+  expect(read.me).toEqual({ map: 0, x: 1, y: 2 });
+  expect(unitsFromClient({ ...NEARBY, me: null })!.me).toBeNull();
   expect(read.units).toEqual([
     { guid: "0xF1", kind: "unit", name: "Invented Wolf", level: 5, x: 10, y: 20, reaction: "hostile", dead: false, combat: true, quest: null, npc: [], critter: false },
     { guid: "0x01", kind: "player", name: "Testa", level: 7, x: 11, y: 21, reaction: "friendly", dead: true, combat: false, quest: null, npc: [], critter: false },

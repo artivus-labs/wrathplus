@@ -32,13 +32,15 @@ runs.
   by lineage (a rule and its revisions): its why, when it was first set, its revisions and keeps
   (the last reasons, its drop-if), what it has cost since (or while it stood), and the line the
   agent itself reads at each review; revised and dropped rules are struck through with why.
-- **Maps** (beside the list, and on an agent's Overview): every agent placed from its client's
+- **Maps** (beside the list, and on an agent's Overview): each agent placed from its client's
   `/status.world` on the world map art your own install provides. On the landing: continent tabs
   with counts, markers in their state's colour; markers closer than 30 px join a ring showing their
   state mix and count, and clicking one zooms in and filters the list to its agents (the chip in
-  the toolbar clears it); past 5x zones with agents get their own art; hovering a row or card
+  the toolbar clears it); the blood elf and draenei starting lands (map 530, off Outland's art) and
+  instances are listed as not on a map there, though their zone map shows them; past 5x zones with agents get their own art; hovering a row or card
   lights its marker and the other way round. On an agent's page: its zone, the agent with its
-  facing, what its client sees around it (`/nearby`: players, friendly, neutral and hostile NPCs,
+  facing, what its client sees around it (only for the agent and map it was asked on: switching
+  either drops it, and a late or misplaced answer is ignored) (`/nearby`: players, friendly, neutral and hostile NPCs,
   quest marks) and the other agents on the same map; drag, wheel or pinch to pan and zoom. The art
   is exported once into a local cache (**Export maps** on the map, or
   `wrathplus maps export --out <cache>`); a client too old to report its position says so.

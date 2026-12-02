@@ -31,6 +31,9 @@ export interface NearbyAnswer {
   /** `ok`: the client answered; `unsupported`: it has no `/nearby` (built before it); `offline`:
    *  no answer (not running, not reachable, or an error, in `error`). */
   state: "ok" | "unsupported" | "offline";
+  /** Where the client was when it looked (`/nearby.me`): the map id and position the units'
+   *  coordinates belong to, so the page can refuse an answer from another map. */
+  me: { map: number; x: number; y: number } | null;
   yards: number | null;
   total: number;
   truncated: boolean;
@@ -50,7 +53,7 @@ const REACTIONS = new Set(["hostile", "neutral", "friendly"]);
 
 /** The client's `/nearby` body as the page's units, or null when it is not one. */
 export function unitsFromClient(body: unknown): Omit<NearbyAnswer, "state" | "error"> | null {
-  const b = body as { yards?: unknown; total?: unknown; truncated?: unknown; objects?: unknown } | null;
+  const b = body as { me?: unknown; yards?: unknown; total?: unknown; truncated?: unknown; objects?: unknown } | null;
   if (!b || !Array.isArray(b.objects)) return null;
   const units = b.objects.flatMap((o): NearbyUnit[] => {
     if (!o || typeof o !== "object") return [];
@@ -65,7 +68,9 @@ export function unitsFromClient(body: unknown): Omit<NearbyAnswer, "state" | "er
       npc: Array.isArray(r.npc) ? r.npc.filter((s): s is string => typeof s === "string") : [], critter: r.critter === true,
     }];
   });
-  return { yards: num(b.yards), total: num(b.total) ?? units.length, truncated: b.truncated === true, units };
+  const m = b.me as { map?: unknown; x?: unknown; y?: unknown } | null | undefined;
+  const me = m && num(m.map) !== null && num(m.x) !== null && num(m.y) !== null ? { map: m.map as number, x: m.x as number, y: m.y as number } : null;
+  return { me, yards: num(b.yards), total: num(b.total) ?? units.length, truncated: b.truncated === true, units };
 }
 
 /** The radius asked for: a number of yards within (0, MAX_YARDS], else the default. */
@@ -80,7 +85,7 @@ export class NearbyReader {
 
   async read(agent: string, get: ClientGet, yards: number, now = Date.now()): Promise<NearbyAnswer> {
     const none = (state: NearbyAnswer["state"], error: string | null = null): NearbyAnswer =>
-      ({ state, yards: null, total: 0, truncated: false, units: [], error });
+      ({ state, me: null, yards: null, total: 0, truncated: false, units: [], error });
     if ((this.#missing.get(agent) ?? 0) > now) return none("unsupported");
     try {
       const asked = get(`/nearby?yards=${yards}`);

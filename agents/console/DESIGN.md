@@ -353,11 +353,22 @@ painted art is laid over its world rect, which puts every point where the export
 (`tests/map.test.ts`), and a minimap tile source can be added as another `GroundSource` on the same
 grid. Two canvases (the art, redrawn only when the view or an image changes; the marks, when one
 moved half a pixel), DOM buttons for agents and clusters over them. The landing's map is section
-2.1 as designed. The agent page's map shows the zone under the player (`world.zone_id`, else the
+2.1 as designed, with one limit: an agent is placed on its map id's continent art only where that
+art covers it, so the blood elf and draenei starting lands (Eversong, Ghostlands, Azuremyst,
+Bloodmyst: map 530, but outside Outland's art; the game draws them on Eastern Kingdoms and
+Kalimdor through `WorldMapTransforms.dbc`, which the export does not carry) and instances are
+listed under "Not on a map" there. Their own zone map on the agent page still shows them. The agent page's map shows the zone under the player (`world.zone_id`, else the
 smallest zone whose art holds it, else the continent), the agent with its facing, `/nearby`'s
 units and players (120 yd, every 2 s while the page is shown; players who are console agents
 are drawn as agents), and the other console agents on the same map; it follows the agent only when
-it leaves the middle. A client without `world` in `/status` gets no map and says why; one without
+it leaves the middle. `/nearby` answers belong to the agent and the map they were asked on
+(`src/lib/map/nearbyfeed.ts`): a switch of agent or map drops what is held (and the hovered unit),
+an answer to a request made before the switch is discarded when it lands, and one whose
+`/nearby.me` is on another map or more than 60 yd from the status position is not applied; an
+agent going offline or stale clears it. The marks redraw when any unit's look changes (name, class,
+reaction, liveness, quest mark) or a mark moves half a pixel. The art images are shared by every
+map on the page, each told when one lands, and a failed image is retried (2 s, doubling to a
+minute) while a map still wants it. A client without `world` in `/status` gets no map and says why; one without
 `/nearby` (404, believed five minutes, as `/quests`) shows agents only.
 
 ### 4.7 Bench tab
