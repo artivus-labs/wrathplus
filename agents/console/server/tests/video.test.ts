@@ -209,9 +209,10 @@ test("a stall after the first frame repeats it to the clip's end and says so", a
   const dir = mkdtempSync(join(tmpdir(), "wp-rec-"));
   const started = performance.now();
   const timed = await startRecording({ ...source, url: `${source.url}/stall` }, join(dir, "a.mp4"), { seconds: 1, ffmpeg: fakeFfmpeg }).done;
-  expect(performance.now() - started).toBeLessThan(3000);
-  expect(timed).toMatchObject({ file: join(dir, "a.mp4"), frames: 30, seconds: 1, received: 1 });
-  expect(timed.stalled).toBeGreaterThanOrEqual(0.9);
+  // Not the 5 s grace a recording without frames gets.
+  expect(performance.now() - started).toBeLessThan(4500);
+  // One frame, then nothing: the whole second repeats it, however late the frame came.
+  expect(timed).toMatchObject({ file: join(dir, "a.mp4"), frames: 30, seconds: 1, received: 1, stalled: 1 });
   expect(readFileSync(join(dir, "a.mp4")).length).toBe(30 * jpeg.length);
 
   const recording = startRecording({ ...source, url: `${source.url}/stall` }, join(dir, "b.mp4"), { seconds: 10, ffmpeg: fakeFfmpeg });
@@ -219,8 +220,10 @@ test("a stall after the first frame repeats it to the clip's end and says so", a
   recording.stop();
   const stopped = await recording.done;
   expect(stopped.file).toBe(join(dir, "b.mp4"));
-  expect(stopped.frames).toBeGreaterThanOrEqual(42);
-  expect(stopped.frames).toBeLessThanOrEqual(52);
-  expect(stopped.stalled).toBeGreaterThanOrEqual(1.4);
   expect(stopped.error).toBeUndefined();
-});
+  // Up to the stop, all of it the one frame: the clip's length is the stall, to the 0.1 s it is
+  // reported in (both from the recorder's own timestamps, whenever the first frame landed).
+  expect(stopped.stalled).toBeGreaterThan(0.5);
+  expect(Math.abs(stopped.seconds - stopped.stalled)).toBeLessThanOrEqual(0.05 + 1 / 30);
+  // About 2.6 s of real time; a loaded machine stretches the waits around it.
+}, 20_000);

@@ -156,7 +156,7 @@ export interface Recordings {
   clips: Clip[];
   active: { started: string; seconds: number; frames: number; received: number; name: string } | null;
   /** How the last recording ended: `stalled` seconds at its end repeat the last frame (the client sent none). */
-  last: { file: string | null; frames: number; received: number; seconds: number; source: "stream" | "screenshots" | null; stalled?: number; error?: string } | null;
+  last: { file: string | null; frames: number; received: number; seconds: number; source: "stream" | "screenshots" | null; stalled: number; error?: string } | null;
   maxSeconds: number;
   ffmpeg: boolean;
 }

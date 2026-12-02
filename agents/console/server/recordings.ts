@@ -113,8 +113,9 @@ export interface RecordResult {
   seconds: number;
   /** Where the frames came from: the client's `/stream`, or polled screenshots (an older client). */
   source: "stream" | "screenshots" | null;
-  /** Seconds at the clip's end with no frame from the client: its last frame is repeated. */
-  stalled?: number;
+  /** Seconds at the clip's end with no frame from the client, its last frame repeated: 0 when
+   *  the frames came to the end (a gap of two frames or less is not a stall). */
+  stalled: number;
   error?: string;
 }
 
@@ -241,35 +242,36 @@ export function startRecording(source: Source, file: string, options: RecordOpti
     }
     // The timeline runs on without frames: a stall repeats the last frame to the clip's end (the
     // duration, or when it was stopped or the stream ended), and says so.
-    let stalled: number | undefined;
+    let stalled = 0;
     if (ffmpeg && previous && first !== null && !killed) {
       const end = ended === "duration" ? first + options.seconds * 1000 : performance.now();
       const pad = rate.padTo(Math.min(maxFrames, Math.round(((end - first) / 1000) * fps)));
       const stdin = ffmpeg.stdin as import("bun").FileSink;
       for (let i = 0; i < pad; i++) stdin.write(previous);
-      const quiet = (end - lastArrival) / 1000;
-      if (quiet >= 1) stalled = Math.round(quiet * 10) / 10;
+      // From the same two timestamps as the padding, so the frames repeated and `stalled` agree.
+      const quiet = Math.max(0, end - lastArrival) / 1000;
+      if (quiet * fps > 2) stalled = Math.round(quiet * 10) / 10;
     }
     if (ended === "stream" && !error && first !== null && rate.written < maxFrames) {
       error = `the client's stream ended after ${(rate.written / fps).toFixed(1)} s`;
     }
     const frames = Math.min(rate.written, maxFrames);
-    if (!ffmpeg) return { file: null, frames: 0, received, seconds: 0, source: from, error: error ?? "the client sent no frame" };
+    if (!ffmpeg) return { file: null, frames: 0, received, seconds: 0, source: from, stalled, error: error ?? "the client sent no frame" };
     if (killed) {
       ffmpeg.kill();
       await ffmpeg.exited;
       if (existsSync(part)) unlinkSync(part);
-      return { file: null, frames, received, seconds: frames / fps, source: from, error: "stopped and discarded" };
+      return { file: null, frames, received, seconds: frames / fps, source: from, stalled, error: "stopped and discarded" };
     }
     await (ffmpeg.stdin as import("bun").FileSink).end();
     const code = await ffmpeg.exited;
     if (code !== 0 || !existsSync(part)) {
       const why = (await new Response(ffmpeg.stderr as ReadableStream).text()).trim().split("\n").slice(-3).join(" ");
       if (existsSync(part)) unlinkSync(part);
-      return { file: null, frames, received, seconds: frames / fps, source: from, error: `ffmpeg failed (${code}): ${why}` };
+      return { file: null, frames, received, seconds: frames / fps, source: from, stalled, error: `ffmpeg failed (${code}): ${why}` };
     }
     renameSync(part, file);
-    return { file, frames, received, seconds: frames / fps, source: from, ...(stalled ? { stalled } : {}), ...(error ? { error } : {}) };
+    return { file, frames, received, seconds: frames / fps, source: from, stalled, ...(error ? { error } : {}) };
   };
 
   const done = run();
