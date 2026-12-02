@@ -571,6 +571,25 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // Collapse/ExpandAllFactionHeaders() (`0x5d1fc0`, `0x5d1fe0`) pass the per-index verb an
+    // out-of-range index, its fold-all arm (`0x5d1e28`), and answer nothing.
+    for (name, collapse) in [
+        ("CollapseAllFactionHeaders", true),
+        ("ExpandAllFactionHeaders", false),
+    ] {
+        g.set(
+            name,
+            lua.create_function(move |lua, ()| {
+                set_collapsed(
+                    &mut lua.app_data_mut::<Model>().expect("model app_data"),
+                    0,
+                    collapse,
+                );
+                super::event::fire_global(lua, "UPDATE_FACTION", &[]);
+                Ok(())
+            })?,
+        )?;
+    }
 
     // FactionToggleAtWar(index): flip the at-war bit and queue the send; `0x4d6950` writes locally
     // first, and nothing acks it.

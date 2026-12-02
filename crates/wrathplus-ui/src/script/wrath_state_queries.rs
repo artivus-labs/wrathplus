@@ -59,6 +59,8 @@ pub(crate) struct State {
     daily_quests_completed: u32,
     /// The gossip NPC's creature `type_flags & 0x8000000`.
     force_gossip: bool,
+    /// A spell awaits a glyph slot: the targeting word's bit `0x20000` (`0xd3f4e0`).
+    glyph_pick_armed: bool,
 }
 
 impl State {
@@ -149,6 +151,11 @@ impl UiScript {
     /// The current map's instance row; `None` for a map with no `Map.dbc` row.
     pub fn set_wrath_instance_info(&mut self, info: Option<WrathInstanceInfo>) {
         self.model_mut().wrath_state.instance = info;
+    }
+
+    /// Whether the targeting spell waits on a glyph slot, `SpellCanTargetGlyph`'s answer.
+    pub fn set_glyph_pick_armed(&mut self, armed: bool) {
+        self.model_mut().wrath_state.glyph_pick_armed = armed;
     }
 }
 
@@ -321,6 +328,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .expect("model app_data")
                 .item_pick_armed;
             Ok(armed.then_some(1))
+        })?,
+    )?;
+    // SpellCanTargetGlyph() (`0x7fdd60`): 1 while a spell awaits a glyph slot, else nil.
+    g.set(
+        "SpellCanTargetGlyph",
+        lua.create_function(|lua, ()| {
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            Ok(model.wrath_state.glyph_pick_armed.then_some(1))
         })?,
     )?;
     // SpellTargetItem(item) (`0x8007e0`): while armed, the first carried slot holding the item
@@ -567,6 +582,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 Value::Number(f64::from(info.dynamic_difficulty)),
                 Value::Boolean(info.is_dynamic),
             ]))
+        })?,
+    )?;
+    // CanMapChangeDifficulty([mapID]) (`0x517d70`): 1 when the map's `Map.dbc` `Flags & 0x100`,
+    // else nil, never raising. Labelled: only the current map's flags reach the VM, so an explicit
+    // map id answers nil.
+    g.set(
+        "CanMapChangeDifficulty",
+        lua.create_function(|lua, args: MultiValue| {
+            if super::binding_abi::is_number(lua, args.front()) {
+                return Ok(None);
+            }
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let instance = model.wrath_state.instance.as_ref();
+            Ok(instance.is_some_and(|i| i.is_dynamic).then_some(1))
         })?,
     )?;
     // GetContainerNumFreeSlots(bag) (`0x5d7590`): the backpack's empty slots and 0, always; a bag
@@ -820,6 +849,11 @@ mod tests {
         assert!(s.model_mut().item_picks.is_empty(), "not armed: nothing");
         s.model_mut().item_pick_armed = true;
         assert!(s.eval::<bool>("return SpellCanTargetItem() == 1").unwrap());
+        assert!(s
+            .eval::<bool>("return SpellCanTargetGlyph() == nil")
+            .unwrap());
+        s.set_glyph_pick_armed(true);
+        assert!(s.eval::<bool>("return SpellCanTargetGlyph() == 1").unwrap());
         s.run("SpellTargetItem('|cffffffff|Hitem:2589:0:0:0|h[Linen Cloth]|h|r')")
             .unwrap();
         assert_eq!(s.model_mut().item_picks, [(0, 1)]);
@@ -901,7 +935,8 @@ mod tests {
         assert!(s
             .eval::<bool>(
                 "local n, t, d, dn, m, dy, isd = GetInstanceInfo() \
-                 return n == nil and t == 'none' and d == 0 and dn == '' and m == 0 and isd == nil"
+                 return n == nil and t == 'none' and d == 0 and dn == '' and m == 0 and isd == nil \
+                 and CanMapChangeDifficulty() == nil"
             )
             .unwrap());
         s.run("RAID_DIFFICULTY_25PLAYER = '25 Player'").unwrap();
@@ -917,7 +952,15 @@ mod tests {
             .eval::<bool>(
                 "local n, t, d, dn, m, dy, isd = GetInstanceInfo() \
                  return n == 'Naxxramas' and t == 'raid' and d == 2 and dn == '25 Player' \
-                 and m == 25 and dy == 0 and isd == false"
+                 and m == 25 and dy == 0 and isd == false and CanMapChangeDifficulty() == nil"
+            )
+            .unwrap());
+        let mut icc = s.model_mut().wrath_state.instance.clone().unwrap();
+        icc.is_dynamic = true;
+        s.set_wrath_instance_info(Some(icc));
+        assert!(s
+            .eval::<bool>(
+                "return CanMapChangeDifficulty() == 1 and CanMapChangeDifficulty(1) == nil"
             )
             .unwrap());
     }

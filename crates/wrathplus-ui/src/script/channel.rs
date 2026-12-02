@@ -327,7 +327,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    for (verb, permanent) in [("JoinChannelByName", false), ("JoinPermanentChannel", true)] {
+    // `JoinTemporaryChannel`'s row names `JoinChannelByName`'s function, `0x50daa0`.
+    for (verb, permanent) in [
+        ("JoinChannelByName", false),
+        ("JoinTemporaryChannel", false),
+        ("JoinPermanentChannel", true),
+    ] {
         g.set(
             verb,
             lua.create_function(move |lua, args: MultiValue| join(lua, &args, verb, permanent))?,

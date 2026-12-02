@@ -300,6 +300,22 @@ pub(super) fn item(
 /// Unlike GetInboxItem, unavailable links return no Lua values (not one nil).
 pub(in crate::script) fn install(lua: &mlua::Lua) -> mlua::Result<()> {
     install_family(lua)?;
+    // GetSendMailItemLink([index]) (`0x56e3a0`): a non-number is slot 0, a number less one
+    // truncates, unlike `GetSendMailItem`'s rounding; a miss answers no values. Labelled: the link
+    // is the pickup's, where 12340 builds it from the live item object (`0x61e3a0`).
+    lua.globals().set(
+        "GetSendMailItemLink",
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let n = lua.coerce_number(args.front().cloned().unwrap_or(mlua::Value::Nil))?;
+            let slot = n.map_or(0, |n| (n - 1.0) as i64 as u32) as usize;
+            let model = lua.app_data_ref::<super::Model>().expect("model");
+            let link = model.mail_send_items.get(slot).cloned().flatten();
+            Ok(link
+                .and_then(|it| it.link)
+                .into_iter()
+                .collect::<mlua::Variadic<_>>())
+        })?,
+    )?;
     lua.globals().set(
         "GetInboxItemLink",
         lua.create_function(|lua, args: mlua::MultiValue| {
@@ -428,6 +444,33 @@ mod tests {
             assert!(error
                 .to_string()
                 .contains("Usage: GetInboxItemLink(messageIndex, attachIndex)"));
+        }
+        // The send slots' twin truncates where `GetSendMailItem` rounds (`0x56e3dc`).
+        script.model_mut().mail_send_items[1] = Some(crate::script::CursorItem {
+            bag: 0,
+            slot: 1,
+            item_id: 2589,
+            texture: None,
+            link: Some("sent".into()),
+            count: None,
+            quality: None,
+            equip_slots: Vec::new(),
+            bar_placeable: true,
+        });
+        for (args, n) in [
+            ("2", 1),
+            ("2.9", 1),
+            ("3", 0),
+            ("1", 0),
+            ("0", 0),
+            ("'x'", 0),
+        ] {
+            let values: mlua::MultiValue = script
+                .lua()
+                .load(format!("return GetSendMailItemLink({args})"))
+                .eval()
+                .unwrap();
+            assert_eq!(values.len(), n, "{args}");
         }
         script.set_wrath_mail(None);
         assert!(script

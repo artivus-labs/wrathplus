@@ -313,11 +313,20 @@ mod command_tests {
         );
         assert!(s.take_channel_commands().is_empty(), "held: no join goes");
         assert_eq!(
+            s.eval::<(i64, String)>("return JoinTemporaryChannel('general')")
+                .unwrap(),
+            (1, "General".to_string())
+        );
+        assert_eq!(
             s.chat_window_looks()[2].channels,
             vec![("General".to_string(), 1)]
         );
         for (call, usage) in [
             ("JoinChannelByName()", "Usage: JoinChannelByName(\"name\""),
+            (
+                "JoinTemporaryChannel()",
+                "Usage: JoinTemporaryChannel(\"name\"",
+            ),
             (
                 "JoinPermanentChannel({})",
                 "Usage: JoinPermanentChannel(\"name\"",

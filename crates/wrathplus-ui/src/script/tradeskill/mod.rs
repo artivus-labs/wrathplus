@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 mod api;
+mod filters;
 mod view;
 
 #[cfg(test)]

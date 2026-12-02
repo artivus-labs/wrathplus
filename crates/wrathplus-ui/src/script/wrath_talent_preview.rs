@@ -341,6 +341,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // GetPreviewTalentPointsSpent(tabIndex[, isPet[, groupIndex]]) (`0x5c63b0`) checks its first
+    // argument and reads all three, then pushes the integer 0 whatever the preview holds.
+    g.set(
+        "GetPreviewTalentPointsSpent",
+        lua.create_function(|lua, args: MultiValue| {
+            super::binding_abi::tointeger_arg(
+                lua,
+                args.front().cloned().unwrap_or(mlua::Value::Nil),
+                "Usage: GetPreviewTalentPointsSpent(tabIndex[, isPet[, groupIndex]])",
+            )?;
+            Ok(0)
+        })?,
+    )?;
+
     g.set(
         "LearnPreviewTalents",
         lua.create_function(|lua, args: MultiValue| {
@@ -445,6 +459,14 @@ mod tests {
                 .unwrap(),
             4
         );
+        // The per-tab twin answers 0 with four previewed (`0x5c6408`), and checks its tab.
+        assert!(s
+            .eval::<bool>("return GetPreviewTalentPointsSpent(1, false, 1) == 0")
+            .unwrap());
+        let e = s.run("GetPreviewTalentPointsSpent()").unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("Usage: GetPreviewTalentPointsSpent(tabIndex[, isPet[, groupIndex]])"));
         // Out of points: B stays.
         s.run("AddPreviewTalentPoints(1, 2, 1)").unwrap();
         s.run("AddPreviewTalentPoints(1, 1, 1, true)").unwrap();

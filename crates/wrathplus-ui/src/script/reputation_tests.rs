@@ -214,6 +214,11 @@ fn folding_shrinks_the_list_and_index_zero_folds_everything() {
     assert_eq!(names(&s).len(), 8, "index 0 unfolds every header");
     s.run("CollapseFactionHeader(99)").unwrap();
     assert_eq!(names(&s).len(), 3, "so does an out-of-range index");
+    // The fold-all pair is that arm, answering nothing (`0x5d1fc0`, `0x5d1fe0`).
+    assert_eq!(s.arity("ExpandAllFactionHeaders()").unwrap(), 0);
+    assert_eq!(names(&s).len(), 8);
+    s.run("CollapseAllFactionHeaders()").unwrap();
+    assert_eq!(names(&s).len(), 3);
     assert!(s.errors().is_empty(), "{:#?}", s.errors());
 }
 
