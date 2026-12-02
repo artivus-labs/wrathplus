@@ -5,8 +5,9 @@
 //!
 //! One `SMSG_CONTACT_LIST` becomes the shared friend list and ignore list, split by the contact
 //! flag bits (1 friend, 2 ignored), each only when the header's flags carry its bit, and the
-//! friends' notes ride `WrathContactNotes`; the mute bit has no place there. The duel countdown is
-//! AC's milliseconds (3000) as the shared whole seconds; a winner mode of 1 is a retreat.
+//! friends' notes ride `WrathContactNotes`; a header naming the mutes (4) is `MuteList`. The
+//! duel countdown is AC's milliseconds (3000) as the shared whole seconds; a winner mode of 1 is
+//! a retreat.
 use crate::types::{FriendEntry, FriendOnline, FriendStatusUpdate};
 use crate::SessionEvent;
 use std::io;
@@ -17,6 +18,7 @@ pub const OPCODES: [u16; 8] = [
 
 const CONTACT_FRIEND: u32 = 0x01;
 const CONTACT_IGNORED: u32 = 0x02;
+const CONTACT_MUTED: u32 = 0x04;
 
 fn lossy(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
@@ -68,6 +70,10 @@ pub fn decode(opcode: u16, body: &[u8]) -> io::Result<Vec<SessionEvent>> {
                 }
                 if flags & CONTACT_IGNORED != 0 {
                     events.push(SessionEvent::IgnoreList { guids });
+                }
+                // Mutes on bit 4 (`0x6b7e5a`), their event at `0x6b8247`.
+                if flags & CONTACT_MUTED != 0 {
+                    events.push(SessionEvent::MuteList);
                 }
                 events
             }

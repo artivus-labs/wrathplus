@@ -108,6 +108,12 @@ fn a_contact_list_reply_never_asks_again() {
     let script = UiScript::new().unwrap();
     script.run(STOCK_ARMS).unwrap();
     script.run(MULTIBOT).unwrap();
+    script
+        .run(
+            "MUTES = 0 local m = CreateFrame('Frame') m:RegisterEvent('MUTELIST_UPDATE') \
+              m:SetScript('OnEvent', function() MUTES = MUTES + 1 end)",
+        )
+        .unwrap();
     let (mut app, rx) = storm_app(script);
     assert_eq!(run(&mut app, &rx, 10), 0, "nothing asks unprompted");
     app.world()
@@ -128,6 +134,22 @@ fn a_contact_list_reply_never_asks_again() {
         (1..=2).contains(&rebuilds),
         "the addon rebuilt on the seed and the reply, not per frame: {rebuilds}"
     );
+    // A list naming the mutes (AC's login `SOCIAL_FLAG_ALL`, 7) fires `MUTELIST_UPDATE` once
+    // (`0x6b8247`); past the seed, the flag-1 replies above and the idle frames after fire none.
+    let mutes = |app: &App| {
+        let vm = app.world().non_send_resource::<UiScript>();
+        vm.eval::<i64>("return MUTES").unwrap()
+    };
+    assert_eq!(mutes(&app), 1);
+    let WrathDispatch::Handled { session_events, .. } = WrathEventAdapter::new()
+        .dispatch(0x0067, &[7, 0, 0, 0, 0, 0, 0, 0], 0)
+        .unwrap()
+    else {
+        panic!("SMSG_CONTACT_LIST decodes");
+    };
+    crate::net::handlers::dispatch(app.world_mut(), session_events);
+    assert_eq!(run(&mut app, &rx, 3), 0);
+    assert_eq!(mutes(&app), 2);
 }
 
 /// Stock `FriendsFrame.xml` with MultiBot's listener: the explicit refresh asks once, showing the

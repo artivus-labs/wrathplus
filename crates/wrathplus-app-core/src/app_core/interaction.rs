@@ -514,6 +514,8 @@ pub struct SocialState {
     /// Set when the friend list changed, so the feed fires its list event.
     pub friends_dirty: bool,
     pub ignores_dirty: bool,
+    /// A contact list named the mute list, whose event follows the other two (`0x6b8247`).
+    pub mutes_dirty: bool,
     pub who_dirty: bool,
 }
 
