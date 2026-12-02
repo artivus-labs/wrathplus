@@ -149,3 +149,13 @@ export interface Quest {
 }
 /** `error`: what the client said instead of its quest log (a Lua error, the UI loading). */
 export interface QuestLog { source: "client" | "scorecard" | null; at: string | null; count: number | null; quests: Quest[]; error: string | null }
+
+/** An agent's clips and recording (`GET /api/agents/:id/recordings`, console/server/recordings.ts). */
+export interface Clip { name: string; bytes: number; created: string }
+export interface Recordings {
+  clips: Clip[];
+  active: { started: string; seconds: number; frames: number; received: number; name: string } | null;
+  last: { file: string | null; frames: number; received: number; seconds: number; error?: string } | null;
+  maxSeconds: number;
+  ffmpeg: boolean;
+}

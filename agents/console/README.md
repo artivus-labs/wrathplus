@@ -21,7 +21,10 @@ runs.
   it, again to reverse it, shift-click to add a further sort key. Only the rows in view are drawn,
   so a 40-agent raid or a 100-agent event scrolls the same as three agents.
 - **An agent**: its state, place, health and power, target, what its planner last said, and what
-  it sees: the client's frames, through the server. *Overview* adds its recent activity; *Planner
+  it sees: the client's frames live, through the server (its `/stream`, about 30 fps; a client
+  built before the stream is polled for screenshots, about 9 fps; the rate and size shown are the
+  frames the page actually showed). *Record* on the live frame makes an MP4 of it, listed under
+  *Recordings* to play, download or delete. *Overview* adds its recent activity; *Planner
   log* is the harness's log, newest first: searched (matches marked), filtered by kind (planner,
   thinking, tool calls, wake-ups, game events, deaths, levels, quests, turn ends, notes), paged
   back with "Older lines", and kept current while open. A run of identical lines written one after
@@ -62,12 +65,24 @@ A value the harness has not measured shows as "–" and counts as nothing in the
 
 - `agents/example/src/dashboard.ts` is the server (127.0.0.1 only): it reads the registry through
   `manager.ts`, asks each client's control port for `GET /status` with the agent's token, and
-  proxies `GET /screenshot?format=jpeg` for the live frame. Tokens stay on the server; nothing sent
-  to the page holds one.
+  proxies the client's `GET /stream` (MJPEG) for the live frame, `GET /screenshot?format=jpeg` for
+  a client without one (`server/video.ts`). Tokens stay on the server; nothing sent to the page
+  holds one.
   - `GET /api/agents`: every agent (`src/lib/types.ts`, `AgentSummary`), with the client's
     `/status` body verbatim.
   - `GET /api/agents/:account`: one agent.
   - `GET /api/agents/:account/frame?scale=0.5`: one JPEG frame, with the client's `X-Agent-Frame`.
+  - `GET /api/agents/:account/stream?scale=1&fps=30&quality=75`: the client's `/stream`; 404 with
+    `fallback: true` for a client without one.
+  - Recordings (`server/recordings.ts`): `POST /api/agents/:account/record` `{seconds?, scale?}`,
+    `POST …/record/stop`, `GET …/recordings` (clips and the recording running),
+    `GET …/recordings/:name[?download=1]` (byte ranges), `DELETE …/recordings/:name`. The stream
+    goes into ffmpeg (`WRATHPLUS_FFMPEG`, else the PATH or Homebrew's) as H.264 MP4, yuv420p,
+    faststart, at a constant 30 fps laid out from the frames' own times (a stall repeats the last
+    frame). Clips are `recordings/<agent>/<UTC time>.mp4` in the state home; one recording per
+    agent, at most `WRATHPLUS_RECORD_MAX_SECONDS` (default 600) each, none started with under
+    1 GiB free. Stopping the server finishes the clips running. From a terminal:
+    `bun run agent record <agent> [--seconds 30] [--out clip.mp4] [--scale 1]`.
   - `GET /api/harnesses`: the harnesses and their models, for the New/Edit drawer.
   - Changes (`agents/example/src/console-api.ts`): `POST /api/agents` (the launcher's
     `wrathplus-manager agents add`, then the agent's `agent.json`), `PUT /api/agents/:account`

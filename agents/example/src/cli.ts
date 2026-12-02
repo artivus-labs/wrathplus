@@ -8,15 +8,18 @@
 //   bun run agent run <name> [--character <name>] [--model haiku|sonnet|<id>] [goal...]
 //   bun run agent note <name> <text...> an outside note for the agent while it runs
 //   bun run agent dashboard [--port 17900]
+//   bun run agent record <name> [--seconds 30] [--out clip.mp4] [--scale 1]   an MP4 of its client
 //
 // Agents (each its own realm account, control port and token) are the Manager's: made on its Agents
 // page, in the console, or with `add` (all three through `wrathplus-manager agents`). An agent's
 // agent.json (the console's settings) gives `run` its default model and goal. Keys come from agents/.env (see agents/.env.example).
 
-import { join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { clipName, ffmpegBinary, maxSeconds, recordingsDir, startRecording } from "../../console/server/recordings.ts";
 import { effectiveSettings } from "./agent-config.ts";
-import { ensureBuilt, serveDashboard } from "./dashboard.ts";
+import { ensureBuilt, serveDashboard, targets, tokenFor } from "./dashboard.ts";
 import { claudeAuth, envFile, loadEnv } from "./env.ts";
 import { runAgent, type Config } from "./index.ts";
 import { sendNote } from "./outside.ts";
@@ -46,6 +49,7 @@ const usage = () => `Usage:
   bun run agent run <name> [--character <name>] [--model haiku|sonnet|<id>] [goal...]
   bun run agent note <name> <text...>
   bun run agent dashboard [--port 17900]
+  bun run agent record <name> [--seconds 30] [--out clip.mp4] [--scale 1]
 
 Agents are shared with the Manager's Agents page. Keys: ${envFile()}`;
 
@@ -170,6 +174,36 @@ export function note(argv: string[], home = stateHome()): string {
   return `Note left for ${agent.name}. Nobody is waiting for a reply.`;
 }
 
+/** `record <agent> [--seconds N] [--out file] [--scale S]`: a clip of the agent's client (launcher
+ *  or attached), by default into the state home's recordings/<agent>/; Ctrl-C ends it early and
+ *  keeps what was recorded. */
+export async function record(argv: string[], home = stateHome()): Promise<string> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: { seconds: { type: "string" }, out: { type: "string" }, scale: { type: "string" } },
+    allowPositionals: true,
+  });
+  const key = positionals[0]?.toLowerCase();
+  if (!key) throw new Error(usage());
+  const agent = targets(home).find((a) => a.account.toLowerCase() === key || a.name.toLowerCase() === key);
+  if (!agent) throw new Error(`No agent "${positionals[0]}": bun run agent list, or attach it in the console.`);
+  const ffmpeg = ffmpegBinary();
+  if (!ffmpeg) throw new Error("ffmpeg was not found: install it (brew install ffmpeg) or set WRATHPLUS_FFMPEG.");
+  const seconds = Math.min(maxSeconds(), Number(values.seconds ?? 30));
+  if (!(seconds >= 1)) throw new Error("--seconds: a number of at least 1.");
+  const scale = values.scale === undefined ? 1 : Number(values.scale);
+  if (!(scale >= 0.1 && scale <= 1)) throw new Error("--scale: from 0.1 to 1.");
+  const dir = recordingsDir(home, agent.account);
+  const file = values.out ? resolve(values.out) : join(dir, clipName((mkdirSync(dir, { recursive: true }), dir)));
+  const recording = startRecording({ url: urlOf(agent), token: tokenFor(home, agent) }, file, { seconds, scale, ffmpeg });
+  const stop = () => recording.stop();
+  process.once("SIGINT", stop);
+  console.log(`Recording ${agent.name} for up to ${seconds} s (Ctrl-C to stop)…`);
+  const result = await recording.done.finally(() => process.off("SIGINT", stop));
+  if (!result.file) throw new Error(`Nothing recorded: ${result.error}`);
+  return `${result.file}\n${result.seconds.toFixed(1)} s, ${result.frames} frames (${result.received} sent by the client)${result.error ? `; ended early: ${result.error}` : ""}`;
+}
+
 async function main(): Promise<void> {
   loadEnv();
   const [command, ...rest] = process.argv.slice(2);
@@ -188,6 +222,9 @@ async function main(): Promise<void> {
       return run(rest);
     case "note":
       console.log(note(rest));
+      return;
+    case "record":
+      console.log(await record(rest));
       return;
     case "dashboard": {
       const { values } = parseArgs({ args: rest, options: { port: { type: "string" } } });

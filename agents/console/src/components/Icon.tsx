@@ -33,6 +33,11 @@ const PATHS: Record<string, string> = {
   locate: "M12 3v3M12 18v3M3 12h3M18 12h3M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10z",
   minus: "M5 12h14",
   expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+  rec: "M12 6a6 6 0 1 0 0 12a6 6 0 0 0 0-12zM12 10a2 2 0 1 0 0 4a2 2 0 0 0 0-4z",
+  stop: "M7 7h10v10H7z",
+  play: "M8 5l11 7l-11 7z",
+  download: "M12 4v11M7 10l5 5l5-5M5 20h14",
+  film: "M4 5h16v14H4zM8 5v14M16 5v14M4 9h4M4 15h4M16 9h4M16 15h4",
 };
 
 export function Icon(p: { name: keyof typeof PATHS | string; size?: number; class?: string }) {

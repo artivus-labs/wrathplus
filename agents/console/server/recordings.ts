@@ -1,0 +1,269 @@
+// Video clips of an agent: its client's `/stream` (mjpeg.ts) piped into ffmpeg as H.264 MP4
+// (yuv420p, faststart), at a constant frame rate laid out from the frames' own times. Clips live
+// in the state home, `recordings/<agent>/<UTC time>.mp4`, never in a checkout; a clip is written
+// as `.mp4.part` and renamed once ffmpeg has finished it, so a list never shows half a file.
+// Served by the console (agents/example/src/dashboard.ts, console-api.ts) and the CLI
+// (`bun run agent record`).
+//
+// Bounds: one recording per agent, at most `WRATHPLUS_RECORD_MAX_SECONDS` (default 600) each, none
+// started with under 1 GiB free; ffmpeg is stopped with the recording, and a `.part` left by a
+// crash is swept when the next server starts.
+
+import { existsSync, mkdirSync, readdirSync, renameSync, statfsSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { boundaryOf, ConstantRate, partsOf } from "./mjpeg.ts";
+
+export const DEFAULT_MAX_SECONDS = 600;
+const MIN_FREE_BYTES = 1024 ** 3;
+const AGENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CLIP = /^\d{8}T\d{6}Z(?:-\d+)?\.mp4$/;
+
+/** The longest recording: `WRATHPLUS_RECORD_MAX_SECONDS`, else 10 minutes. */
+export function maxSeconds(env: Record<string, string | undefined> = process.env): number {
+  const asked = Number(env.WRATHPLUS_RECORD_MAX_SECONDS);
+  return Number.isFinite(asked) && asked >= 1 ? Math.min(Math.floor(asked), 4 * 3600) : DEFAULT_MAX_SECONDS;
+}
+
+/** ffmpeg: `WRATHPLUS_FFMPEG`, else on the PATH, else Homebrew's; null when there is none. */
+export function ffmpegBinary(env: Record<string, string | undefined> = process.env): string | null {
+  if (env.WRATHPLUS_FFMPEG) return existsSync(env.WRATHPLUS_FFMPEG) ? env.WRATHPLUS_FFMPEG : null;
+  return Bun.which("ffmpeg") ?? ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].find((p) => existsSync(p)) ?? null;
+}
+
+export function recordingsDir(home: string, agent: string): string {
+  if (!AGENT.test(agent)) throw new Error(`not an agent id: ${agent}`);
+  return join(home, "recordings", agent);
+}
+
+/** A clip's file name from when it started: `20261202T101530Z.mp4`, `-2` on a clash. */
+export function clipName(dir: string, at = new Date()): string {
+  const stem = at.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  let name = `${stem}.mp4`;
+  for (let n = 2; existsSync(join(dir, name)) || existsSync(join(dir, `${name}.part`)); n++) name = `${stem}-${n}.mp4`;
+  return name;
+}
+
+export interface Clip { name: string; bytes: number; created: string }
+
+/** An agent's finished clips, newest first. */
+export function listClips(home: string, agent: string): Clip[] {
+  const dir = recordingsDir(home, agent);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => CLIP.test(f))
+    .map((name) => {
+      const stat = statSync(join(dir, name));
+      return { name, bytes: stat.size, created: stat.mtime.toISOString() };
+    })
+    .sort((a, b) => b.name.localeCompare(a.name));
+}
+
+/** A finished clip's path, or null for a name that is not one (nothing outside the folder). */
+export function clipFile(home: string, agent: string, name: string): string | null {
+  if (!CLIP.test(name) || !AGENT.test(agent)) return null;
+  const file = join(recordingsDir(home, agent), name);
+  return existsSync(file) ? file : null;
+}
+
+export function deleteClip(home: string, agent: string, name: string): boolean {
+  const file = clipFile(home, agent, name);
+  if (!file) return false;
+  unlinkSync(file);
+  return true;
+}
+
+/** Remove `.part` files nobody has written to for a minute: a recorder that died. */
+export function sweepPartials(home: string, olderThanMs = 60_000): number {
+  const root = join(home, "recordings");
+  if (!existsSync(root)) return 0;
+  let swept = 0;
+  for (const agent of readdirSync(root)) {
+    const dir = join(root, agent);
+    if (!statSync(dir).isDirectory()) continue;
+    for (const f of readdirSync(dir).filter((f) => f.endsWith(".mp4.part"))) {
+      const file = join(dir, f);
+      if (Date.now() - statSync(file).mtimeMs > olderThanMs) {
+        unlinkSync(file);
+        swept++;
+      }
+    }
+  }
+  return swept;
+}
+
+/** A client's control port and its token (the server reads it; it never reaches a page). */
+export interface Source { url: string; token: string }
+
+export interface RecordOptions {
+  seconds: number;
+  /** Output frames a second, and what the client is asked to send (default 30). */
+  fps?: number;
+  scale?: number;
+  quality?: number;
+  ffmpeg?: string;
+}
+
+export interface RecordResult {
+  /** The finished clip, or null when nothing was recorded. */
+  file: string | null;
+  /** Frames in the clip (a constant rate: copies fill the gaps). */
+  frames: number;
+  /** Frames the client sent. */
+  received: number;
+  seconds: number;
+  error?: string;
+}
+
+export interface Recording {
+  file: string;
+  started: number;
+  seconds: number;
+  readonly frames: number;
+  readonly received: number;
+  /** End it now; the clip is kept. */
+  stop(): void;
+  /** End it and drop the clip (ffmpeg killed, the `.part` removed). */
+  kill(): void;
+  done: Promise<RecordResult>;
+}
+
+/** Record `source` into `file` for `options.seconds`, or until stopped or the stream ends. */
+export function startRecording(source: Source, file: string, options: RecordOptions): Recording {
+  const fps = Math.min(60, Math.max(1, options.fps ?? 30));
+  const maxFrames = Math.max(1, Math.round(options.seconds * fps));
+  const part = `${file}.part`;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), options.seconds * 1000 + 5000);
+  let ffmpeg: ReturnType<typeof Bun.spawn> | null = null;
+  let killed = false;
+  const rate = new ConstantRate(fps);
+  let received = 0;
+
+  const spawn = () => {
+    mkdirSync(join(file, ".."), { recursive: true });
+    return Bun.spawn([
+      options.ffmpeg ?? ffmpegBinary() ?? "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+      "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", String(fps), "-i", "pipe:0",
+      "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+      "-pix_fmt", "yuv420p", "-r", String(fps), "-movflags", "+faststart", "-f", "mp4", "-y", part,
+    ], { stdin: "pipe", stdout: "ignore", stderr: "pipe" });
+  };
+
+  const run = async (): Promise<RecordResult> => {
+    let error: string | undefined;
+    try {
+      const query = new URLSearchParams({ fps: String(fps), scale: String(options.scale ?? 1), quality: String(options.quality ?? 80) });
+      const response = await fetch(`${source.url}/stream?${query}`, { headers: { Authorization: `Bearer ${source.token}` }, signal: abort.signal });
+      const boundary = boundaryOf(response.headers.get("Content-Type"));
+      if (!response.ok || !boundary || !response.body) {
+        await response.body?.cancel();
+        throw new Error(response.status === 404 || response.status === 501
+          ? "this client has no frame stream (a headless client built with GET /stream is needed)"
+          : `the client answered ${response.status}`);
+      }
+      let previous: Uint8Array | null = null;
+      for await (const { jpeg, meta } of partsOf(response.body, boundary)) {
+        received++;
+        const { fill, take } = rate.place(typeof meta?.time === "number" ? meta.time : performance.now() / 1000);
+        if (!take) continue;
+        ffmpeg ??= spawn();
+        const stdin = ffmpeg.stdin as import("bun").FileSink;
+        const frames = Math.min(fill + 1, maxFrames - (rate.written - fill - 1));
+        for (let i = 0; i < frames; i++) stdin.write(i < frames - 1 && previous ? previous : jpeg);
+        await stdin.flush();
+        previous = jpeg;
+        if (rate.written >= maxFrames) break;
+      }
+    } catch (e) {
+      if (!abort.signal.aborted) error = e instanceof Error ? e.message : String(e);
+    } finally {
+      clearTimeout(timer);
+      abort.abort();
+    }
+    const frames = Math.min(rate.written, maxFrames);
+    if (!ffmpeg) return { file: null, frames: 0, received, seconds: 0, error: error ?? "the client sent no frame" };
+    if (killed) {
+      ffmpeg.kill();
+      await ffmpeg.exited;
+      if (existsSync(part)) unlinkSync(part);
+      return { file: null, frames, received, seconds: frames / fps, error: "stopped and discarded" };
+    }
+    await (ffmpeg.stdin as import("bun").FileSink).end();
+    const code = await ffmpeg.exited;
+    if (code !== 0 || !existsSync(part)) {
+      const why = (await new Response(ffmpeg.stderr as ReadableStream).text()).trim().split("\n").slice(-3).join(" ");
+      if (existsSync(part)) unlinkSync(part);
+      return { file: null, frames, received, seconds: frames / fps, error: `ffmpeg failed (${code}): ${why}` };
+    }
+    renameSync(part, file);
+    return { file, frames, received, seconds: frames / fps, ...(error ? { error } : {}) };
+  };
+
+  const done = run();
+  return {
+    file,
+    started: Date.now(),
+    seconds: options.seconds,
+    get frames() { return Math.min(rate.written, maxFrames); },
+    get received() { return received; },
+    stop: () => abort.abort(),
+    kill: () => { killed = true; abort.abort(); },
+    done,
+  };
+}
+
+/** The console's recordings: at most one per agent. */
+export class Recorder {
+  private readonly active = new Map<string, Recording>();
+  /** How the last recording of each agent ended, for the page to say. */
+  private readonly ended = new Map<string, RecordResult>();
+
+  constructor(readonly home: string, readonly env: Record<string, string | undefined> = process.env) {
+    sweepPartials(home);
+  }
+
+  /** Start recording `agent`; why not as a string. */
+  start(agent: string, source: Source, asked: { seconds?: number; scale?: number }): Recording | string {
+    if (this.active.has(agent)) return "This agent is already being recorded.";
+    const ffmpeg = ffmpegBinary(this.env);
+    if (!ffmpeg) return "ffmpeg was not found: install it (brew install ffmpeg) or set WRATHPLUS_FFMPEG.";
+    const limit = maxSeconds(this.env);
+    const seconds = Math.min(limit, Math.max(1, Math.round(asked.seconds ?? limit)));
+    const dir = recordingsDir(this.home, agent);
+    mkdirSync(dir, { recursive: true });
+    try {
+      const free = statfsSync(dir);
+      if (free.bavail * free.bsize < MIN_FREE_BYTES) return "Less than 1 GiB of disk is free; not recording.";
+    } catch {
+      // No statfs here: go on.
+    }
+    const recording = startRecording(source, join(dir, clipName(dir)), { seconds, scale: asked.scale, ffmpeg });
+    this.active.set(agent, recording);
+    this.ended.delete(agent);
+    void recording.done.then((result) => {
+      this.active.delete(agent);
+      this.ended.set(agent, result);
+    });
+    return recording;
+  }
+
+  /** Stop `agent`'s recording and wait for its clip; null when none runs. */
+  async stop(agent: string): Promise<RecordResult | null> {
+    const recording = this.active.get(agent);
+    if (!recording) return null;
+    recording.stop();
+    return recording.done;
+  }
+
+  /** What the page shows: the recording running, or how the last one ended. */
+  status(agent: string) {
+    const r = this.active.get(agent);
+    const active = r ? { started: new Date(r.started).toISOString(), seconds: r.seconds, frames: r.frames, received: r.received, name: r.file.split("/").pop()! } : null;
+    return { active, last: this.ended.get(agent) ?? null, maxSeconds: maxSeconds(this.env), ffmpeg: ffmpegBinary(this.env) !== null };
+  }
+
+  /** Finish every recording (keeping the clips), for a clean shutdown. */
+  async stopAll(): Promise<void> {
+    await Promise.all([...this.active.keys()].map((a) => this.stop(a)));
+  }
+}

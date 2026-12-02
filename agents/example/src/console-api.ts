@@ -7,6 +7,9 @@
 //   PUT    /api/attached/:id           the same
 //   DELETE /api/attached/:id           forget it (nothing else is touched)
 //   POST   /api/maps/export            run `wrathplus maps export` into the map cache (maps.ts)
+//   POST   /api/agents/:id/record      { seconds?, scale? }       record its client (recordings.ts)
+//   POST   /api/agents/:id/record/stop                            finish the clip
+//   DELETE /api/agents/:id/recordings/:name                       delete a clip
 //
 // Accounts, passwords, tokens and the registry belong to the launcher's CLI (`wrathplus-manager
 // agents`); this file only edits the console's own records (agent-config.ts). Any page in the
@@ -30,6 +33,8 @@ import {
 } from "./agent-config.ts";
 import { checkLogSource } from "../../console/server/log-source.ts";
 import { addAgent, loadAgents, removeAgent } from "./manager.ts";
+import { deleteClip, type Recorder } from "../../console/server/recordings.ts";
+import type { SourceOf } from "../../console/server/video.ts";
 
 export interface ApiContext {
   home: string;
@@ -43,6 +48,10 @@ export interface ApiContext {
   stillRunning: (account: string) => Promise<string | null>;
   /** `POST /api/maps/export`: start `wrathplus maps export` into the console's map cache. */
   exportMaps?: () => Response;
+  /** The agents' recordings and where each agent's client is (video.ts); without them, no
+   *  recording routes. */
+  recorder?: Recorder;
+  sourceOf?: SourceOf;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -190,18 +199,46 @@ function attachedRoute(request: Request, id: string | null, input: Record<string
   return fail(405, "Method not allowed.");
 }
 
+/** Recording: start (`seconds` up to the console's limit, `scale` 0.1-1), stop, delete a clip. */
+async function videoRoute(request: Request, id: string, rest: string, ctx: ApiContext): Promise<Response> {
+  const source = ctx.sourceOf?.(id);
+  if (!ctx.recorder || !source) return fail(404, "No such agent.");
+  const input = await body(request);
+  if (request.method === "POST" && rest === "record") {
+    const seconds = input.seconds == null ? undefined : Number(input.seconds);
+    if (seconds !== undefined && !(Number.isFinite(seconds) && seconds >= 1)) throw new Invalid("Seconds: a number of at least 1.");
+    const scale = input.scale == null ? undefined : Number(input.scale);
+    if (scale !== undefined && !(scale >= 0.1 && scale <= 1)) throw new Invalid("Scale: from 0.1 to 1.");
+    const started = ctx.recorder.start(id, source, { seconds, scale });
+    if (typeof started === "string") return fail(409, started);
+    return Response.json({ recording: started.file.split("/").pop(), seconds: started.seconds }, { status: 201 });
+  }
+  if (request.method === "POST" && rest === "record/stop") {
+    const result = await ctx.recorder.stop(id);
+    if (!result) return fail(409, "Nothing is being recorded.");
+    return Response.json({ clip: result.file?.split("/").pop() ?? null, frames: result.frames, seconds: result.seconds, error: result.error ?? null });
+  }
+  const clip = rest.match(/^recordings\/([^/]+)$/);
+  if (request.method === "DELETE" && clip) {
+    return deleteClip(ctx.home, id, decodeURIComponent(clip[1]!)) ? Response.json({ deleted: clip[1] }) : fail(404, "No such clip.");
+  }
+  return fail(405, "Method not allowed.");
+}
+
 /** A mutating `/api/...` request: its response, or null when no route here matches. */
 export async function mutate(request: Request, path: string, ctx: ApiContext): Promise<Response | null> {
   const launcher = path.match(/^\/api\/agents(?:\/([^/]+))?$/);
   const attached = path.match(/^\/api\/attached(?:\/([^/]+))?$/);
   const maps = path === "/api/maps/export" && ctx.exportMaps;
-  if (!launcher && !attached && !maps) return null;
+  const video = path.match(/^\/api\/agents\/([^/]+)\/(record|record\/stop|recordings\/[^/]+)$/);
+  if (!launcher && !attached && !maps && !video) return null;
   const refused = refusal(request, ctx.port, ctx.consoleToken);
   if (refused) return refused;
   if (maps) return request.method === "POST" ? maps() : fail(405, "Method not allowed.");
-  const key = (launcher ?? attached)![1];
+  const key = (launcher ?? attached ?? video)![1];
   try {
     const id = key === undefined ? null : decodeURIComponent(key);
+    if (video) return await videoRoute(request, id!, video[2]!, ctx);
     if (launcher) return await launcherRoute(request, id, ctx);
     return attachedRoute(request, id, await body(request), ctx);
   } catch (error) {
