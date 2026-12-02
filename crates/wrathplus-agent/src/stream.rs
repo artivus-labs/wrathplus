@@ -11,18 +11,14 @@
 //! the time is when the frame reached the game loop, seconds since the port opened. Frames are
 //! not kept for `/point`; a screenshot is.
 //!
-//! A watcher keeps its place (at most [`MAX_WATCHERS`]) only while it is there and reading: the
-//! socket is written at least every [`Timing::resend`] (the last part again, or before the first a
-//! blank preamble line), so one that left fails a write; a send that cannot finish within
-//! [`Timing::send`] (one that stopped reading) fails too (`peer`); and a stream with no new frame
-//! that encodes for [`Timing::stale`] ends with the closing boundary.
+//! Streams are served on a socket the agent owns (`stream_port`, its own loopback port, to which
+//! the control port's `/stream` redirects), so every write has a deadline; see there for how a
+//! watcher that left or stopped reading loses its place.
 
 use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::render_resource::TextureFormat;
 use serde_json::json;
-use std::io::Write;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -35,7 +31,7 @@ pub(crate) const MAX_WATCHERS: usize = 4;
 /// A readback lands a few frames after it is asked for: it is switched on this much before a
 /// watcher is due, so a watcher below the render rate gets its frames on time.
 pub(crate) const LOOKAHEAD: f64 = 0.1;
-/// How a watcher is kept honest (`serve`); [`Timing::default`] outside tests.
+/// How a watcher is kept honest (`stream_port`); [`Timing::default`] outside tests.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
     /// With no new part for this long, the last one is sent again (before the first, a blank
@@ -44,9 +40,14 @@ pub(crate) struct Timing {
     /// With no new part for this long (no frame, or none that encoded) the stream ends; the
     /// watcher may reconnect.
     pub stale: Duration,
-    /// A single send that cannot finish in this long (a watcher that stopped reading) fails, and
-    /// the watcher is dropped.
-    pub send: Duration,
+    /// Each part (or resend) must be written whole within this long, however the watcher reads:
+    /// one that stopped reading, or reads too slowly, is dropped.
+    pub part: Duration,
+    /// The request's head must arrive within this long.
+    pub head: Duration,
+    /// Installs a write deadline on a watcher's socket (`None` lifts it); a stream is only served
+    /// once this succeeds. `TcpStream::set_write_timeout` outside tests.
+    pub deadline: fn(&std::net::TcpStream, Option<Duration>) -> std::io::Result<()>,
 }
 
 impl Default for Timing {
@@ -54,11 +55,14 @@ impl Default for Timing {
         Timing {
             resend: Duration::from_secs(2),
             stale: Duration::from_secs(10),
-            send: Duration::from_secs(5),
+            part: Duration::from_secs(5),
+            head: Duration::from_secs(5),
+            deadline: std::net::TcpStream::set_write_timeout,
         }
     }
 }
-const BOUNDARY: &str = "wrathplus-frame";
+
+pub(crate) const BOUNDARY: &str = "wrathplus-frame";
 
 /// What a watcher asks for: `fps` (1-60, default 30), `scale` (0-1, default 1) and JPEG `quality`
 /// (1-100, default 75).
@@ -143,6 +147,14 @@ pub(crate) struct Subscription {
 impl Hub {
     fn watchers(&self) -> std::sync::MutexGuard<'_, Vec<Watcher>> {
         self.watchers.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A hub keeping its watchers to `timing`.
+    pub(crate) fn with_timing(timing: Timing) -> Self {
+        Hub {
+            timing,
+            ..Default::default()
+        }
     }
 
     /// Watch at `fps`, or `None` when [`MAX_WATCHERS`] already do.
@@ -282,65 +294,8 @@ pub(crate) fn encode(raw: &Raw, scale: f32, quality: u8) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
-/// Serve one watcher until it hangs up, stops reading, or has had no new frame for
-/// [`Timing::stale`]. The response is written by hand on the request's socket so each part is
-/// flushed whole as it is made; the socket (`peer`) gets a send timeout and is shut down at the
-/// end. `local` is this port's address, to find the socket by.
-pub(crate) fn serve(hub: &Arc<Hub>, request: tiny_http::Request, ask: Ask, local: SocketAddr) {
-    let Some(watch) = hub.subscribe(ask.fps) else {
-        let body = json!({"error": format!("{MAX_WATCHERS} streams are open; close one")});
-        let _ = request.respond(
-            tiny_http::Response::from_data(body.to_string().into_bytes())
-                .with_status_code(503)
-                .with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .expect("static header"),
-                ),
-        );
-        return;
-    };
-    let timing = hub.timing;
-    let peer = request
-        .remote_addr()
-        .and_then(|remote| crate::peer::Peer::find(local, *remote));
-    if let Some(peer) = &peer {
-        peer.send_timeout(timing.send);
-    }
-    let mut out = request.into_writer();
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={BOUNDARY}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\nX-Stream-Fps: {}\r\n\r\n",
-        ask.fps
-    );
-    let mut ok = out
-        .write_all(head.as_bytes())
-        .and_then(|()| out.flush())
-        .is_ok();
-    // Before the first part, a blank line: the multipart preamble, which readers skip.
-    let mut last: Vec<u8> = b"\r\n".to_vec();
-    let mut fresh = Instant::now();
-    while ok {
-        let new = watch
-            .next(timing.resend)
-            .and_then(|raw| part(&raw, ask).ok());
-        if let Some(part) = new {
-            last = part;
-            fresh = Instant::now();
-        } else if fresh.elapsed() >= timing.stale {
-            let _ = write!(out, "--{BOUNDARY}--\r\n").and_then(|()| out.flush());
-            break;
-        }
-        ok = out.write_all(&last).and_then(|()| out.flush()).is_ok();
-    }
-    drop(watch);
-    drop(out);
-    if let Some(peer) = peer {
-        peer.shutdown();
-    }
-}
-
 /// One frame as a multipart part: its headers (`X-Agent-Frame`), the JPEG and the line after.
-fn part(raw: &Raw, ask: Ask) -> Result<Vec<u8>, String> {
+pub(crate) fn part(raw: &Raw, ask: Ask) -> Result<Vec<u8>, String> {
     let jpeg = encode(raw, ask.scale, ask.quality)?;
     let (width, height) = crate::look::scaled(raw.width, raw.height, ask.scale);
     let meta = json!({"frame": raw.seq, "time": (raw.time * 1000.0).round() / 1000.0,
@@ -436,4 +391,4 @@ pub(crate) fn drive(
 
 #[cfg(test)]
 #[path = "stream_tests.rs"]
-mod tests;
+pub(crate) mod tests;

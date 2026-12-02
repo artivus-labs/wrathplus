@@ -6,7 +6,7 @@
 //   GET /api/agents/:id/recordings                    the clips, and the recording running
 //   GET /api/agents/:id/recordings/:name[?download=1] one clip (byte ranges, for seeking)
 
-import { clipFile, listClips, type Recorder, type Source } from "./recordings.ts";
+import { clipFile, listClips, openStream, type Recorder, type Source } from "./recordings.ts";
 
 /** An agent's control port and token, or null for no such agent (or no token to send). */
 export type SourceOf = (id: string) => Source | null;
@@ -26,7 +26,7 @@ async function stream(source: Source, url: URL, signal: AbortSignal): Promise<Re
   });
   let upstream: Response;
   try {
-    upstream = await fetch(`${source.url}/stream?${query}`, { headers: { Authorization: `Bearer ${source.token}` }, signal });
+    upstream = await openStream(source, query, signal);
   } catch {
     return Response.json({ error: "the client did not answer" }, { status: 502 });
   }

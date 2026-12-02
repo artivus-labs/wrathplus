@@ -7,7 +7,7 @@
 //! | `GET /status` | client state (login, character select, in world), `cinematic`, in world the player, where routes come from (`nav`) and the contract kept to (`contract`) |
 //! | `POST /lua[?budget=N]` | run the body in the UI's Lua; values, `print` output or the error |
 //! | `GET /screenshot[?scale=0.5][&format=jpeg[&quality=85]]` | the next rendered frame, PNG or JPEG; its camera and player in the `X-Agent-Frame` header (`look`) |
-//! | `GET /stream[?fps=30][&scale=1][&quality=75]` | a headless client's frames live as MJPEG (`multipart/x-mixed-replace`), read back only while watched (`stream`) |
+//! | `GET /stream[?fps=30][&scale=1][&quality=75]` | `307` to the stream's own loopback port (same token and contract), which sends a headless client's frames live as MJPEG (`multipart/x-mixed-replace`), read back only while watched (`stream`, `stream_port`) |
 //! | `GET /point?u=…&v=…[&frame=N]` | what is at pixel (u, v) of a screenshot: a world point, or the bearing (`point`) |
 //! | `GET /events[?since=N][&wait_ms=M][&limit=K][&names=A,B_][&exclude=C*]` | UI events after cursor `N`, long-polling, filtered by name |
 //! | `GET /view?token=…` | a read-only page for people: the live frame, the character, events and the agent's Lua |
@@ -63,7 +63,6 @@ mod look;
 mod lua;
 mod nav;
 mod npc;
-mod peer;
 mod point;
 mod quest_poi;
 mod search;
@@ -72,6 +71,7 @@ mod stock_api;
 #[cfg(test)]
 mod stock_extract;
 mod stream;
+mod stream_port;
 mod taxi;
 mod world;
 mod zones;

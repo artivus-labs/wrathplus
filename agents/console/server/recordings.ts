@@ -132,12 +132,37 @@ export interface Recording {
   done: Promise<RecordResult>;
 }
 
+const LOOPBACK = ["127.0.0.1", "localhost", "[::1]"];
+
+/**
+ * A client's `GET /stream`: the control port redirects (307) to the client's own stream port,
+ * where every write has a deadline (crates/wrathplus-agent/src/stream_port.rs). The redirect is
+ * followed here, by hand, so the token goes with it, and only to this computer. A client that
+ * streams on the control port itself (none now) or has no stream answers as it is.
+ */
+export async function openStream(source: Source, query: URLSearchParams, signal: AbortSignal): Promise<Response> {
+  const headers = { Authorization: `Bearer ${source.token}` };
+  const first = await fetch(`${source.url}/stream?${query}`, { headers, signal, redirect: "manual" });
+  if (![301, 302, 303, 307, 308].includes(first.status)) return first;
+  await first.body?.cancel();
+  let to: URL | null = null;
+  try {
+    to = new URL(first.headers.get("Location") ?? "", source.url);
+  } catch {
+    to = null;
+  }
+  if (!to || to.protocol !== "http:" || !LOOPBACK.includes(to.hostname)) {
+    return Response.json({ error: "the client's stream redirect does not stay on this computer" }, { status: 502 });
+  }
+  return fetch(to, { headers, signal, redirect: "error" });
+}
+
 /** A client's frames: its `/stream`, else (a client built before it) screenshots polled three at a
  *  time, about 9 a second, each new capture once. `said` hears which. */
 async function* framesOf(source: Source, asked: { fps: number; scale: number; quality: number }, signal: AbortSignal, said: (from: "stream" | "screenshots") => void): AsyncGenerator<Part> {
   const headers = { Authorization: `Bearer ${source.token}` };
   const query = new URLSearchParams({ fps: String(asked.fps), scale: String(asked.scale), quality: String(asked.quality) });
-  const response = await fetch(`${source.url}/stream?${query}`, { headers, signal });
+  const response = await openStream(source, query, signal);
   const boundary = boundaryOf(response.headers.get("Content-Type"));
   if (response.ok && boundary && response.body) {
     said("stream");

@@ -90,6 +90,12 @@ const client = Bun.serve({
   async fetch(request) {
     if (request.headers.get("Authorization") !== `Bearer ${TOKEN}`) return new Response("no", { status: 401 });
     const path = new URL(request.url).pathname;
+    // As the client's control port answers: 307 to its stream port (here this same server), or
+    // a redirect off this computer, which must not be followed with the token.
+    if (path === "/redirect/stream") {
+      return new Response(null, { status: 307, headers: { Location: `http://127.0.0.1:${client.port}/stream${new URL(request.url).search}` } });
+    }
+    if (path === "/away/stream") return new Response(null, { status: 307, headers: { Location: "http://example.invalid/stream" } });
     // One frame, then the response stays open with nothing more (a client that stalled).
     if (path === "/stall/stream") {
       const body = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(part(jpeg, { frame: 1, time: 5, width: 64, height: 36 }))); } });
@@ -227,3 +233,12 @@ test("a stall after the first frame repeats it to the clip's end and says so", a
   expect(Math.abs(stopped.seconds - stopped.stalled)).toBeLessThanOrEqual(0.05 + 1 / 30);
   // About 2.6 s of real time; a loaded machine stretches the waits around it.
 }, 20_000);
+
+test("the control port's redirect to the stream port is followed with the token, and only on this computer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wp-rec-"));
+  const followed = await startRecording({ ...source, url: `${source.url}/redirect` }, join(dir, "r.mp4"), { seconds: 0.5, ffmpeg: fakeFfmpeg }).done;
+  expect(followed).toMatchObject({ file: join(dir, "r.mp4"), source: "stream", frames: 15 });
+  const away = await startRecording({ ...source, url: `${source.url}/away` }, join(dir, "a.mp4"), { seconds: 0.5, ffmpeg: fakeFfmpeg }).done;
+  expect(away.file).toBeNull();
+  expect(away.error).toContain("502");
+});

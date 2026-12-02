@@ -26,8 +26,6 @@ wrathplus-formats = { path = "../wrathplus-formats", default-features = false }
 mlua = { version = "0.11", features = ["lua51", "vendored"] }
 # A small blocking HTTP server on its own threads; the game loop only answers queued requests.
 tiny_http = "0.12"
-# The /stream socket's send timeout and shutdown (`peer`): tiny_http exposes only a writer.
-libc = "0.2"
 serde_json = "1"
 crossbeam-channel = "0.5"
 # PNG encoding (and the optional downscale) of screenshots, off the main thread.
