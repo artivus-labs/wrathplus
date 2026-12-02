@@ -141,8 +141,8 @@ How places are chosen (`src/AgentNavServices.h`, tested against a fixture by the
   (`FactionTemplateEntry::IsFriendlyTo`), are counted in 80-yard squares; a square with 3 or more
   is a spot: `entry` its most common creature, `x y z` the spawn nearest the square's mean,
   `members` how many, `level` their templates' range, the name their names, most common first.
-  Nearest first, at most `AgentNav.MaxServices`; asked with other kinds, the spots follow their
-  places.
+  Nearest first. An answer holds at most `AgentNav.MaxServices` places in all: asked with other
+  kinds, their places come first and the spots take the room left (none when they fill it).
 
 The spawn table is read once at startup, on the world thread, from what ObjectMgr has already
 loaded (no database query, then or per request), and handed to the module's thread, which answers

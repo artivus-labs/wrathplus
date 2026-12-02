@@ -215,15 +215,11 @@ private:
             done.map = job.map;
             if (job.request.verb == AgentNav::Verb::Services)
             {
-                std::vector<AgentNav::Place> places = AgentNav::SelectServices(spawns, job.services);
-                // Hunting spots follow the other kinds' places, each spot's centre kept here.
+                // Hunting spots follow the other kinds' places under the one cap, each spot's
+                // centre kept here.
                 std::vector<AgentNav::Spawn> centres;
-                if (job.services.kinds & AgentNav::KindHunt)
-                {
-                    std::vector<AgentNav::Place> const spots = AgentNav::SelectHunts(hunts, job.services, centres);
-                    places.insert(places.end(), spots.begin(), spots.end());
-                }
-                done.lines = AgentNav::ServiceReply(job.request.id, places, AgentNav::kMaxPayload);
+                done.lines = AgentNav::ServiceReply(job.request.id,
+                    AgentNav::SelectAnswer(spawns, hunts, job.services, centres), AgentNav::kMaxPayload);
                 done.ms = uint32(NowMs() - began);
                 std::lock_guard<std::mutex> guard(_lock);
                 _done.push_back(std::move(done));

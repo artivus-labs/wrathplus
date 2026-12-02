@@ -16,8 +16,9 @@
 // with at least kHuntMembers is a spot. Its place: entry, the most common template there; x, y, z,
 // the member spawn nearest the square's mean (standing ground, not the middle of a rock);
 // members, how many; level, "<min>-<max>" of their templates (or "<n>"); the name, the templates'
-// names, most common first, comma separated. Nearest first, at most the query's cap; asked with
-// other kinds, the spots follow their places (the client orders an answer by distance anyway).
+// names, most common first, comma separated. Nearest first. One answer holds at most the query's
+// cap in all (SelectAnswer): asked with other kinds, their places come first and the spots take
+// what room is left, none when they fill it (the client orders an answer by distance anyway).
 #ifndef MOD_AGENT_NAV_HUNT_H
 #define MOD_AGENT_NAV_HUNT_H
 
@@ -226,6 +227,23 @@ inline std::vector<Place> SelectHunts(HuntTable const& table, ServiceQuery const
         out.push_back(std::move(p));
     }
     return out;
+}
+
+// The whole answer to a services question: the services' places (SelectServices), then, when
+// `hunt` is asked, the hunting spots in the room left under the one cap they share (none when
+// the services fill it). `centres` keeps the spots' centres and must outlive the places.
+inline std::vector<Place> SelectAnswer(std::vector<Spawn> const& spawns, HuntTable const& hunts, ServiceQuery const& q,
+    std::vector<Spawn>& centres)
+{
+    std::vector<Place> places = SelectServices(spawns, q);
+    centres.clear();
+    if (!(q.kinds & KindHunt) || places.size() >= q.cap)
+        return places;
+    ServiceQuery rest = q;
+    rest.cap = q.cap - places.size();
+    std::vector<Place> const spots = SelectHunts(hunts, rest, centres);
+    places.insert(places.end(), spots.begin(), spots.end());
+    return places;
 }
 }
 

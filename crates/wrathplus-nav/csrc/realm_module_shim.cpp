@@ -338,41 +338,8 @@ void QueryMarks(std::vector<std::string_view>& w, AgentNav::ServiceQuery& q)
     }
 }
 
-// A query: "kinds map phase x y radius class cap faction our friendly hostile [enemy...]", with an
-// "@e,e,..." word of active events and "+word=n" marks (QueryMarks) anywhere.
-AgentNav::ServiceQuery Query(const char* query)
-{
-    std::vector<std::string_view> w = Words(query);
-    AgentNav::ServiceQuery q;
-    QueryMarks(w, q);
-    for (long const e : Events(w))
-        q.activeEvents.push_back(static_cast<std::uint16_t>(e));
-    std::sort(q.activeEvents.begin(), q.activeEvents.end());
-    q.kinds = AgentNav::ParseKinds(w[0]);
-    q.map = U(w[1]);
-    q.phaseMask = U(w[2]);
-    q.x = F(w[3]);
-    q.y = F(w[4]);
-    q.radius = F(w[5]);
-    q.playerClass = static_cast<std::uint8_t>(U(w[6]));
-    q.cap = U(w[7]);
-    q.faction = FactionFrom(w, 8);
-    return q;
-}
-}
-
-extern "C" {
-
-// The module's answer for a fixture spawn table and a query, as reply lines (newline-separated).
-// spawns: one per line, "entry map phase x y z flags trainerClass profession faction our friendly
-// hostile [enemy...] name"
-// (the name is one word, underscores for spaces); query: "kinds map phase x y radius class cap
-// faction our friendly hostile [enemy...]", kinds a comma list as on the wire. Either may hold an
-// "@e,e,..." word anywhere: a spawn's game events (negative: out while the event is not), the
-// query's active events. A spawn may hold "+word" marks anywhere (Marks): a mailbox, an
-// auctioneer's house, a portal's volume, destination and requirements (PortalMark); the query
-// "+team=", "+dungeon=", "+raid=" (QueryMarks).
-int realm_services(const char* spawns, const char* query, char* out, int out_len)
+// A fixture spawn table, one spawn a line (realm_services' format).
+std::vector<AgentNav::Spawn> SpawnTable(const char* spawns)
 {
     std::vector<AgentNav::Spawn> table;
     std::string_view rest(spawns);
@@ -413,6 +380,46 @@ int realm_services(const char* spawns, const char* query, char* out, int out_len
                 c = ' ';
         table.push_back(s);
     }
+    return table;
+}
+
+// A query: "kinds map phase x y radius class cap faction our friendly hostile [enemy...]", with an
+// "@e,e,..." word of active events and "+word=n" marks (QueryMarks) anywhere.
+AgentNav::ServiceQuery Query(const char* query)
+{
+    std::vector<std::string_view> w = Words(query);
+    AgentNav::ServiceQuery q;
+    QueryMarks(w, q);
+    for (long const e : Events(w))
+        q.activeEvents.push_back(static_cast<std::uint16_t>(e));
+    std::sort(q.activeEvents.begin(), q.activeEvents.end());
+    q.kinds = AgentNav::ParseKinds(w[0]);
+    q.map = U(w[1]);
+    q.phaseMask = U(w[2]);
+    q.x = F(w[3]);
+    q.y = F(w[4]);
+    q.radius = F(w[5]);
+    q.playerClass = static_cast<std::uint8_t>(U(w[6]));
+    q.cap = U(w[7]);
+    q.faction = FactionFrom(w, 8);
+    return q;
+}
+}
+
+extern "C" {
+
+// The module's answer for a fixture spawn table and a query, as reply lines (newline-separated).
+// spawns: one per line, "entry map phase x y z flags trainerClass profession faction our friendly
+// hostile [enemy...] name"
+// (the name is one word, underscores for spaces); query: "kinds map phase x y radius class cap
+// faction our friendly hostile [enemy...]", kinds a comma list as on the wire. Either may hold an
+// "@e,e,..." word anywhere: a spawn's game events (negative: out while the event is not), the
+// query's active events. A spawn may hold "+word" marks anywhere (Marks): a mailbox, an
+// auctioneer's house, a portal's volume, destination and requirements (PortalMark); the query
+// "+team=", "+dungeon=", "+raid=" (QueryMarks).
+int realm_services(const char* spawns, const char* query, char* out, int out_len)
+{
+    std::vector<AgentNav::Spawn> const table = SpawnTable(spawns);
     AgentNav::ServiceQuery const q = Query(query);
     std::string joined;
     for (std::string const& line : AgentNav::ServiceReply(9, AgentNav::SelectServices(table, q), AgentNav::kMaxPayload))
@@ -420,12 +427,14 @@ int realm_services(const char* spawns, const char* query, char* out, int out_len
     return Put(joined, out, out_len);
 }
 
-// The module's hunting spots (AgentNavHunt.h) for a fixture of huntable spawns and a query, as
-// reply lines, after the other kinds' places (as the module answers). mobs: one per line, "entry
-// map phase x y z minLevel maxLevel faction our friendly hostile [enemy...] name" (the name one
-// word, underscores for spaces); query: as realm_services', its level a "+level=" mark.
-int realm_hunts(const char* mobs, const char* query, char* out, int out_len)
+// The module's whole answer (AgentNavHunt.h SelectAnswer: the services, then the hunting spots
+// in the room left under the one cap) for a fixture spawn table (as realm_services'), a fixture of
+// huntable spawns and a query, as reply lines. mobs: one per line, "entry map phase x y z
+// minLevel maxLevel faction our friendly hostile [enemy...] name" (the name one word, underscores
+// for spaces); query: as realm_services', its level a "+level=" mark.
+int realm_answer(const char* spawns, const char* mobs, const char* query, char* out, int out_len)
 {
+    std::vector<AgentNav::Spawn> services = SpawnTable(spawns);
     AgentNav::HuntTable table;
     std::string_view rest(mobs);
     while (!rest.empty())
@@ -450,7 +459,7 @@ int realm_hunts(const char* mobs, const char* query, char* out, int out_len)
     std::vector<AgentNav::Spawn> centres;
     std::string joined;
     for (std::string const& line :
-        AgentNav::ServiceReply(9, AgentNav::SelectHunts(table, q, centres), AgentNav::kMaxPayload))
+        AgentNav::ServiceReply(9, AgentNav::SelectAnswer(services, table, q, centres), AgentNav::kMaxPayload))
         joined += (joined.empty() ? "" : "\n") + line;
     return Put(joined, out, out_len);
 }

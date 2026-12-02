@@ -7,7 +7,8 @@ use std::ffi::{c_char, c_int, CString};
 
 extern "C" {
     fn realm_parse(payload: *const c_char, out: *mut c_char, out_len: c_int) -> c_int;
-    fn realm_hunts(
+    fn realm_answer(
+        spawns: *const c_char,
         mobs: *const c_char,
         query: *const c_char,
         out: *mut c_char,
@@ -144,9 +145,20 @@ fn mobs() -> String {
 
 /// The module's spots for a level `level` human at the origin, read back by the client.
 fn spots(level: u32, cap: u32) -> Vec<Place> {
-    let query = format!("hunt 0 1 0 0 2000 8 {cap} {HUMAN} +level={level}");
+    answer(
+        "",
+        &format!("hunt 0 1 0 0 2000 8 {cap} {HUMAN} +level={level}"),
+    )
+}
+
+/// The module's whole answer over the service `spawns` (realm_services' fixture format) and the
+/// hunt fixture, read back by the client.
+fn answer(spawns: &str, query: &str) -> Vec<Place> {
+    let spawns = CString::new(spawns).unwrap();
     let (mobs, query) = (CString::new(mobs()).unwrap(), CString::new(query).unwrap());
-    let lines = text(|out, len| unsafe { realm_hunts(mobs.as_ptr(), query.as_ptr(), out, len) });
+    let lines = text(|out, len| unsafe {
+        realm_answer(spawns.as_ptr(), mobs.as_ptr(), query.as_ptr(), out, len)
+    });
     let mut collect = Collect::default();
     let mut done = None;
     for line in lines.split('\n') {
@@ -157,6 +169,45 @@ fn spots(level: u32, cap: u32) -> Vec<Place> {
         done = collect.push(line).unwrap();
     }
     done.expect("the last line completes the answer")
+}
+
+/// Three Alliance vendors within 30 yards of the origin, for questions of both kinds.
+fn vendors() -> String {
+    [
+        "1 0 1 10 0 0 0x80 0 0",
+        "2 0 1 20 0 0 0x80 0 0",
+        "3 0 1 30 0 0 0x80 0 0",
+    ]
+    .iter()
+    .map(|row| format!("{row} {ALLIANCE} Vendor"))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// A question of services and hunting spots shares one cap: the services first, the spots in the
+/// room left, and none when the services fill it, each line counting the answer as sent.
+#[test]
+fn services_and_hunting_spots_share_one_cap() {
+    let ask = |cap: u32| {
+        answer(
+            &vendors(),
+            &format!("vendor,hunt 0 1 0 0 2000 8 {cap} {HUMAN} +level=23"),
+        )
+        .into_iter()
+        .map(|p| format!("{} {}", p.kind, p.entry))
+        .collect::<Vec<_>>()
+    };
+    // Either kind alone fills a cap of 2 (three vendors, two camps).
+    assert_eq!(ask(2), ["vendor 1", "vendor 2"]);
+    assert_eq!(ask(1), ["vendor 1"]);
+    assert_eq!(ask(4), ["vendor 1", "vendor 2", "vendor 3", "hunt 48"]);
+    assert_eq!(
+        ask(5),
+        ["vendor 1", "vendor 2", "vendor 3", "hunt 48", "hunt 116"]
+    );
+    assert_eq!(spots(23, 2).len(), 2);
+    // (`answer` reads every line through Collect, which refuses one whose count is not the
+    // number of lines sent.)
 }
 
 fn summary(places: &[Place]) -> Vec<String> {
