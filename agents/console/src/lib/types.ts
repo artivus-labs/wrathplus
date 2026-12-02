@@ -1,5 +1,7 @@
 import type { LogSource } from "../../server/log-source";
-export type { LogSource };
+import type { MapsAnswer } from "../../server/maps";
+import type { NearbyAnswer, NearbyUnit } from "../../server/nearby";
+export type { LogSource, MapsAnswer, NearbyAnswer, NearbyUnit };
 
 // The console API's shapes (served by agents/example/src/dashboard.ts). `Status` is the client's
 // control-port `GET /status` body, passed through verbatim.
@@ -14,10 +16,16 @@ export interface Player {
   map_x: number | null; map_y: number | null; target: string | null;
 }
 
+/** `/status.world` (crates/wrathplus-agent/src/console.rs): the map id, world position and facing,
+ *  the area under the player and its zone (`AreaTable.dbc` ids); null out of the world. A client
+ *  built before it has no `world` key at all. */
+export interface World { map: number; x: number; y: number; z: number; facing: number; area_id: number | null; zone_id: number | null }
+
 export interface Status {
   state: string; in_world: boolean; cinematic: boolean; ui_ready?: boolean; time: number;
   contract: string | null; nav?: { source: string; detail?: string };
   player: Player | null;
+  world?: World | null;
 }
 
 /** Spend in USD as the harness records it: its current session, since local midnight, and every

@@ -100,6 +100,27 @@ export function clientBinary(home: string, env = process.env): string {
   return found;
 }
 
+/** How the console runs `wrathplus maps export` (agents/console/server/maps.ts): the client binary
+ *  (WRATHPLUS_CLIENT, else the Manager's), with the install the Manager launches it on (WOW_DATA and
+ *  WOW_LOCALE from the environment, else manager.json; the Wrath data profile); or why it cannot. */
+export function mapExportCommand(home: string, env = process.env): { command: string[]; env: Record<string, string> } | { error: string } {
+  let binary: string;
+  let config: Partial<ManagerConfig> = {};
+  try {
+    config = managerConfig(home);
+  } catch {
+    // No Manager settings: the environment has to say it all.
+  }
+  try {
+    binary = clientBinary(home, env);
+  } catch (error) {
+    return { error: `No client to export with: ${(error as Error).message}` };
+  }
+  const data = env.WOW_DATA || config.data;
+  if (!data) return { error: "No WoW install known: set WOW_DATA, or set the Manager up (Client page)." };
+  return { command: [binary], env: { WOW_DATA: data, WOW_CLIENT_PROFILE: env.WOW_CLIENT_PROFILE || "wrath", WOW_LOCALE: env.WOW_LOCALE || config.locale || "enUS" } };
+}
+
 /** The realm's navmesh, for AgentMoveTo: WOW_NAV_MMAPS, else the managed server's data folder. */
 export function mmaps(home: string, env = process.env): string | undefined {
   if (env.WOW_NAV_MMAPS) return env.WOW_NAV_MMAPS;

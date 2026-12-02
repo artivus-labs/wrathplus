@@ -296,3 +296,27 @@ fn write_atomic_creates_dirs_and_replaces_whole_files() {
     assert!(!path.with_extension("tmp").exists(), "tmp renamed away");
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+/// The map cache: `$WRATHPLUS_MAP_CACHE` outright, else `cache/maps` in the state folder, so a
+/// client run under an agent's own `$WRATHPLUS_HOME` can still be pointed at the console's cache.
+#[test]
+fn the_map_cache_is_the_named_folder_else_the_state_folders() {
+    let _l = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _c = EnvGuard::unset("WOW_CAPTURE");
+    let _h = EnvGuard::set("WRATHPLUS_HOME", "/state/wrathplus-config");
+    let _m = EnvGuard::unset("WRATHPLUS_MAP_CACHE");
+    assert_eq!(
+        map_cache_dir(),
+        Some(PathBuf::from("/state/wrathplus-config/cache/maps"))
+    );
+    let _e = EnvGuard::set("WRATHPLUS_MAP_CACHE", "");
+    assert_eq!(
+        map_cache_dir(),
+        Some(PathBuf::from("/state/wrathplus-config/cache/maps")),
+        "an empty variable names nothing"
+    );
+    let _n = EnvGuard::set("WRATHPLUS_MAP_CACHE", "/shared/maps");
+    assert_eq!(map_cache_dir(), Some(PathBuf::from("/shared/maps")));
+}

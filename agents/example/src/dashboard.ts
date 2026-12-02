@@ -13,7 +13,9 @@ import { type LogSource, logSourceOf } from "../../console/server/log-source.ts"
 import { type Attached, effectiveSettings, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig } from "./agent-config.ts";
 import { mutate } from "./console-api.ts";
 import { HarnessLogs, type HarnessView } from "../../console/server/harness.ts";
-import { agentDir, loadAgents, type ManagedAgent, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
+import { type ExportCommand, MapCache, type Runner } from "../../console/server/maps.ts";
+import { NearbyReader, yardsOf } from "../../console/server/nearby.ts";
+import { agentDir, loadAgents, type ManagedAgent, mapExportCommand, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
 
 /** An agent the console shows: a launcher agent, or an attached client (its id as `account`), and
  *  where its harness logs are (`logs` in its agent.json or its attached entry; log-source.ts). */
@@ -198,6 +200,9 @@ export interface DashboardOptions {
   dist?: string;
   /** Replaces the `wrathplus-manager` binary for agent changes (tests). */
   manager?: string[];
+  /** Replace how `wrathplus maps export` is found and run (tests). */
+  mapExport?: ExportCommand;
+  mapRunner?: Runner;
 }
 
 /** The app's page with the console token in it, which mutating routes require. */
@@ -213,6 +218,9 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
   // Per server start; only the console's own page carries it (see `console-api.ts`).
   const consoleToken = randomBytes(24).toString("hex");
   const logs = new HarnessLogs(home);
+  // The map art cache (`$WRATHPLUS_MAP_CACHE`, else <state home>/cache/maps) and the zone maps' reads.
+  const maps = new MapCache(home, options.mapExport ?? (() => mapExportCommand(home)), options.mapRunner);
+  const nearby = new NearbyReader();
 
   async function check(agent: Target): Promise<Probe> {
     let token: string;
@@ -275,7 +283,11 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
           const agent = loadAgents(home).find((a) => a.account === account);
           return agent ? stillRunning(home, agent) : "it is not in the registry.";
         };
-        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running });
+        const exportMaps = () => {
+          const run = maps.start();
+          return run.started ? Response.json(maps.answer(), { status: 202 }) : Response.json({ error: run.error }, { status: 409 });
+        };
+        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running, exportMaps });
         return done ?? new Response("Method not allowed", { status: 405 });
       }
       if (path === "/api/harnesses") return Response.json(HARNESSES);
@@ -285,6 +297,15 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
       }
       const harness = logs.route(url, () => targets(home));
       if (harness) return harness;
+      const map = maps.route(url);
+      if (map) return map;
+      const near = path.match(/^\/api\/agents\/([^/]+)\/nearby$/);
+      if (near) {
+        const agent = targets(home).find((a) => a.account === decodeURIComponent(near[1]!));
+        if (!agent) return Response.json({ error: "no such agent" }, { status: 404 });
+        const read = await nearby.read(agent.account, (p) => clientGet(agent, p), yardsOf(url.searchParams.get("yards")));
+        return Response.json(read, { headers: { "Cache-Control": "no-store" } });
+      }
       const quests = await logs.quests(url, () => targets(home), (agent) => (path) => clientGet(agent, path));
       if (quests) return quests;
       const match = path.match(/^\/api\/agents\/([^/]+)(\/frame)?$/);

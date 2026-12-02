@@ -1,7 +1,7 @@
 # WrathPlus agent console: design (E1, issue #238)
 
 Status: design reviewed by Shannon on 2026-11-30; decisions recorded in section 0. Slices 1,
-2, 4 and 8 are built (section 5). The design was drawn as a separate, uncommitted mockup (a SolidJS
+2 and 4 to 8 are built (section 5). The design was drawn as a separate, uncommitted mockup (a SolidJS
 SPA on a fixture-backed server: the two live agents plus an invented 40-agent raid eval and
 20-agent battleground, to design for scale). This file is the text of that design, kept current as
 slices land; game-derived files (map art, frames, captures, screenshots) are never committed.
@@ -329,14 +329,47 @@ file name, or `null` for a row without art (instance floor maps and the like); `
 fingerprints its tiles. A second run decodes nothing whose tiles and PNG are unchanged, and
 rewrites the index only when it differs (files are written under a temporary name and renamed).
 The console's quietening (desaturate, darken, vignette) is applied when drawing, not in the cache.
+The cache's folder is `$WRATHPLUS_MAP_CACHE` when set, on both sides (the client's
+`local_state::map_cache_dir`, the console's `server/maps.ts`), else `cache/maps` under each side's
+state home. Those agree for a dev checkout (the client resolves a linked worktree to its primary
+checkout, as the console's `stateHome` does), but not for a client run under an agent's own
+`$WRATHPLUS_HOME` or an installed binary whose build resolves another checkout; so the console's
+own export always passes `--out` with the folder it reads.
 Art the install holds but cannot read (a corrupt archive, a malformed tile: not twelve 256×256
 tiles) is a failure, named with its reason, and the command exits 1; an earlier export's PNG of it
 stays in the index. Missing art (instance floor maps) is the expected "without art".
-Serving the cache and drawing maps are slice 7. **Before anything runs exports automatically**
-(the launcher or the console, slice 7 or 9), concurrent exports into one cache must be
-coordinated, e.g. a lock file held for the whole export: per-process temporary names keep writers
-from clobbering each other's files, but two writers from different installs or profiles could
-still leave a set of PNGs and an index that do not belong together. A run by hand needs none.
+An export holds an exclusive OS lock on `<cache>/.export.lock` for its whole run, so exports into
+one cache (by hand, the console's Export maps, two installs or profiles) take turns and never
+leave a set of PNGs and an index from different runs; the second says it is waiting. The OS drops
+the lock when its holder exits.
+
+**As built (slice 7, `server/maps.ts`, `server/nearby.ts`, `src/lib/map/`, `src/components/`):**
+the console serves the cache read-only (`GET /api/maps`: the folder, its index and the export's
+state; `GET /api/maps/art/<Name>.png`, only names the index lists with art) and, when it is
+missing, offers **Export maps** (`POST /api/maps/export`, a guarded change: the client binary the
+Manager would launch, on its install, one export at a time). Both maps draw in one world-pixel
+space per map id, WrathBench's minimap grid (`worldmap.ts`, MIT, `third_party/wrathbench/`): the
+painted art is laid over its world rect, which puts every point where the exporter's formula does
+(`tests/map.test.ts`), and a minimap tile source can be added as another `GroundSource` on the same
+grid. Two canvases (the art, redrawn only when the view or an image changes; the marks, when one
+moved half a pixel), DOM buttons for agents and clusters over them. The landing's map is section
+2.1 as designed, with one limit: an agent is placed on its map id's continent art only where that
+art covers it, so the blood elf and draenei starting lands (Eversong, Ghostlands, Azuremyst,
+Bloodmyst: map 530, but outside Outland's art; the game draws them on Eastern Kingdoms and
+Kalimdor through `WorldMapTransforms.dbc`, which the export does not carry) and instances are
+listed under "Not on a map" there. Their own zone map on the agent page still shows them. The agent page's map shows the zone under the player (`world.zone_id`, else the
+smallest zone whose art holds it, else the continent), the agent with its facing, `/nearby`'s
+units and players (120 yd, every 2 s while the page is shown; players who are console agents
+are drawn as agents), and the other console agents on the same map; it follows the agent only when
+it leaves the middle. `/nearby` answers belong to the agent and the map they were asked on
+(`src/lib/map/nearbyfeed.ts`): a switch of agent or map drops what is held (and the hovered unit),
+an answer to a request made before the switch is discarded when it lands, and one whose
+`/nearby.me` is on another map or more than 60 yd from the status position is not applied; an
+agent going offline or stale clears it. The marks redraw when any unit's look changes (name, class,
+reaction, liveness, quest mark) or a mark moves half a pixel. The art images are shared by every
+map on the page, each told when one lands, and a failed image is retried (2 s, doubling to a
+minute) while a map still wants it. A client without `world` in `/status` gets no map and says why; one without
+`/nearby` (404, believed five minutes, as `/quests`) shows agents only.
 
 ### 4.7 Bench tab
 
@@ -365,7 +398,8 @@ over time), legend plus ≤4 direct labels, a table view.
    spend), SSE events; server moves under `agents/console/server/`.
 5. **Control-port reads** (Rust, built): `world` (with `area_id`, `zone_id`), `/nearby`, `/quests`.
 6. **Map export** (Rust, built) into the local cache: `wrathplus maps export` (section 4.6).
-7. **Maps in the console**: clustered world map with table sync; zone map with nearby units.
+7. **Maps in the console** (built): clustered world map with table sync; zone map with nearby
+   units; the cache served read-only, Export maps, the exporter's lock.
 8. **Quests & plan, Rules tabs** (built): the quest log from the client's `/quests`, falling back
    to the scorecard's newest sample; rules by lineage with keeps and costs (`server/rules.ts`);
    repeated log lines folded with a count.

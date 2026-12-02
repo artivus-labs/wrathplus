@@ -5,6 +5,7 @@ import { AgentForm, AttachForm } from "../components/AgentForm";
 import { FleetTable, StateCounts } from "../components/FleetTable";
 import { Icon } from "../components/Icon";
 import { Feed } from "../components/Log";
+import { WorldMap } from "../components/WorldMap";
 import { api } from "../lib/api";
 import { type Filter, type GroupBy, groupAgents, isPlaying, matches, needsAttention, nextSorts, type Sort, type SortKey, sortAgents, totals } from "../lib/fleet";
 import { compact, money, SPEND, SPEND_PERIODS } from "../lib/format";
@@ -45,6 +46,11 @@ export default function Agents() {
   const [chosenView, setChosenView] = createSignal<"cards" | "rows" | null>(stored("view", null));
   const [hovered, setHovered] = createSignal<string | null>(null);
   const [period, setPeriod] = createSignal<SpendPeriod>(stored("spend", "session"));
+  // The map's selection (a clicked cluster): the table and cards show only its agents until cleared.
+  const [selection, setSelection] = createSignal<{ ids: Set<string>; label: string } | null>(null);
+  const select = (ids: string[] | null, label?: string) => setSelection(ids ? { ids: new Set(ids), label: label ?? `${ids.length} on the map` } : null);
+  // Narrow screens show the list or the map, not both.
+  const [mobileMap, setMobileMap] = createSignal(false);
   createEffect(() => store("sorts", sorts()));
   createEffect(() => store("groupBy", groupBy()));
   createEffect(() => store("spend", period()));
@@ -59,7 +65,7 @@ export default function Agents() {
     attention: all().filter(needsAttention).length,
     offline: all().filter((a) => a.badge === "offline").length,
   }));
-  const shown = createMemo(() => sortAgents(all().filter((a) => matches(a, filter(), query(), null)), sorts(), period()));
+  const shown = createMemo(() => sortAgents(all().filter((a) => matches(a, filter(), query(), selection()?.ids ?? null)), sorts(), period()));
   const groups = createMemo(() => groupAgents(shown(), groupBy(), period()));
   const overall = createMemo(() => totals(all(), period()));
 
@@ -137,16 +143,21 @@ export default function Agents() {
               </select>
             </label>
           </Show>
+          <Show when={selection()}>{(s) => (
+            <span class="chip sel-chip"><Icon name="map" size={13} />{s().label}
+              <button class="chip-x" aria-label="Clear the map selection" onClick={() => setSelection(null)}><Icon name="x" size={12} /></button></span>
+          )}</Show>
           <span class="spacer" />
+          <button class="btn ghost only-narrow" onClick={() => setMobileMap(!mobileMap())}><Icon name={mobileMap() ? "list" : "map"} size={15} />{mobileMap() ? "List" : "Map"}</button>
           <div class="segmented icons" aria-label="View">
             <button classList={{ on: view() === "cards" }} onClick={() => chooseView("cards")} aria-label="Cards" title="Cards"><Icon name="grid" /></button>
             <button classList={{ on: view() === "rows" }} onClick={() => chooseView("rows")} aria-label="Rows" title="Rows"><Icon name="list" /></button>
           </div>
         </div>
 
-        <div class="overview">
+        <div class="overview" classList={{ "show-map": mobileMap() }}>
         <div class="overview-list">
-        <Show when={shown().length} fallback={<div class="none"><p>No agents match.</p><button class="linkish" onClick={() => { setQuery(""); setFilter("all"); }}>Clear filters</button></div>}>
+        <Show when={shown().length} fallback={<div class="none"><p>No agents match.</p><button class="linkish" onClick={() => { setQuery(""); setFilter("all"); setSelection(null); }}>Clear filters</button></div>}>
           <Show when={view() === "cards"} fallback={
             <FleetTable groups={groups()} grouped={groupBy() !== "none"} sorts={sorts()} onSort={(k, add) => setSorts(nextSorts(sorts(), k, add))}
               total={totals(shown(), period())} period={period()} hovered={hovered()} onHover={setHovered} now={now()} showGroupCol={groupBy() !== "group" && all().some((a) => a.group)} />
@@ -171,6 +182,7 @@ export default function Agents() {
         </Show>
         </div>
         <aside class="overview-side">
+          <WorldMap agents={all()} hovered={hovered()} onHover={setHovered} selection={selection()?.ids ?? null} onSelect={select} />
           <Feed agents={all()} now={now()} onHover={setHovered} />
         </aside>
         </div>

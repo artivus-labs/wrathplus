@@ -5,6 +5,7 @@ import { Meter, powerKind, Sigil, StateBadge } from "../components/Bits";
 import { Icon } from "../components/Icon";
 import { PlannerLog, Timeline } from "../components/Log";
 import { QuestsPlan, Rules } from "../components/Notes";
+import { ZoneMap } from "../components/ZoneMap";
 import { api } from "../lib/api";
 import { LOG_LABELS } from "../../server/log-source";
 import { ago, compact, duration, HARNESS, model, money, race, SPEND } from "../lib/format";
@@ -134,6 +135,7 @@ function Overview(p: { a: AgentSummary; now: number; onLog: () => void }) {
       <div class="ov">
         <div class="ov-main"><Frame a={p.a} /><Timeline id={p.a.id} now={p.now} onAll={p.onLog} /></div>
         <div class="ov-side">
+          <ZoneMap a={p.a} />
           <section class="panel">
             <header class="panel-head"><h2>Planner</h2><Show when={p.a.last}><span class="dim small">{ago(p.a.last!.at, p.now)}</span></Show></header>
             <Show when={p.a.last} fallback={<p class="empty-line">{p.a.harness.kind === "none" ? "No harness is driving this client." : "The planner has not said anything yet."}</p>}>

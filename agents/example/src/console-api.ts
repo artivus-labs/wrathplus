@@ -6,6 +6,7 @@
 //   POST   /api/attached               { name, url, tokenFile, logs }
 //   PUT    /api/attached/:id           the same
 //   DELETE /api/attached/:id           forget it (nothing else is touched)
+//   POST   /api/maps/export            run `wrathplus maps export` into the map cache (maps.ts)
 //
 // Accounts, passwords, tokens and the registry belong to the launcher's CLI (`wrathplus-manager
 // agents`); this file only edits the console's own records (agent-config.ts). Any page in the
@@ -40,6 +41,8 @@ export interface ApiContext {
   /** Why the agent may still be running, or null once its client is confirmed stopped (nothing
    *  listening on its port) and no harness process of its is alive. Removal fails closed on it. */
   stillRunning: (account: string) => Promise<string | null>;
+  /** `POST /api/maps/export`: start `wrathplus maps export` into the console's map cache. */
+  exportMaps?: () => Response;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -191,9 +194,11 @@ function attachedRoute(request: Request, id: string | null, input: Record<string
 export async function mutate(request: Request, path: string, ctx: ApiContext): Promise<Response | null> {
   const launcher = path.match(/^\/api\/agents(?:\/([^/]+))?$/);
   const attached = path.match(/^\/api\/attached(?:\/([^/]+))?$/);
-  if (!launcher && !attached) return null;
+  const maps = path === "/api/maps/export" && ctx.exportMaps;
+  if (!launcher && !attached && !maps) return null;
   const refused = refusal(request, ctx.port, ctx.consoleToken);
   if (refused) return refused;
+  if (maps) return request.method === "POST" ? maps() : fail(405, "Method not allowed.");
   const key = (launcher ?? attached)![1];
   try {
     const id = key === undefined ? null : decodeURIComponent(key);

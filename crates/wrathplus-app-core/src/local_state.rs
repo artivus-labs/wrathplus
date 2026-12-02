@@ -189,9 +189,15 @@ pub fn logs_dir() -> Option<PathBuf> {
     home().map(|h| h.join("Logs"))
 }
 
-/// `wrathplus-config/cache/maps/`: the world map art `wrathplus maps export` makes from the install
-/// for the agent console (`wrathplus_formats::world_map_area::art`): never shipped or shared.
+/// `$WRATHPLUS_MAP_CACHE`, else `wrathplus-config/cache/maps/`: the world map art `wrathplus maps
+/// export` makes from the install for the agent console (`wrathplus_formats::world_map_area::art`):
+/// never shipped or shared. The variable names the folder outright, so a client whose
+/// `$WRATHPLUS_HOME` is an agent's own home, or an installed binary resolving another checkout, still
+/// writes where the console reads (the console's server passes `--out` itself).
 pub fn map_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("WRATHPLUS_MAP_CACHE").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     home().map(|h| h.join("cache").join("maps"))
 }
 
