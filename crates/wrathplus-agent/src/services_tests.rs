@@ -15,6 +15,8 @@ GetRealZoneText = function() return zone end
 AgentServices = function(kinds)
   -- wp.notice asks for portals on its own; only wp.services' questions are counted here.
   if kinds == "portal" then return {} end
+  -- wp.hunt asks for hunting spots on its own too: a client without the kind.
+  if type(kinds) == "table" and kinds[1] == "hunt" then return nil, 'unknown service kind "hunt"' end
   asks = asks + 1
   local a = table.remove(answers, 1)
   if a == nil then return { pending = true } end
