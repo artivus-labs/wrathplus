@@ -27,14 +27,14 @@
             received_at: 0.0,
         };
         let (snapshot, bare) = ([aura], super::super::native::bare(None));
-        cache.refresh_native(7, &snapshot, (true, false), &bare, (0.0, 0.0));
+        cache.refresh_native(7, &snapshot, (true, false, true), &bare, (0.0, 0.0));
         assert_eq!(cache.list(7).unwrap().len(), 1);
         let version = cache.versions;
-        cache.refresh_native(7, &snapshot, (true, false), &bare, (1.0, 1.0));
+        cache.refresh_native(7, &snapshot, (true, false, true), &bare, (1.0, 1.0));
         assert_eq!(cache.versions, version);
-        cache.refresh_native(7, &snapshot, (false, false), &bare, (1.0, 1.0));
+        cache.refresh_native(7, &snapshot, (false, false, true), &bare, (1.0, 1.0));
         assert!(cache.list(7).unwrap().is_empty());
-        cache.refresh_native(7, &snapshot, (true, false), &bare, (2.0, 2.0));
+        cache.refresh_native(7, &snapshot, (true, false, true), &bare, (2.0, 2.0));
         assert_eq!(cache.list(7).unwrap().len(), 1);
     }
 
@@ -180,7 +180,7 @@
             aura: NativeAura {
                 slot: 63,
                 spell_id: 123,
-                flags: 0x10,
+                flags: 0x11,
                 level: 80,
                 stacks: 2,
                 caster_guid: Some(ME),

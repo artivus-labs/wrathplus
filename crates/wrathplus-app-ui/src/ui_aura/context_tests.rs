@@ -144,7 +144,7 @@ use super::*;
                     aura: NativeAura {
                         slot: 0,
                         spell_id: 123,
-                        flags: 0x10,
+                        flags: 0x11,
                         level: 80,
                         stacks: 1,
                         caster_guid: Some(PET),

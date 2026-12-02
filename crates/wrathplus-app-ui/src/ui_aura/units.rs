@@ -232,7 +232,7 @@ impl UnitAuras {
                             })
                             .collect::<Vec<_>>();
                         let visible = native_visible(guid, store, &stamps);
-                        self.refresh_native(guid, &stamps, (visible, false), ctx, clocks);
+                        self.refresh_native(guid, &stamps, (visible, false, false), ctx, clocks);
                         continue;
                     }
                 }
@@ -240,7 +240,7 @@ impl UnitAuras {
                     // Asked only with a steal mask: nothing else reads it.
                     let attack = ctx.steal != 0 && store.is_some_and(&can_attack);
                     let visible = native_visible(guid, store, auras);
-                    self.refresh_native(guid, auras, (visible, attack), ctx, clocks);
+                    self.refresh_native(guid, auras, (visible, attack, true), ctx, clocks);
                 } else {
                     self.refresh(guid, store, record_ok, group, &buffs_visible, ctx.catalog);
                 }
@@ -283,12 +283,13 @@ impl UnitAuras {
         fire
     }
 
-    /// `gates` is the whole-unit gate and whether the player can attack the unit.
+    /// The tuple is the whole-unit gate, whether the player can attack the unit, and whether it
+    /// is held, so its list keeps only members ([`super::native::held_list`]), not a record's.
     fn refresh_native(
         &mut self,
         guid: u64,
         auras: &[crate::net::wrath_auras::StampedAura],
-        (all_visible, can_attack): (bool, bool),
+        (all_visible, can_attack, held): (bool, bool, bool),
         ctx: &super::native::ListCtx,
         clocks: (f64, f64),
     ) {
@@ -309,7 +310,11 @@ impl UnitAuras {
             }
         }
         self.versions += 1;
-        let (list, flags) = super::native::list(ctx, guid, auras, all_visible, clocks, can_attack);
+        let build = match held {
+            true => super::native::held_list,
+            false => super::native::list,
+        };
+        let (list, flags) = build(ctx, guid, auras, all_visible, clocks, can_attack);
         self.by_guid.insert(
             guid,
             GuidList {

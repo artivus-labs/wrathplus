@@ -29,7 +29,7 @@ pub fn set_for_test(world: &mut World, guid: u64, auras: &[(u8, u32)]) {
 }
 
 /// [`set_for_test`] with each aura's polarity: `AFLAG_POSITIVE` (`0x10`) or `AFLAG_NEGATIVE`
-/// (`0x80`).
+/// (`0x80`), beside effect 0's bit, which a live aura on the wire always carries.
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_signed_for_test(world: &mut World, guid: u64, auras: &[(u8, u32, bool)]) {
     let snapshot = auras
@@ -38,7 +38,7 @@ pub fn set_signed_for_test(world: &mut World, guid: u64, auras: &[(u8, u32, bool
             aura: NativeAura {
                 slot,
                 spell_id,
-                flags: if helpful { 0x10 } else { 0x80 },
+                flags: if helpful { 0x11 } else { 0x81 },
                 level: 80,
                 stacks: 1,
                 caster_guid: None,

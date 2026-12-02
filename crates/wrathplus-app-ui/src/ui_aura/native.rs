@@ -5,6 +5,7 @@ use crate::app_core::session::ObjectStore;
 use crate::app_core::state::PlayerActions;
 use crate::net::wrath_auras::StampedAura;
 use wrathplus_formats::{SpellCatalog, SpellDisplay};
+use wrathplus_protocol::wrath_auras::NativeAura;
 use wrathplus_ui::script::AuraState;
 
 /// Native writer 00727e70 only includes effects marked present in the received aura.
@@ -65,13 +66,16 @@ const AREA_EFFECTS: [u32; 7] = [27, 35, 65, 119, 128, 129, 143];
 
 /// What [`list`] reads beside the auras: the catalog, the object manager's lookup for a caster's
 /// links (`0x60b6a6`), and the player's learned spells and the dispel types they remove, which
-/// the `RAID` list reads as each aura enters it (`0x72c8a1`), and the steal mask `[0xbe5d68]`.
+/// the `RAID` list reads as each aura enters it (`0x72c8a1`), the steal mask `[0xbe5d68]`, and
+/// the player's and its pet's guids.
 pub(super) struct ListCtx<'a> {
     pub(super) catalog: Option<&'a SpellCatalog>,
     pub(super) held: &'a dyn Fn(u64) -> Option<&'a ObjectStore>,
     pub(super) known: Option<&'a BTreeSet<u32>>,
     pub(super) dispels: &'a [u32],
     pub(super) steal: u32,
+    pub(super) me: u64,
+    pub(super) pet: u64,
 }
 
 impl<'a> ListCtx<'a> {
@@ -88,6 +92,8 @@ impl<'a> ListCtx<'a> {
             known,
             dispels,
             steal: 0,
+            me: 0,
+            pet: 0,
         }
     }
 }
@@ -165,6 +171,49 @@ fn in_raid_list(ctx: &ListCtx, d: Option<&SpellDisplay>, spell_id: u32, helpful:
         }
         false => ctx.dispels.contains(&d.dispel),
     })
+}
+
+/// Membership in a held unit's lists (`0x72c510`): an effect bit set (`flags & 7`, `0x72c733`),
+/// then the display filter `0x53d580` past the attributes [`super::shown_in_aura_ui`] tests:
+/// a passive spell only with an effect in `0x76bed0`'s set (all three, active or not);
+/// `AttributesEx5 & 0x8000000` hides a self-cast aura (`AFLAG_CASTER`, the filter's third
+/// argument `flags >> 3 & 1`) and `& 0x10000000` any other; `AttributesEx6 & 0x100000` shows
+/// only the player's or its pet's (`0x5d3390(0)`, the pet module's first guid [inferred]). A
+/// catalog miss stays listed, as in [`super::shown_in_aura_ui`]. Labelled: the `+0x274`
+/// (`RequiredAuraVision`) test `0x4f72e0` is not carried.
+fn listed(ctx: &ListCtx, unit: u64, a: &NativeAura) -> bool {
+    let d = ctx.catalog.and_then(|c| c.get(a.spell_id));
+    let caster = a.caster_guid.unwrap_or(unit);
+    let hide_ex5 = if a.flags & 0x8 != 0 {
+        0x0800_0000
+    } else {
+        0x1000_0000
+    };
+    a.flags & 7 != 0
+        && d.is_none_or(|d| {
+            (d.attributes & 0x40 == 0 || d.effects.iter().any(|e| AREA_EFFECTS.contains(e)))
+                && d.attributes_ex5 & hide_ex5 == 0
+                && (d.attributes_ex6 & 0x10_0000 == 0
+                    || caster != 0 && (caster == ctx.me || caster == ctx.pet))
+        })
+}
+
+/// A held unit's list ([`list`]), its members only ([`listed`]). The roster record's walk
+/// (`0x614a29`) runs neither test.
+pub(super) fn held_list(
+    ctx: &ListCtx,
+    unit: u64,
+    auras: &[StampedAura],
+    all_visible: bool,
+    clocks: (f64, f64),
+    can_attack: bool,
+) -> (Vec<AuraState>, Vec<u8>) {
+    let members: Vec<_> = auras
+        .iter()
+        .filter(|s| listed(ctx, unit, &s.aura))
+        .cloned()
+        .collect();
+    list(ctx, unit, &members, all_visible, clocks, can_attack)
 }
 
 /// `isStealable` (`0x53d680`): a steal mask, the player able to attack the holder
@@ -499,5 +548,72 @@ mod tests {
         assert!(refresh_context(&ctx, &mut list[0], flags[0], true));
         assert!(list[0].stealable);
         assert!(!refresh_context(&ctx, &mut list[0], flags[0], true));
+    }
+
+    /// A held unit's members (`0x72c733`, `0x53d580`); a roster record's walk tests neither.
+    #[test]
+    fn a_held_list_keeps_auras_with_an_effect_bit_that_the_display_filter_shows() {
+        let spell = |id, f: fn(&mut SpellDisplay)| {
+            let mut d = SpellDisplay::default();
+            f(&mut d);
+            (id, d)
+        };
+        let catalog = SpellCatalog::from_displays(std::collections::HashMap::from([
+            spell(1, |_| {}),
+            spell(2, |d| d.attributes = 0x40),
+            spell(3, |d| (d.attributes, d.effects) = (0x40, [6, 0, 35])),
+            spell(4, |d| d.attributes_ex5 = 0x0800_0000),
+            spell(5, |d| d.attributes_ex5 = 0x1000_0000),
+            spell(6, |d| d.attributes_ex6 = 0x10_0000),
+        ]));
+        let ctx = ListCtx {
+            me: 7,
+            pet: 8,
+            ..bare(Some(&catalog))
+        };
+        let stamp = |spell_id, flags, caster_guid| StampedAura {
+            aura: NativeAura {
+                slot: spell_id as u8,
+                spell_id,
+                flags,
+                level: 80,
+                stacks: 0,
+                caster_guid,
+                max_duration_ms: None,
+                remaining_ms: None,
+            },
+            received_at: 0.0,
+        };
+        let rows = [
+            (stamp(1, 0x10, Some(9)), false, "no effect bit"),
+            (stamp(1, 0x14, Some(9)), true, "effect 2's bit"),
+            (stamp(2, 0x11, Some(9)), false, "passive"),
+            (
+                stamp(3, 0x11, Some(9)),
+                true,
+                "passive with an area effect, even inactive",
+            ),
+            (stamp(4, 0x19, None), false, "Ex5 0x8000000, self-cast"),
+            (stamp(4, 0x11, Some(9)), true, "Ex5 0x8000000, another's"),
+            (stamp(5, 0x19, None), true, "Ex5 0x10000000, self-cast"),
+            (stamp(5, 0x11, Some(9)), false, "Ex5 0x10000000, another's"),
+            (stamp(6, 0x11, Some(7)), true, "Ex6 0x100000, the player's"),
+            (stamp(6, 0x11, Some(8)), true, "Ex6 0x100000, the pet's"),
+            (stamp(6, 0x11, Some(9)), false, "Ex6 0x100000, another's"),
+            (stamp(99, 0x11, Some(9)), true, "a catalog miss"),
+        ];
+        for (aura, want, why) in rows {
+            let held = held_list(
+                &ctx,
+                9,
+                std::slice::from_ref(&aura),
+                true,
+                (0.0, 0.0),
+                false,
+            );
+            assert_eq!(held.0.len(), usize::from(want), "{why}");
+            let record = list(&ctx, 9, &[aura], true, (0.0, 0.0), false);
+            assert_eq!(record.0.len(), 1, "a record lists it: {why}");
+        }
     }
 }

@@ -374,6 +374,8 @@ fn feed_auras(
     let held = |guid: u64| index.0.get(&guid).and_then(|&e| stores.get(e).ok());
     let ctx = native::ListCtx {
         steal: mem.book.steal,
+        me: self_guid.0,
+        pet: units.pet.guid(),
         ..native::ListCtx::new(catalog, &held, actions.as_deref(), &mem.book.dispels)
     };
     let can_attack = |unit: &ObjectStore| relations.can_attack(Some(unit), Some(store));
@@ -433,7 +435,7 @@ fn feed_auras(
             &units.commands,
         );
         let attack = ctx.steal != 0 && can_attack(store);
-        list = native::list(
+        list = native::held_list(
             &ctx,
             self_guid.0,
             auras,
