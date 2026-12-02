@@ -9,9 +9,10 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AgentClient } from "../../mcp/src/client.ts";
+import { openTrials, parseLedger } from "../../mcp/src/judge.ts";
 import { judgeFolder, latestSamplesFile, readSamples } from "../../mcp/src/rules.ts";
 import { digestLines, flushNotices, NOTICED, NoticeBatch, passedLua } from "./notice.ts";
-import { readRules, type Review, Reviewer } from "./rules.ts";
+import { HOLD_LUA, holdOf, lastKeep, readRules, type Review, Reviewer, type Seen } from "./rules.ts";
 import { type Frame, OmpRpc } from "./rpc.ts";
 import { ompCli, ompEnv, prepareWorkDir, type Settings, settingsFromEnv, trialRunning } from "./setup.ts";
 import { appendJsonl, totals, usageFromFrame } from "./usage.ts";
@@ -212,11 +213,29 @@ class Player {
       const folder = await this.modulesFolder();
       const dir = this.s.judgeDir ?? (folder ? judgeFolder(folder) : undefined);
       const path = dir ? latestSamplesFile(dir) : undefined;
-      return this.reviewer.review(path ? readSamples(path) : [], readRules(folder, this.s.workDir), Date.now());
+      return this.reviewer.review(path ? readSamples(path) : [], readRules(folder, this.s.workDir), Date.now(), await this.seen(dir));
     } catch (error) {
       this.log(`review: ${(error as Error).message}`);
       return { rules: [] };
     }
+  }
+
+  /** What a stall review shows it is waiting on: the judge's trials under way (its ledger on disk),
+   *  the goal runner's hold, and the journal's last reasoned keep. */
+  async seen(judgeDir: string | undefined): Promise<Seen> {
+    const out: Seen = {};
+    const ledger = judgeDir ? join(judgeDir, "ledger.jsonl") : undefined;
+    if (ledger && existsSync(ledger)) out.trials = openTrials(parseLedger(readFileSync(ledger, "utf8")));
+    const journal = join(this.s.workDir, "notes", "journal.md");
+    const keep = existsSync(journal) ? lastKeep(readFileSync(journal, "utf8")) : undefined;
+    if (keep) out.lastKeep = keep;
+    try {
+      const hold = holdOf(await this.client.lua(HOLD_LUA));
+      if (hold) out.hold = hold;
+    } catch {
+      // The client may be restarting.
+    }
+    return out;
   }
 
   // -- The game's events -------------------------------------------------------------------------

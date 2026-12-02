@@ -22,6 +22,8 @@ import {
   rulesInNotes,
   StallWatch,
   stallText,
+  trialLine,
+  waitingLines,
 } from "../src/rules.ts";
 import { sample, scratch } from "./fixtures.ts";
 
@@ -290,4 +292,15 @@ describe("lineage and keep history", () => {
     // History with nothing kept again: the reframed wording alone.
     expect(decisionRequest(stall, "x", 1, "reviews", { rules: [{ rule: "y" }], now: T })).toBe(decisionRequest(stall, "x", 1));
   });
+});
+
+test("a trial under way reads as one line, with its numbers once a window is scored; holds come apart from trials", () => {
+  const T = Date.UTC(2026, 10, 27, 12);
+  const arm = { windows: 0, xpPerHour: null, deaths: 0 };
+  const t = { trial: 3, module: "move.hop", started: T, windows: 0, validPairs: 0, pairsNeeded: 3, arms: { champion: arm, candidate: arm } };
+  expect(trialLine(t, T + 15 * 60_000)).toBe("trial 3 on move.hop: running 15 min, 0 windows scored, 0 of 3 valid pairs; no window scored yet.");
+  const w = waitingLines([t], T + 15 * 60_000, { reason: "after a death" });
+  expect(w.trials).toHaveLength(1);
+  expect(w.holds).toEqual(['the goal runner is on hold "after a death".']);
+  expect(waitingLines([], T)).toEqual({ trials: [], holds: [] });
 });

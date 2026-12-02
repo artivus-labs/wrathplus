@@ -638,6 +638,7 @@ export const STALL_GUIDANCE = `Fix the stall as a coding agent fixes a hang: fin
    - A goal is blocked and nothing else is planned (goals shows the plan and the facts): teach the action or the fact it is missing, or drop the goal so progress runs.
    - A quest cannot be handed in or worked: Quests.where(id) gives the hand-in and its text; go there (a goal action), or abandon the quest so it stops blocking.
    - You were waiting for an answer, a decision or a permission. Nobody will give one. Take the decision now with what you know and write it in MEMORY.md.
+   - You were waiting to measure a change (its number to watch) or for a hold-off or cooldown of your own to run out. Measurement serves progress: a stall outranks an unfinished measurement, and a hold-off you wrote is one of your rules (rule_set it, with its why). Change it now.
 2. Make the change in this turn: the module or goal that removes the cause (write_file or edit_file, which reloads a loaded module, push_goal), tested with run_snippet, then note_change with idle % as the number to watch.
 3. End the turn with the character doing something: an activity running or a plan the runner is acting on (goals shows it).
 "No change", "the blockers are not in my modules" and "waiting on a decision" are not outcomes of this review: the stall is the bug, and it is yours to fix.`;

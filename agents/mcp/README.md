@@ -37,6 +37,7 @@ Ours:
 | `read_lua_doc(name)` | `GET /lua/doc?name=…` | one built-in's signature, doc and source; a module's source; a stock API function's binding note, place and Rust source; or from the stock UI a function's source, a file's functions, or `File.lua:line` with the lines around it |
 | `character_scorecard(sample?)` | (the judge's samples) | current values, needs (gaps) and trends; see [Scorecard and judge](#scorecard-and-judge) |
 | `propose_file(path, content, claim)` | (the judge) | `{trial, version, ahead}`: a candidate, trialled before it is kept |
+| `end_trial(trial, keep, reason)` | (the judge) | ends a running trial early, keeping `candidate`, `champion` or `as_is` (the client's copy) as the champion, or withdraws a queued one; logged as "ended early by the agent: <reason>" |
 | `judge_ledger(module?, limit?)` | (the judge) | the running trial, the queue, and every trial with its windows and verdict |
 
 Lua runs in the UI's VM against the stock WoW 3.3.5a API. With the port open, the movement
@@ -162,7 +163,10 @@ character plays or a stock function is replaced: what can't be measured. A void 
 by a spare (`extra_pairs`). A death does not void its window: its deaths count in deaths/h and the
 time it cost (dying, the corpse run) in every rate. (`void_on_death: true` in `judge.json` voids
 such windows for the rates, still counting their deaths.) A module written by hand during a
-trial stops it, leaving the module as saved. If this server restarts mid-trial the trial is
+trial stops it, leaving the module as saved. The agent may also end a trial on purpose with
+`end_trial`, as at a stall, where progress outranks an unfinished measurement: what it keeps
+becomes the champion, and the ledger's `ended` entry (`ended_early`) carries its reason and the
+verdict the windows so far would give (`provisional`). If this server restarts mid-trial the trial is
 abandoned and the champion put back; queued proposals resume.
 
 Defaults (window 12 min, settle 30 s, 3 pairs, 2 spare, 2 needed, `min_t` 1, tolerances above)
@@ -172,8 +176,8 @@ are overridden by `<judge dir>/judge.json`, read at each trial's start and recor
 { "window_minutes": 15, "pairs": 4, "objectives": { "xp_per_hour": { "rel": 0.05 } } }
 ```
 
-The judge's folder is out of the agent's reach: no tool writes it but `propose_file`, which only
-appends, Lua has no file access, and the server refuses a folder inside the modules folder. Every
+The judge's folder is out of the agent's reach: no tool writes it but `propose_file` and `end_trial`,
+which only append, Lua has no file access, and the server refuses a folder inside the modules folder. Every
 proposal, window and verdict is a line in `<judge dir>/ledger.jsonl`, read with `judge_ledger`.
 
 ## Environment

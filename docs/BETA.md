@@ -319,7 +319,7 @@ in Lua returns `"wrathbench"` or `nil`. Walking needs local mmaps under the cont
 | `AgentQuestPOI` | allowed | `SMSG_QUEST_POI_QUERY_RESPONSE` is served by name: "a packet the client receives" |
 | `AgentPoint`, the `world_point` and `take_screenshot` tools | allowed | The client's own mouse pick, through a pixel of a frame the agent was shown, against the terrain and models the client loaded from its own files ("the geometry a client has", as the contract's mover judges a line). It answers only what is on screen |
 | `AgentNearby`, `AgentFindNpc`, `AgentPosition`, `AgentCorpse`, `AgentTarget` | allowed | The objects the server sent this client, read through the client's own reaction, quest-marker and NPC-flag reading: "creatures, players, game objects … within update range, with the fields a client receives" |
-| The MCP server's `character_scorecard`, `propose_file`, `judge_ledger` | allowed | Harness-side: the scorecard samples through the stock API; nothing in it is game knowledge past the client |
+| The MCP server's `character_scorecard`, `propose_file`, `end_trial`, `judge_ledger` | allowed | Harness-side: the scorecard samples through the stock API; nothing in it is game knowledge past the client |
 
 The built-in modules play on under the contract. `Services` is refused once a zone and `Notice`
 once a zone or every 300 seconds, each saying why (`Services.why`, `Notice.portals_why`). The
@@ -336,7 +336,7 @@ as files (`list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`), 
 `client_status`,
 `take_screenshot`, `world_point`, `search_lua` and `read_lua_doc`, for Claude Code or any MCP
 client, plus a scorecard and a judge of the agent's own module changes (`character_scorecard`,
-`propose_file`, `judge_ledger`; see its README). It needs
+`propose_file`, `end_trial`, `judge_ledger`; see its README). It needs
 [Bun](https://bun.sh): `cd agents/mcp && bun install`.
 
 A project `.mcp.json` for Claude Code; the token is expanded from your environment, so it is not

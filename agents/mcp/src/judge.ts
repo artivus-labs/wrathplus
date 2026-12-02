@@ -2,8 +2,10 @@
 // candidate with a claim; the judge runs the champion (the module as it stands) and the candidate
 // in alternating time windows, scores each window from the scorecard, and keeps the candidate only
 // if it improves at least one objective and regresses none beyond that objective's tolerance
-// (Pareto-style). Every attempt goes in an append-only ledger. Its files live in its own folder,
-// which neither Lua nor a module path reaches; no tool writes its config.
+// (Pareto-style). The planner may end a trial early (endEarly, the end_trial tool): measurement
+// serves progress, and a stall outranks an unfinished trial; the ledger says it was the agent's
+// call, never a verdict. Every attempt goes in an append-only ledger. Its files live in its own
+// folder, which neither Lua nor a module path reaches; no tool writes its config.
 //
 //   <dir>/judge.json            optional overrides of DEFAULT_CONFIG (read at each trial's start)
 //   <dir>/ledger.jsonl          every proposal, window and verdict, appended
@@ -252,10 +254,32 @@ export type LedgerEntry =
   | { kind: "started"; at: string; trial: number; module: string; champion: number; candidate: number; character: string; config: JudgeConfig }
   | ({ kind: "window"; at: string; trial: number } & WindowRecord)
   | ({ kind: "verdict"; at: string; trial: number; module: string; champion: number; candidate: number } & Verdict)
-  | { kind: "ended"; at: string; trial: number; module: string; outcome: "aborted" | "abandoned"; reason: string };
+  | { kind: "ended"; at: string; trial: number; module: string; outcome: EndOutcome; reason: string; keep?: EarlyKeep; kept?: number; provisional?: Verdict };
+
+/** How a trial ended without a verdict: a hand edit or a failed load (aborted), a restart of this
+ *  server (abandoned), or the agent's own call (ended_early, with what it kept). */
+export type EndOutcome = "aborted" | "abandoned" | "ended_early";
+
+/** What an early end keeps loaded: the candidate, the champion, or the client's copy as it stands
+ *  (kept as a new version). */
+export type EarlyKeep = "candidate" | "champion" | "as_is";
 
 type WithoutAt<T> = T extends unknown ? Omit<T, "at"> : never;
 export type NewEntry = WithoutAt<LedgerEntry>;
+
+/** A ledger file's entries; a torn line is skipped. */
+export function parseLedger(text: string): LedgerEntry[] {
+  return text
+    .split("\n")
+    .filter(Boolean)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as LedgerEntry];
+      } catch {
+        return [];
+      }
+    });
+}
 
 const MODULE_NAME = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/;
 
@@ -273,17 +297,7 @@ export class Ledger {
   }
 
   entries(): LedgerEntry[] {
-    if (!existsSync(this.path)) return [];
-    return readFileSync(this.path, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .flatMap((line) => {
-        try {
-          return [JSON.parse(line) as LedgerEntry];
-        } catch {
-          return [];
-        }
-      });
+    return existsSync(this.path) ? parseLedger(readFileSync(this.path, "utf8")) : [];
   }
 
   /** The champion version of a module (0: no module), or undefined when none is recorded. */
@@ -292,6 +306,7 @@ export class Ledger {
     for (const e of this.entries()) {
       if (e.kind === "baseline" && e.module === module) out = e.version;
       if (e.kind === "verdict" && e.module === module && e.verdict === "promoted") out = e.candidate;
+      if (e.kind === "ended" && e.module === module && e.kept !== undefined) out = e.kept;
     }
     return out;
   }
@@ -361,6 +376,7 @@ interface Trial {
   windows: WindowRecord[];
   next: number;
   open?: OpenWindow;
+  started: number;
 }
 
 export interface JudgeOptions {
@@ -479,7 +495,7 @@ export class Judge {
     const config = loadConfig(this.options.dir);
     const character = characterKey(sample.name, sample.realm);
     this.ledger.append({ kind: "started", trial: id, module: p.module, champion, candidate: p.version, character, config });
-    this.#trial = { id, module: p.module, claim: p.claim, candidate: p.version, champion, character, config, windows: [], next: 0 };
+    this.#trial = { id, module: p.module, claim: p.claim, candidate: p.version, champion, character, config, windows: [], next: 0, started: this.#now() };
   }
 
   /** Advance: start the next trial, open or close a window, or give the verdict. Call it after
@@ -574,6 +590,48 @@ export class Judge {
     this.#trial = undefined;
   }
 
+  /** End a trial before its verdict, on the agent's call: a stall outranks an unfinished trial. A
+   *  running trial keeps what `keep` names loaded, and it becomes the champion; a queued one is
+   *  withdrawn. Logged as "ended early by the agent: <reason>", with the numbers so far. */
+  async endEarly(trial: number, keep: EarlyKeep, reason: string): Promise<Record<string, unknown>> {
+    while (this.#busy) await new Promise((r) => setTimeout(r, 20));
+    this.#busy = true;
+    try {
+      const why = `ended early by the agent: ${reason.trim()}`;
+      const queued = this.#queue.indexOf(trial);
+      if (queued >= 0) {
+        const p = this.#proposals.get(trial)!;
+        this.#queue.splice(queued, 1);
+        this.#proposals.delete(trial);
+        this.ledger.append({ kind: "ended", trial, module: p.module, outcome: "ended_early", reason: `${why} (withdrawn before it started)` });
+        return { trial, module: p.module, withdrawn: true, reason: why };
+      }
+      const t = this.#trial;
+      if (!t || t.id !== trial) throw new Error(`trial ${trial} is neither running nor queued${t ? ` (trial ${t.id} is running)` : ""}`);
+      const provisional = decide(t.windows, t.config);
+      let kept: number | undefined;
+      let note = "";
+      try {
+        if (keep === "as_is") {
+          const current = await this.#onClient(t.module);
+          const same = [t.champion, t.candidate].find((v) => this.versions.source(t.module, v) === current);
+          kept = same ?? (current === undefined ? 0 : this.versions.add(t.module, current));
+        } else {
+          kept = keep === "candidate" ? t.candidate : t.champion;
+          await this.#load(t.module, kept);
+        }
+      } catch (error) {
+        kept = undefined;
+        note = ` (keeping the ${keep} failed: ${error instanceof Error ? error.message : String(error)}; the champion stays v${t.champion})`;
+      }
+      this.ledger.append({ kind: "ended", trial, module: t.module, outcome: "ended_early", reason: why + note, keep, ...(kept === undefined ? {} : { kept }), provisional });
+      this.#trial = undefined;
+      return { trial, module: t.module, keep, kept: kept ?? null, windows_scored: t.windows.length, valid_pairs: provisional.valid_pairs, reason: why + note };
+    } finally {
+      this.#busy = false;
+    }
+  }
+
   #end(t: Trial, outcome: "aborted" | "abandoned", reason: string): void {
     this.ledger.append({ kind: "ended", trial: t.id, module: t.module, outcome, reason });
     this.#trial = undefined;
@@ -588,6 +646,7 @@ export class Judge {
             trial: t.id,
             module: t.module,
             claim: t.claim,
+            started: iso(t.started),
             window: t.open ? { ...t.open, start: iso(t.open.start), measureFrom: iso(t.open.measureFrom), end: iso(t.open.end) } : null,
             windows_scored: t.windows.length,
             valid_pairs: validPairs(t.windows).length,
@@ -624,8 +683,58 @@ export function trials(entries: LedgerEntry[], module?: string): Record<string, 
         break;
       case "ended":
         Object.assign(t, { status: e.outcome, reasons: [e.reason], decided: e.at });
+        if (e.kept !== undefined) Object.assign(t, { kept: e.kept });
+        if (e.provisional) Object.assign(t, { valid_pairs: e.provisional.valid_pairs, objectives: e.provisional.objectives });
         break;
     }
   }
   return [...out.values()].filter((t) => !module || t.module === module);
+}
+
+/** A trial under way, read from the ledger alone (for a harness that reads it from disk): what a
+ *  stall review shows of it. `arms` are the scored windows so far: mean xp/h over the valid ones,
+ *  and every death. */
+export interface OpenTrial {
+  trial: number;
+  module: string;
+  claim?: string;
+  /** When it started (ms). */
+  started: number;
+  windows: number;
+  validPairs: number;
+  pairsNeeded: number;
+  arms: Record<Arm, { windows: number; xpPerHour: number | null; deaths: number }>;
+}
+
+/** The trials started and not yet decided or ended, oldest first. */
+export function openTrials(entries: LedgerEntry[]): OpenTrial[] {
+  const open = new Map<number, OpenTrial & { records: WindowRecord[] }>();
+  const claims = new Map<number, string>();
+  for (const e of entries) {
+    if (e.kind === "proposed") claims.set(e.trial, e.claim);
+    else if (e.kind === "started") {
+      const arm = () => ({ windows: 0, xpPerHour: null, deaths: 0 });
+      const claim = claims.get(e.trial);
+      open.set(e.trial, {
+        trial: e.trial,
+        module: e.module,
+        ...(claim ? { claim } : {}),
+        started: Date.parse(e.at),
+        windows: 0,
+        validPairs: 0,
+        pairsNeeded: e.config?.pairs ?? DEFAULT_CONFIG.pairs,
+        arms: { champion: arm(), candidate: arm() },
+        records: [],
+      });
+    } else if (e.kind === "window") open.get(e.trial)?.records.push(e);
+    else if (e.kind === "verdict" || e.kind === "ended") open.delete(e.trial);
+  }
+  return [...open.values()].map(({ records, ...t }) => {
+    for (const a of ["champion", "candidate"] as const) {
+      const mine = records.filter((w) => w.arm === a);
+      const rates = mine.filter((w) => !w.void).flatMap((w) => (w.rates.xp_per_hour === null ? [] : [w.rates.xp_per_hour]));
+      t.arms[a] = { windows: mine.length, xpPerHour: rates.length ? Math.round(mean(rates)) : null, deaths: mine.reduce((s, w) => s + w.deaths, 0) };
+    }
+    return { ...t, windows: records.length, validPairs: validPairs(records).length };
+  });
 }

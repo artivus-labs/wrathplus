@@ -810,10 +810,10 @@ describe("judging tools", () => {
     return { judge, store, sampler, maxGapMs: 90_000 };
   }
 
-  test("adds character_scorecard, propose_file and judge_ledger, each opening with a short sentence", async () => {
+  test("adds character_scorecard, propose_file, end_trial and judge_ledger, each opening with a short sentence", async () => {
     const { tools } = await (await judged(judging)).listTools();
-    expect(tools.map((t) => t.name).slice(-3)).toEqual(["character_scorecard", "propose_file", "judge_ledger"]);
-    expect(tools).toHaveLength(19);
+    expect(tools.map((t) => t.name).slice(-4)).toEqual(["character_scorecard", "propose_file", "end_trial", "judge_ledger"]);
+    expect(tools).toHaveLength(20);
     for (const tool of tools) {
       const opening = (tool.description ?? "").split(/(?<=\.)\s/)[0] ?? "";
       expect(opening.length, `${tool.name}: ${opening}`).toBeLessThanOrEqual(100);

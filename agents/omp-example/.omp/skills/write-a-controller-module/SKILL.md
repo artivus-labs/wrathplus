@@ -30,7 +30,10 @@ description: Write, load, test and keep a Lua controller module in the WrathPlus
    M.start()
    return M
    ```
-3. **Thresholds are named numbers** on the module table, documented in the header. No hidden
+3. **Thresholds are named numbers** on the module table, documented in the header. A hold-off or
+   cooldown you set yourself (no hop for N seconds after a death) is a rule: a
+   `-- rule: <what> | why: <reason> | set: <date>` line in the header, so its cost is shown and a
+   stall review weighs it. No hidden
    judgment: when a moment needs judgment (someone talking, an odd mechanic), call
    `Agent.ask(question, context, on, {timeout = 60, default = ...})` and let the planner answer.
 4. **Load and test.** `write_file` (`mage/drink.lua` is module `mage.drink`), then
@@ -42,6 +45,8 @@ description: Write, load, test and keep a Lua controller module in the WrathPlus
 5. **Wire it in.** Add `require("mage.drink")` to `autoexec.lua` so it comes back after a reconnect.
 6. **Keep or judge.** A new module or a bug fix: keep it. A change in how you play (pull rules,
    rest bands, routes, rotation order): `propose_file(path, content, claim)` with a claim the
-   scorecard can bear out, then leave the module alone until `judge_ledger` shows the verdict.
+   scorecard can bear out, and let the trial run while you are progressing. If you stall, or the
+   module is what blocks you now, end it (`end_trial`: keep the candidate, the champion, or the
+   module as it stands) and act: measurement serves progress, not the other way round.
 7. **Write it down.** Update the header's "Measured" line from the ledger and add a line to
    `notes/journal.md`.
