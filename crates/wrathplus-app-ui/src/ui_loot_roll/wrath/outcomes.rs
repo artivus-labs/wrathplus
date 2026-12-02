@@ -117,13 +117,13 @@ pub(super) fn drain(
         };
         let render = || {
             let t = items.template(item.entry, 0, commands)?;
-            let link = format!(
-                "|c{}|Hitem:{}:0:0:0:0:{}:{}:0|h[{}]|h|r",
-                crate::ui_items::quality_color(t.quality),
+            let link = crate::ui_items::item_link_full(
                 item.entry,
-                item.random_property,
+                0,
+                item.random_property as u32,
                 item.suffix_factor,
-                t.name
+                &t.name,
+                t.quality,
             );
             let is_self = player.is_some() && player == own;
             let needs_name = !is_self

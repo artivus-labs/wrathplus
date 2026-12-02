@@ -291,13 +291,11 @@ pub(super) fn quality_row(quality: u32) -> (u8, u8, u8, &'static str) {
         .unwrap_or(&QUALITY_COLORS[1])
 }
 
-/// The client's item-link builder as the trade-skill link verbs call it:
-/// `|c<rrggbb>|Hitem:<id>:0:0:0|h[<name>]|h|r`, its colour bounded at 8 (`0x61e2d1`).
-pub(super) fn item_link(item_id: u32, name: &str, quality: u32) -> String {
-    format!(
-        "{}|Hitem:{item_id}:0:0:0|h[{name}]|h|r",
-        quality_row(quality).3
-    )
+/// An entry's link as the trade-skill verbs build it (`0x5dbb4f`, `0x5dbdca` → `0x61e360`): every
+/// field 0 but the local player's level.
+pub(super) fn item_link(model: &Model, item_id: u32, name: &str, quality: u32) -> String {
+    let level = model.unit("player").map_or(0, |u| u.level);
+    super::item_link(item_id, &Default::default(), level, name, quality)
 }
 
 /// `GetItemInfo`'s link (`0x61e290`): the item string's enchant, suffix and unique kept.

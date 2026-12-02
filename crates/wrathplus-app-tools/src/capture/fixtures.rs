@@ -1320,7 +1320,13 @@ fn seed_bag_window(
             count,
             quality: Some(quality),
             item_id: id,
-            link: Some(format!("|cffffffff|Hitem:{id}|h[{name}]|h|r")),
+            link: Some(wrathplus_ui::script::item_link(
+                id,
+                &Default::default(),
+                0,
+                name,
+                1,
+            )),
             ..Default::default()
         }
     };

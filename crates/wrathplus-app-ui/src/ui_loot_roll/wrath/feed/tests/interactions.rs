@@ -42,7 +42,7 @@ fn queued_native_outcomes_reach_chatlog_in_order_once() {
             Roll::AllPassed { item },
         ]);
     app.update();
-    let link = "|cffffffff|Hitem:2589:0:0:0:0:-17:876:0|h[Linen]|h|r";
+    let link = "|cffffffff|Hitem:2589:0:0:0:0:0:-17:876:0|h[Linen]|h|r";
     let expected = vec![
         format!("You have selected Need for: {link}"),
         format!("You won: {link}"),

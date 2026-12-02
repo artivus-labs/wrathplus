@@ -73,7 +73,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new());
             };
             let quality = model.item_templates.get(&id).map_or(1, |t| t.quality);
-            let link = super::item_stats::item_link(id, &name, quality);
+            let link = super::item_stats::item_link(&model, id, &name, quality);
             Ok(MultiValue::from_vec(vec![
                 Value::String(lua.create_string(&name)?),
                 Value::String(lua.create_string(&link)?),

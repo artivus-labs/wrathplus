@@ -69,7 +69,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                     model
                         .item_templates
                         .get(&r.product_item)
-                        .map(|t| item_link(r.product_item, &t.name, t.quality))
+                        .map(|t| item_link(&model, r.product_item, &t.name, t.quality))
                 });
             Ok(match link {
                 Some(l) => MultiValue::from_vec(vec![Value::String(lua.create_string(&l)?)]),
@@ -102,7 +102,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                     model
                         .item_templates
                         .get(&re.item)
-                        .map(|t| item_link(re.item, &t.name, t.quality))
+                        .map(|t| item_link(&model, re.item, &t.name, t.quality))
                 });
             Ok(match link {
                 Some(l) => Value::String(lua.create_string(&l)?),
