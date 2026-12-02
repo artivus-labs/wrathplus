@@ -285,7 +285,7 @@ const QUALITY_COLORS: [(u8, u8, u8, &str); 8] = [
     (0xe6, 0xcc, 0x80, "|cffe6cc80"), // 7 Heirloom
 ];
 
-fn quality_row(quality: u32) -> (u8, u8, u8, &'static str) {
+pub(super) fn quality_row(quality: u32) -> (u8, u8, u8, &'static str) {
     *QUALITY_COLORS
         .get(quality as usize)
         .unwrap_or(&QUALITY_COLORS[1])
@@ -300,14 +300,16 @@ pub(super) fn item_link(item_id: u32, name: &str, quality: u32) -> String {
     )
 }
 
-/// `GetItemInfo`'s link (`0x61e290`): the nine-field hyperlink, the item string's enchant, random
-/// property and suffix kept, carrying the player's level.
+/// `GetItemInfo`'s link (`0x61e290`): the item string's enchant, suffix and unique kept.
 pub(super) fn info_link(id: u32, fields: [u32; 3], level: u32, t: &ItemTemplateView) -> String {
-    let ([enchant, random_property, suffix], hex) = (fields, quality_row(t.quality).3);
-    format!(
-        "{hex}|Hitem:{id}:{enchant}:0:0:0:0:{random_property}:{suffix}:{level}|h[{}]|h|r",
-        t.name
-    )
+    let [enchant, suffix, unique] = fields.map(|f| f as i32);
+    let f = super::ItemLinkFields {
+        enchant,
+        suffix,
+        unique,
+        ..Default::default()
+    };
+    super::item_link(id, &f, level, &t.name, t.quality)
 }
 
 /// `InventoryType` → `GetItemInfo`'s `itemEquipLoc`, the reference's 30-pointer table at

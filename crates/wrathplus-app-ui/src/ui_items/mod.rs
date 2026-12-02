@@ -10,8 +10,9 @@
 //! `SMSG_INVENTORY_CHANGE_FAILURE`.
 
 use bevy::prelude::*;
-use wrathplus_protocol::types::{BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST};
-use wrathplus_ui::script::EQUIPMENT_BAG;
+use wrathplus_protocol::types::{Field, BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST};
+use wrathplus_protocol::ObjectFields;
+use wrathplus_ui::script::{ItemLinkFields, EQUIPMENT_BAG};
 
 use crate::app_core::schedule::UiInput;
 use crate::app_core::schedule::UnitFeed;
@@ -390,9 +391,31 @@ pub(super) fn quality_color(quality: u32) -> &'static str {
     }
 }
 
-/// One item hyperlink, as the client's `0x52adb0` builds every one it shows: `SStrPrintf` over
-/// `"%s|Hitem:%d:%d:%d:%d|h[%s]|h%s"` (`0x8549c8`), the colour escape, item id, enchant id,
-/// random-property id, suffix factor, name, then the `|r` reset (`0x844538`).
+/// The link fields `0x61e3a0` reads off an item's descriptor: enchant slot 0, the socket enchants
+/// in slots 2..=4, `ITEM_FIELD_RANDOM_PROPERTIES_ID` and `ITEM_FIELD_PROPERTY_SEED`; a wrapped
+/// item (`ITEM_FIELD_FLAGS & 0x8`, `0x61e3e4`) carries none. Labelled: a descriptor flag that
+/// also zeroes the enchant and gems (bit 13 of the virtual call at `0x61e405`) is not read.
+pub(crate) fn instance_link_fields(fields: &ObjectFields) -> ItemLinkFields {
+    if fields.item_flags().unwrap_or(0) & 0x8 != 0 {
+        return ItemLinkFields::default();
+    }
+    let enchant = |slot| fields.item_enchant(slot).unwrap_or(0);
+    ItemLinkFields {
+        enchant: enchant(0),
+        gems: [enchant(2), enchant(3), enchant(4)],
+        suffix: fields.item_random_properties_id() as i32,
+        unique: fields.get(Field::ItemPropertySeed).unwrap_or(0) as i32,
+    }
+}
+
+/// [`wrathplus_ui::script::item_link`] at level 0: the script writes the local player's level
+/// into every link it holds, as `0x61e290` reads it at each call.
+pub(super) fn unleveled_link(id: u32, fields: &ItemLinkFields, name: &str, quality: u32) -> String {
+    wrathplus_ui::script::item_link(id, fields, 0, name, quality)
+}
+
+/// 1.12's four-field link (`0x52adb0`, `"%s|Hitem:%d:%d:%d:%d|h[%s]|h%s"`), which the merchant,
+/// quest, loot, trade and auction views still build; 12340 links them with nine fields.
 pub(super) fn item_link_full(
     item_id: u32,
     enchant_id: u32,

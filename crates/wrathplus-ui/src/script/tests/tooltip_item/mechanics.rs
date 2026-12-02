@@ -752,7 +752,7 @@ fn a_linked_roll_shows_its_lines_and_never_the_placeholder() {
         local a = CreateFrame("Button", "Slot"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         local tt = CreateFrame("GameTooltip", "TT")
         tt:SetOwner(Slot, "ANCHOR_RIGHT")
-        tt:SetHyperlink("|cff1eff00|Hitem:8888:0:584:0|h[Bloodrazor of the Monkey]|h|r")
+        tt:SetHyperlink("|cff1eff00|Hitem:8888:0:0:0:0:0:584:0:80|h[Bloodrazor of the Monkey]|h|r")
     "#,
     )
     .unwrap();

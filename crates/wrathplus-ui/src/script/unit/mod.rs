@@ -321,7 +321,12 @@ impl super::UiScript {
                             rec.sex = s.sex;
                         }
                     }
-                    model.units_by_lower.insert(token.to_ascii_lowercase(), s);
+                    let level = s.level;
+                    let old = model.units_by_lower.insert(token.to_ascii_lowercase(), s);
+                    if token.eq_ignore_ascii_case("player") && old.is_none_or(|o| o.level != level)
+                    {
+                        model.stamp_item_links();
+                    }
                 }
                 None => {
                     model.units_by_lower.remove(&token.to_ascii_lowercase());

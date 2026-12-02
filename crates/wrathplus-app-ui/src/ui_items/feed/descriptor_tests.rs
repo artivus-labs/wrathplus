@@ -75,6 +75,7 @@ fn rolled_slot(
         // Soulbound and readable (`ITEM_FIELD_FLAGS & 0x200`, a mail copy's text).
         (Field::ItemFlags.span().unwrap().index, 0x201),
         (Field::ItemRandomPropertiesId.span().unwrap().index, 2027),
+        (Field::ItemPropertySeed.span().unwrap().index, 7),
     ];
     let first = Field::ItemEnchantment.span().unwrap().index;
     pairs.extend(ids.iter().map(|&(slot, id)| (first + 3 * slot, id)));
@@ -151,6 +152,39 @@ fn wrath_inventory_random_enchants_reach_bag_tooltip() {
         vec![(0, false), (1, true)]
     );
     assert!(rolled_slot(&cat, None, &[]).enchants.is_empty());
+    // `0x61e3a0`'s link off the descriptor: enchant slot 0, sockets 2..=4, a literal 0, the
+    // property id and seed, and level 0 for the script to fill. A bag addon reads eight fields.
+    let gems = rolled_slot(&cat, None, &[(0, 1), (2, 3312), (3, 3313), (4, 3314)]);
+    assert_eq!(
+        gems.link.as_deref(),
+        Some("|cff1eff00|Hitem:15969:1:3312:3313:3314:0:2027:7:0|h[Beaded Orb]|h|r")
+    );
+    let mut vm = UiScript::new().unwrap();
+    let slots = HashMap::from([(1, gems)]);
+    vm.set_container(
+        0,
+        Some(ContainerState {
+            num_slots: 1,
+            slots,
+            ..Default::default()
+        }),
+    );
+    vm.run(
+        r#"local f = {GetContainerItemLink(0, 1):match(("(%-?%d+):"):rep(7) .. "(%-?%d+)")}
+        assert(table.concat(f, " ") == "15969 1 3312 3313 3314 0 2027 7")"#,
+    )
+    .unwrap();
+    // A wrapped item (`ITEM_FIELD_FLAGS & 0x8`, `0x61e3e4`) links none of its fields.
+    let at = |f: Field| f.span().unwrap().index;
+    let wrapped = wrathplus_protocol::ObjectFields::from_pairs(&[
+        (at(Field::ItemFlags), 0x8),
+        (at(Field::ItemEnchantment), 1),
+        (at(Field::ItemRandomPropertiesId), 2027),
+    ]);
+    assert_eq!(
+        crate::ui_items::instance_link_fields(&wrapped),
+        Default::default()
+    );
     assert!(rolled_slot(&cat, None, &[(7, 999999)]).enchants.is_empty());
     assert_bag_lines(slot, &["Fixture healing effect", "Fixture final property"]);
 }

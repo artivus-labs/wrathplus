@@ -132,6 +132,7 @@ mod input_verbs;
 mod inspect;
 mod inventory_verbs;
 mod item_arg;
+mod item_link;
 mod item_stats;
 mod item_text;
 pub mod keybind;
@@ -404,6 +405,7 @@ pub use wrath_channel_roster::{
 
 pub(crate) use button::{set_label_font_justify_h_lua, LabelFont};
 pub use inspect::{InspectView, UnitReach};
+pub use item_link::{item_link, ItemLinkFields};
 pub use item_stats::{item_usable, ItemSetView, ItemTemplateView, PlayerReqState};
 pub use item_text::ItemTextState;
 pub use layout_cache::{FrameLayout, LayoutPoint};

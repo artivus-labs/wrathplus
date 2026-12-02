@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use wrathplus_ui::script::UiScript;
+use wrathplus_ui::script::{item_link, UiScript};
 use wrathplus_ui::toc::Toc;
 
 /// Why a global is nil: one addon loaded as the survey loads it, then Lua evaluated against the VM.
@@ -1292,7 +1292,7 @@ fn equip_slot(item_id: u32, name: &str) -> wrathplus_ui::script::InvSlotView {
         // Full durability: the setter fires `UPDATE_INVENTORY_ALERTS`, and a worn item would light
         // DurabilityFrame.
         durability: Some((100, 100)),
-        link: Some(format!("|cff1eff00|Hitem:{item_id}:0:0:0|h[{name}]|h|r")),
+        link: Some(item_link(item_id, &Default::default(), 0, name, 2)),
         ..Default::default()
     }
 }
@@ -1304,7 +1304,7 @@ fn bag_slot(item_id: u32, name: &str, count: u32) -> wrathplus_ui::script::Conta
         count,
         quality: Some(1),
         item_id,
-        link: Some(format!("|cffffffff|Hitem:{item_id}:0:0:0|h[{name}]|h|r")),
+        link: Some(item_link(item_id, &Default::default(), 0, name, 1)),
         ..Default::default()
     }
 }

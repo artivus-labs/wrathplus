@@ -331,6 +331,7 @@ impl super::UiScript {
         {
             let mut model = self.model_mut();
             model.inventory_slots = slots;
+            model.stamp_item_links();
             model.macro_records.items_moved = true;
             recompute_inventory_alerts(&mut model);
         }
@@ -342,7 +343,9 @@ impl super::UiScript {
     /// Push the six bank-bag slots. The caller fires `PLAYERBANKSLOTS_CHANGED` for a changed item:
     /// the stock bank buttons repaint only on it and `BANKFRAME_OPENED` (`BankFrame.lua:206-212`).
     pub fn set_bank_bag_slots(&mut self, slots: BankBagSlots) {
-        self.model_mut().bank_bag_slots = slots;
+        let mut model = self.model_mut();
+        model.bank_bag_slots = slots;
+        model.stamp_item_links();
     }
 
     /// Take the `UseInventoryItem` calls out of the call stream; the app sends each as

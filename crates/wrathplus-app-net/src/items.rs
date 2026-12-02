@@ -370,9 +370,9 @@ impl RollCatalogs<'_> {
 /// [`Items::take_answers`]' bound: older answers drop when nothing drains the log.
 const ANSWER_LOG_BOUND: usize = 1024;
 
-/// Build 12340's nine-field item link (`0x61e290`, `0x61e360`):
-/// `item:entry:ench:gem1:gem2:gem3:0:random:suffix:level`, coloured by quality (table `0xad2a84`,
-/// heirlooms sharing artifacts' colour). The mail inbox and the dungeon finder's rewards share it.
+/// Build 12340's nine-field item link (`0x61e290`, `0x61e360`) through the script's builder:
+/// `item:entry:ench:gem1:gem2:gem3:0:random:suffix:level`. The mail inbox and the dungeon
+/// finder's rewards share it.
 #[allow(clippy::too_many_arguments)]
 pub fn wrath_item_link(
     entry: u32,
@@ -383,26 +383,14 @@ pub fn wrath_item_link(
     suffix_factor: u32,
     level: u32,
 ) -> String {
-    let color = match quality {
-        0 => "ff9d9d9d",
-        2 => "ff1eff00",
-        3 => "ff0070dd",
-        4 => "ffa335ee",
-        5 => "ffff8000",
-        6 | 7 => "ffe6cc80",
-        _ => "ffffffff",
+    let [enchant, g1, g2, g3] = enchants.map(|e| e as i32);
+    let fields = wrathplus_ui::script::ItemLinkFields {
+        enchant,
+        gems: [g1, g2, g3],
+        suffix: random_property,
+        unique: suffix_factor as i32,
     };
-    format!(
-        "|c{color}|Hitem:{}:{}:{}:{}:{}:0:{}:{}:{}|h[{name}]|h|r",
-        entry as i32,
-        enchants[0] as i32,
-        enchants[1] as i32,
-        enchants[2] as i32,
-        enchants[3] as i32,
-        random_property,
-        suffix_factor as i32,
-        level as i32,
-    )
+    wrathplus_ui::script::item_link(entry, &fields, level, name, quality)
 }
 
 /// Item templates by entry, asked once, and the enchant times queued for items not yet held.

@@ -115,9 +115,11 @@ fn inspect_slot_view(
         ),
         None => (None, 0, 0),
     };
+    // Labelled: `0x5ea3b7` links the inspect record's enchant, gems, suffix and seed, which
+    // the visible-item fallback does not hold.
     let link = name
         .as_ref()
-        .map(|n| crate::ui_items::item_link_full(entry, 0, roll, 0, n, quality));
+        .map(|n| crate::ui_items::unleveled_link(entry, &Default::default(), n, quality));
     Some(InvSlotView {
         item_id: entry,
         icon: icons

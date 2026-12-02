@@ -73,7 +73,9 @@ impl super::UiScript {
     /// Push (or clear, with `None`) the inspected unit's equipment. It fires nothing: the app fires
     /// `UNIT_INVENTORY_CHANGED` for the token, which the stock slot buttons listen for.
     pub fn set_inspect(&mut self, view: Option<InspectView>) {
-        self.model_mut().inspect = view;
+        let mut model = self.model_mut();
+        model.inspect = view;
+        model.stamp_item_links();
     }
 
     /// Drain the tokens `NotifyInspect` queued; the app sends `CMSG_INSPECT` for each, which also
