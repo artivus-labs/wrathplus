@@ -111,3 +111,46 @@ fn apply_sends_alter_appearance_and_cancel_stands_up() {
         crate::net::ClientCommand::StandStateChange { state: 0 }
     ));
 }
+
+#[test]
+fn a_known_titles_word_moving_fires_known_titles_update_for_the_player() {
+    use wrathplus_protocol::types::Field;
+    use wrathplus_protocol::ObjectFields;
+    let at = |f: Field, k: u16| f.span().unwrap().index + k;
+    let script = UiScript::new().unwrap();
+    script
+        .run(
+            r#"N, ARG = 0, nil
+               local f = CreateFrame("Frame")
+               f:RegisterEvent("KNOWN_TITLES_UPDATE")
+               f:SetScript("OnEvent", function(_, _, unit) N, ARG = N + 1, unit end)"#,
+        )
+        .unwrap();
+    let mut app = App::new();
+    app.insert_non_send_resource(script)
+        .add_systems(Update, feed_titles);
+    let me = app.world_mut().spawn(SelfPlayer).id();
+    let (titles, high, last) = (
+        at(Field::PlayerKnownTitles, 0),
+        at(Field::PlayerKnownTitles, 1),
+        at(Field::PlayerKnownTitles2, 0),
+    );
+    let chosen = at(Field::PlayerChosenTitle, 0);
+    // The create seeds; the chosen title is no known word; one 8-byte word is one watch.
+    for (pairs, want) in [
+        (vec![(titles, 2)], 0),
+        (vec![(titles, 2), (chosen, 1)], 0),
+        (vec![(titles, 6), (high, 1), (chosen, 1)], 1),
+        (vec![(titles, 7), (last, 1), (chosen, 1)], 3),
+        (vec![(titles, 7), (last, 1), (chosen, 1)], 3),
+    ] {
+        app.world_mut()
+            .entity_mut(me)
+            .insert(ObjectStore(ObjectFields::from_pairs(&pairs)));
+        app.update();
+        let s = app.world().non_send_resource::<UiScript>();
+        assert_eq!(s.eval::<i64>("return N").unwrap(), want, "{pairs:?}");
+    }
+    let s = app.world().non_send_resource::<UiScript>();
+    assert_eq!(s.eval::<String>("return ARG").unwrap(), "player");
+}

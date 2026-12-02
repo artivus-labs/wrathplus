@@ -110,17 +110,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UpdateInventoryAlertStatus() (`0x4c9560`): the alert recompute (`0x4c7ee0`), which fires
-    // UPDATE_INVENTORY_ALERTS unconditionally; zero returns. Stock calls it when the durability
-    // figure's enchant timer runs out (`DurabilityFrame.lua:81`).
+    // UpdateInventoryAlertStatus() (`0x5eac00`): the recompute `0x5e90d0`, which fires the alert
+    // event when a status moved (ours always) and the durability one always; zero returns. Stock
+    // calls it when the durability figure's enchant timer runs out (`DurabilityFrame.lua:81`).
     g.set(
         "UpdateInventoryAlertStatus",
         lua.create_function(|lua, ()| {
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
             recompute_inventory_alerts(&mut model);
-            model
-                .pending_events
-                .push(("UPDATE_INVENTORY_ALERTS".to_string(), Vec::new()));
+            for event in ["UPDATE_INVENTORY_ALERTS", "UPDATE_INVENTORY_DURABILITY"] {
+                model.pending_events.push((event.to_string(), Vec::new()));
+            }
             Ok(MultiValue::new())
         })?,
     )?;
@@ -375,5 +375,17 @@ mod tests {
         s.run("UpdateInventoryAlertStatus()").unwrap();
         s.tick(0.0);
         assert_eq!(s.eval::<i64>("return ALERTS").unwrap(), 2);
+        // `0x5e90d0` fires the durability event after the alerts, on the verb and on a doll push.
+        s.run(
+            r#"DURABILITY = 0
+               local d = CreateFrame("Frame")
+               d:RegisterEvent("UPDATE_INVENTORY_DURABILITY")
+               d:SetScript("OnEvent", function() DURABILITY = DURABILITY + 1 end)"#,
+        )
+        .unwrap();
+        s.run("UpdateInventoryAlertStatus()").unwrap();
+        s.tick(0.0);
+        s.set_inventory_slots(Default::default());
+        assert_eq!(s.eval::<i64>("return DURABILITY").unwrap(), 2);
     }
 }
