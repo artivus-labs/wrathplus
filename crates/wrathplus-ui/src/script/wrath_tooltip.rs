@@ -3,6 +3,7 @@
 
 use mlua::{Lua, MultiValue, ObjectLike, Table, Value};
 
+use super::binding_abi::optional_string;
 use super::object::frame_handle_of;
 use super::tooltip::{tip_mut, REG_TOOLTIP_METHODS};
 use super::Model;
@@ -46,14 +47,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetAnchorType",
         lua.create_function(
-            |lua, (this, anchor, x, y): (Table, Value, Option<f32>, Option<f32>)| {
-                let Value::String(anchor) = anchor else {
+            |lua, (this, anchor, x, y): (Table, Value, Option<Value>, Option<Value>)| {
+                // `lua_isstring` (`0x61d404`), so a number is an unknown anchor, mode 0.
+                let Some(anchor) = optional_string(lua, &anchor) else {
                     return Err(mlua::Error::runtime(format!(
                         "Usage: {}:SetAnchorType( anchorType [,Xoffset] [,Yoffset] )",
                         tooltip_name(lua, &this)?
                     )));
                 };
-                let anchor = anchor.to_string_lossy();
+                let offset = super::tooltip::offset;
+                let (x, y) = (offset(lua, x.as_ref()), offset(lua, y.as_ref()));
                 let h = frame_handle_of(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 if let Some(owner) = tip_mut(&mut model, h).ok().and_then(|t| t.owner) {

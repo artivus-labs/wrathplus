@@ -3,6 +3,7 @@
 
 use mlua::{Lua, Table, Value};
 
+use crate::script::binding_abi::{ftol, optional_number};
 use crate::script::object::frame_handle_of;
 use crate::widget::EditBoxState;
 
@@ -178,13 +179,15 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // HighlightText([start [, end]]): the defaults (0, -1) select all.
+    // HighlightText([start [, end]]) (`0x976080`): each passes `lua_isnumber` and truncates
+    // (`0x88b9c0`), or is its default, (0, -1), which selects all.
     m.set(
         "HighlightText",
         lua.create_function(
-            |lua, (this, start, end): (Table, Option<i64>, Option<i64>)| {
+            |lua, (this, start, end): (Table, Option<Value>, Option<Value>)| {
                 let h = frame_handle_of(lua, &this)?;
-                highlight_text(lua, h, start.unwrap_or(0), end.unwrap_or(-1));
+                let arg = |v: Option<Value>, d| optional_number(lua, v.as_ref()).map_or(d, ftol);
+                highlight_text(lua, h, arg(start, 0).into(), arg(end, -1).into());
                 Ok(())
             },
         )?,
@@ -276,29 +279,25 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetBlinkSpeed",
         lua.create_function(|lua, this: Table| with_editbox(lua, &this, |eb| eb.blink_period))?,
     )?;
+    // SetTextInsets(l, r, t, b) (`0x9761e0`): all four pass `lua_isnumber`, else `0xaa2220`.
     m.set(
         "SetTextInsets",
-        lua.create_function(
-            |lua,
-             (this, l, r, t, b): (
-                Table,
-                Option<f32>,
-                Option<f32>,
-                Option<f32>,
-                Option<f32>,
-            )| {
-                let h = frame_handle_of(lua, &this)?;
-                set_text_insets(
-                    lua,
-                    h,
-                    l.unwrap_or(0.0),
-                    r.unwrap_or(0.0),
-                    t.unwrap_or(0.0),
-                    b.unwrap_or(0.0),
-                );
-                Ok(())
-            },
-        )?,
+        lua.create_function(|lua, (this, args): (Table, mlua::MultiValue)| {
+            let h = frame_handle_of(lua, &this)?;
+            let n = |i: usize| optional_number(lua, args.get(i)).map(|n| n as f32);
+            let (Some(l), Some(r), Some(t), Some(b)) = (n(0), n(1), n(2), n(3)) else {
+                let model = lua.app_data_ref::<crate::script::Model>().expect("model");
+                let name = model.arena.frame(h).and_then(|f| f.name.clone());
+                let name = name
+                    .as_deref()
+                    .unwrap_or(crate::script::object::anchor_args::UNNAMED);
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {name}:SetTextInsets(l, r, t, b)"
+                )));
+            };
+            set_text_insets(lua, h, l, r, t, b);
+            Ok(())
+        })?,
     )?;
     // GetTextInsets (`0x798c30` → `0x77a710`) copies the four out, then re-seats the text region
     // (`0x77a73f` → `0x77b8c0`), so the getter puts a script-moved region back.

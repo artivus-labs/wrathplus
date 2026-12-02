@@ -196,7 +196,9 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     for (name, border) in [("SetFillTexture", false), ("SetBorderTexture", true)] {
         m.set(
             name,
-            lua.create_function(move |lua, (this, path): (Table, Option<String>)| {
+            // A bare `lua_tolstring` (`0x58fe80`, `0x58fed0`): a non-string clears (inferred).
+            lua.create_function(move |lua, (this, path): (Table, Value)| {
+                let path = super::super::binding_abi::optional_string(lua, &path);
                 with(lua, &this, |f| {
                     *(if border { &mut f.border } else { &mut f.fill }) = path
                 })

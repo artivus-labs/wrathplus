@@ -6,6 +6,7 @@
 
 use mlua::{Lua, MultiValue, ObjectLike, Table, Value};
 
+use super::binding_abi::{bool_or_default, optional_string};
 use super::object::{as_f32, frame_handle_of};
 use super::region::region_wrapper;
 use super::{event, JustifyH, Model, RegionData};
@@ -866,18 +867,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // Click([button]) (`0x7826c0`): the physical click's path, toggle and `OnClick` alike.
+    // Click([button [, down]]) (`0x978260`): a non-string button is "LeftButton"; down is `0x815500`.
     m.set(
         "Click",
-        lua.create_function(|lua, (this, button): (Table, Option<String>)| {
+        lua.create_function(|lua, (this, button, down): (Table, Value, Option<Value>)| {
             let h = frame_handle_of(lua, &this)?;
             let id = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 model.frame_id(h)
             };
-            let btn = button.unwrap_or_else(|| "LeftButton".to_string());
-            // A released click, flagged as scripted, which only a LootButton reads.
-            click_button(lua, id, &btn, false, true);
+            let btn = optional_string(lua, &button).unwrap_or_else(|| "LeftButton".to_string());
+            click_button(lua, id, &btn, bool_or_default(down.as_ref(), false), true);
             Ok(())
         })?,
     )?;

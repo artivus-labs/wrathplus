@@ -1,12 +1,12 @@
 //! Frame methods: visibility, hierarchy, strata, level, scale, alpha, backdrop and input flags.
 
-use mlua::{Lua, Table, Value};
+use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::script::region_map::{set_shared, Side};
 
 #[path = "frame_strata.rs"]
 mod frame_strata;
-use crate::script::{event, Backdrop, Insets, Model};
+use crate::script::{binding_abi::bool_or_default, event, Backdrop, Insets, Model};
 use crate::widget::FrameKind;
 use frame_strata::strata_name;
 
@@ -576,15 +576,15 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             }
         })?,
     )?;
-    // Mouse interaction: `EnableMouse` gates hit-testing.
+    // EnableMouse gates hit-testing; it and the flag setters below read `0x815500`, default true.
     m.set(
         "EnableMouse",
-        lua.create_function(|lua, (this, enable): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             let h = frame_handle_of(lua, &this)?;
             lua.app_data_mut::<Model>()
                 .expect("model")
                 .arena
-                .set_mouse_enabled(h, enable);
+                .set_mouse_enabled(h, bool_or_default(args.front(), true));
             Ok(())
         })?,
     )?;
@@ -602,12 +602,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // (`script::keyboard`), separate from having a handler (`0x76af00`).
     m.set(
         "EnableKeyboard",
-        lua.create_function(|lua, (this, enable): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             let h = frame_handle_of(lua, &this)?;
             lua.app_data_mut::<Model>()
                 .expect("model")
                 .arena
-                .set_keyboard_enabled(h, enable);
+                .set_keyboard_enabled(h, bool_or_default(args.front(), true));
             Ok(())
         })?,
     )?;
@@ -651,12 +651,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // in the reference, and the one the wheel hit test gates on.
     m.set(
         "EnableMouseWheel",
-        lua.create_function(|lua, (this, enable): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             let h = frame_handle_of(lua, &this)?;
             lua.app_data_mut::<Model>()
                 .expect("model")
                 .arena
-                .set_mouse_wheel_enabled(h, enable);
+                .set_mouse_wheel_enabled(h, bool_or_default(args.front(), true));
             Ok(())
         })?,
     )?;
@@ -670,11 +670,11 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             ))
         })?,
     )?;
-    // Clamp-to-screen (`0x776c00`/`0x776cb0`, geometry flags bit 4): the layout resolve keeps the
-    // frame's rect inside the window, size preserved.
+    // SetClampedToScreen (`0x4a0d70`): the layout resolve keeps the rect inside the window.
     m.set(
         "SetClampedToScreen",
-        lua.create_function(|lua, (this, clamp): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
+            let clamp = bool_or_default(args.front(), true);
             let h = frame_handle_of(lua, &this)?;
             let mut model = lua.app_data_mut::<Model>().expect("model");
             let changed = model.arena.is_clamped_to_screen(h) != clamp;

@@ -248,21 +248,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetFont",
         lua.create_function(
-            |lua, (this, file, height, flags): (Table, Value, Value, Option<String>)| {
+            |lua, (this, file, height, flags): (Table, Value, Value, Value)| {
                 // The argument gate the FontString and EditBox tables share (`0x79f210`); a
                 // missing argument raises (`0x87c69c`).
                 let (path, height) = super::font_block::set_font_args(&file, &height, "Font")?;
+                let flags = super::binding_abi::optional_string(lua, &flags);
                 let ok = !path.is_empty();
                 edit(lua, &this, |fo| {
                     if ok {
                         fo.font = Some(path);
                     }
                     fo.height = Some(height);
-                    if let Some(f) = flags {
-                        // The Lua flag spelling (`OUTLINE`, `THICKOUTLINE`), not the XML
-                        // attribute's (`NORMAL`, `THICK`).
-                        fo.outline = Outline::flags(&f);
-                    }
+                    // Flags that fail `lua_isstring` are none (`0x4a3ab9`); the Lua spelling
+                    // (`OUTLINE`, `THICKOUTLINE`), not the XML attribute's (`NORMAL`, `THICK`).
+                    fo.outline = flags.map_or_else(Outline::default, |f| Outline::flags(&f));
                 })?;
                 Ok(if ok { Value::Number(1.0) } else { Value::Nil })
             },
@@ -283,20 +282,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // ── colour, and the alpha that is its fourth channel ────────────────────────────────────
-    // Shape C on r, g, b (`SetTextColor 0x79f4d0`): nil or a non-number is 0, never a raise.
+    // Shape C on r, g, b (`SetTextColor 0x4a4500` → `0x960420`): nil or a non-number is 0, never a
+    // raise; an alpha that fails `lua_isnumber` is 1.0, not the old one.
     m.set(
         "SetTextColor",
         lua.create_function(
-            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<f32>)| {
+            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<Value>)| {
                 let (r, g, b) = (
                     super::object::as_f32(&r),
                     super::object::as_f32(&g),
                     super::object::as_f32(&b),
                 );
-                edit(lua, &this, |fo| {
-                    let keep = fo.color.map_or(1.0, |c| c[3]);
-                    fo.color = Some([r, g, b, a.unwrap_or(keep)]);
-                })
+                let a =
+                    super::binding_abi::optional_number(lua, a.as_ref()).map_or(1.0, |a| a as f32);
+                edit(lua, &this, |fo| fo.color = Some([r, g, b, a]))
             },
         )?,
     )?;
@@ -328,17 +327,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetShadowColor",
         lua.create_function(
             // Shape C on r, g, b (`Font:SetShadowColor 0x79f730`): never raises.
-            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<f32>)| {
+            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<Value>)| {
                 let (r, g, b) = (
                     crate::script::object::as_f32(&r),
                     crate::script::object::as_f32(&g),
                     crate::script::object::as_f32(&b),
                 );
+                let a =
+                    super::binding_abi::optional_number(lua, a.as_ref()).map_or(1.0, |a| a as f32);
                 edit(lua, &this, |fo| {
                     let offset = fo.shadow.map_or([0.0, 0.0], |s| s.offset);
                     fo.shadow = Some(FontShadow {
                         offset,
-                        color: [r, g, b, a.unwrap_or(1.0)],
+                        color: [r, g, b, a],
                     });
                 })
             },

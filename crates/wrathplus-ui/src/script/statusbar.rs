@@ -214,17 +214,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetStatusBarColor",
         lua.create_function(
-            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<f32>)| {
+            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<Value>)| {
                 let (r, g, b) = (
                     crate::script::object::as_f32(&r),
                     crate::script::object::as_f32(&g),
                     crate::script::object::as_f32(&b),
                 );
+                // An alpha that fails `lua_isnumber` is 1.0 (`0x971910` → `0x960420`).
+                let a = crate::script::binding_abi::optional_number(lua, a.as_ref());
                 let id = ensure_bar(lua, &this, None)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 let rh = *model.id_to_region.get(&id).expect("bar region id");
                 model.region_data.entry(rh).or_default().vertex_color =
-                    Some([r, g, b, a.unwrap_or(1.0)]);
+                    Some([r, g, b, a.map_or(1.0, |a| a as f32)]);
                 Ok(())
             },
         )?,

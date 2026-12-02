@@ -282,6 +282,16 @@ fn the_three_flags_default_off_round_trip_and_user_placed_is_guarded() {
         (true, false, false),
         "truthy 1 sets, false clears"
     );
+    // Build 12340's flag setters read `0x815500` with default 1 (`0x4a0829`, `0x4a09a9`): no
+    // argument sets, `"0"` and `"off"` clear.
+    s.run("FlagPanel:SetResizable() FlagPanel:SetMovable('0') FlagPanel:EnableMouse('off')")
+        .unwrap();
+    assert_eq!(all(&mut s), (false, true, false));
+    assert!(!s
+        .eval::<bool>("return FlagPanel:IsMouseEnabled() ~= nil")
+        .unwrap());
+    s.run("FlagPanel:SetResizable(false) FlagPanel:SetMovable(1)")
+        .unwrap();
 
     s.resolve();
     s.run("FlagPanel:StartMoving()").unwrap();
@@ -367,6 +377,14 @@ fn start_sizing_moves_the_gripped_edge_and_plants_the_other() {
     s.mouse_move(500.0, 100.0);
     s.resolve();
     assert_eq!(s.eval::<f32>("return Sizer:GetWidth()").unwrap(), 210.0);
+
+    // A missing, non-string or unknown grip is BOTTOMRIGHT (`0x4a0b79` stores 8, the point
+    // table `0xa43f78`): the right edge moves.
+    s.run("Sizer:StartSizing(true)").unwrap();
+    s.mouse_move(520.0, 100.0);
+    s.resolve();
+    assert_eq!(s.eval::<f32>("return Sizer:GetWidth()").unwrap(), 230.0);
+    s.run("Sizer:StopMovingOrSizing()").unwrap();
 
     s.run("g = CreateFrame(\"Frame\", \"NotSizer\", UIParent)")
         .unwrap();
