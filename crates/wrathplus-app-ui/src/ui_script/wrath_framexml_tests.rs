@@ -482,10 +482,6 @@ const ACCEPTED_ATTRS: &[(&str, &str)] = &[
     ),
     ("xmlns:xsi", "the schema namespace, not a widget attribute"),
     (
-        "protected",
-        "the secure-frame flag; the UI is trusted, nothing is protected",
-    ),
-    (
         "dontSavePosition",
         "the layout-cache opt-out; no layout cache is kept",
     ),

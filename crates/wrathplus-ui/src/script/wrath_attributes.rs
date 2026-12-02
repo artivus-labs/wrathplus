@@ -107,13 +107,17 @@ mod tests {
             .unwrap();
     }
 
+    /// Attributes are per frame; `protected="true"` is the frame's too, own or through a template,
+    /// and a stand-in sharing `[0]` reads it (`RestrictedFrames.lua:96-99`).
     #[test]
     fn attributes_store_per_frame_and_fire_on_attribute_changed() {
         let script = UiScript::new().unwrap();
         let doc = crate::framexml::parse(
             r#"<Ui><Button name="Unitish"><Scripts>
                 <OnAttributeChanged>SEEN = name .. "=" .. tostring(value)</OnAttributeChanged>
-            </Scripts></Button></Ui>"#,
+            </Scripts></Button><Frame name="Guarded" protected="true"/>
+            <Frame name="GuardT" protected="true" virtual="true"/>
+            <Frame name="Heir" inherits="GuardT"/></Ui>"#,
         )
         .unwrap();
         let report = crate::loader::load(&script, &doc, &|_| None);
@@ -123,7 +127,17 @@ mod tests {
                 "Unitish:SetAttribute('unit', 'target') \
                  local other = CreateFrame('Frame') \
                  return Unitish:GetAttribute('unit') == 'target' and SEEN == 'unit=target' \
-                    and other:GetAttribute('unit') == nil and Unitish:IsProtected() == nil"
+                    and other:GetAttribute('unit') == nil"
+            )
+            .unwrap());
+        assert!(script
+            .eval::<bool>(
+                "local function both(f) local p, e = f:IsProtected() return p == 1 and e == 1 end \
+                 local made = CreateFrame('Frame', nil, nil, 'GuardT') \
+                 local stand = setmetatable({ [0] = Heir[0] }, getmetatable(Heir)) \
+                 return both(Guarded) and both(Heir) and both(made) and both(stand) \
+                    and select('#', Unitish:IsProtected()) == 2 and Unitish:IsProtected() == nil \
+                    and Guarded:CreateTexture():IsProtected() == nil"
             )
             .unwrap());
     }
