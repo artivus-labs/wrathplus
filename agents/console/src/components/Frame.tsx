@@ -1,22 +1,17 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
-import { boundaryOf, type FrameMeta, partsOf } from "../../server/mjpeg";
+import type { FrameMeta } from "../../server/mjpeg";
 import { api } from "../lib/api";
+import { LiveFeed } from "../lib/live";
 import type { AgentSummary, Recordings } from "../lib/types";
 import { Icon } from "./Icon";
-
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-  });
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
 /**
- * What the agent sees, live: the client's MJPEG stream through the console server, one frame
- * shown as each arrives. A client without a stream (built before it) is polled for screenshots
- * instead, three requests in flight. The rate shown is frames this page actually showed over the
- * last 2 s, the size the frames' own; the Record chip records the agent (recordings.ts).
+ * What the agent sees, live (lib/live.ts): the client's MJPEG stream through the console server,
+ * one frame shown as each arrives, or for a client without a stream its screenshots polled. The
+ * rate shown is frames this page actually showed over the last 2 s, the size the frames' own;
+ * both, and the image, start afresh for each agent. The Record chip records it (recordings.ts).
  */
 export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: number; onRecord: () => void; onStop: () => void }) {
   const [src, setSrc] = createSignal<string | null>(null);
@@ -26,7 +21,6 @@ export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: nu
   const [polling, setPolling] = createSignal(false);
   const live = () => p.a.badge !== "offline" && p.a.badge !== "stale" && !!p.a.status;
   let times: number[] = [];
-  onCleanup(() => { const s = src(); if (s) URL.revokeObjectURL(s); });
 
   function show(blob: Blob, meta: FrameMeta | null) {
     const old = src();
@@ -37,57 +31,19 @@ export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: nu
     setFps(times.length / 2);
     if (meta?.width && meta.height) setSize(`${meta.width}×${meta.height}`);
   }
+  const feed = new LiveFeed(api, { live, frame: show, mode: (m) => setPolling(m === "polled") });
+  onCleanup(() => { feed.stop(); const s = src(); if (s) URL.revokeObjectURL(s); });
 
-  async function stream(signal: AbortSignal) {
-    while (!signal.aborted) {
-      if (!live()) { await sleep(1000, signal); continue; }
-      try {
-        const r = await fetch(api.stream(p.a.id, scale()), { signal });
-        const boundary = boundaryOf(r.headers.get("Content-Type"));
-        if (r.status === 404 && ((await r.json().catch(() => ({}))) as { fallback?: boolean }).fallback) {
-          setPolling(true);
-          return;
-        }
-        if (!r.ok || !boundary || !r.body) { await sleep(2000, signal); continue; }
-        for await (const part of partsOf(r.body, boundary)) show(new Blob([part.jpeg as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }), part.meta);
-      } catch {
-        await sleep(1000, signal);
-      }
-    }
-  }
-
-  async function poll(signal: AbortSignal) {
-    let nextSeq = 0, shownSeq = 0;
-    const loop = async () => {
-      while (!signal.aborted) {
-        const started = performance.now();
-        if (!live()) { await sleep(1000, signal); continue; }
-        const seq = ++nextSeq;
-        try {
-          const r = await fetch(api.frame(p.a.id, scale()), { signal });
-          if (r.ok && seq > shownSeq) {
-            shownSeq = seq;
-            let meta: FrameMeta | null = null;
-            try { meta = JSON.parse(r.headers.get("X-Agent-Frame") ?? "null") as FrameMeta | null; } catch { meta = null; }
-            show(await r.blob(), meta);
-          }
-        } catch {
-          await sleep(1000, signal);
-        }
-        await sleep(Math.max(0, 100 - (performance.now() - started)), signal);
-      }
-    };
-    await Promise.all([loop(), loop(), loop()]);
-  }
-
-  // The agent is a new object every refresh: only a new id restarts the stream.
+  // The agent is a new object every refresh: only a new id (or size) restarts the feed.
   const id = createMemo(() => p.a.id);
-  createEffect(on([id, scale, polling], () => {
-    const abort = new AbortController();
+  createEffect(on(id, () => {
+    // Another agent: nothing of the last one's frame, size or rate is shown as this one's.
+    const s = src();
+    if (s) URL.revokeObjectURL(s);
+    setSrc(null); setSize(null); setFps(0); setPolling(false);
     times = [];
-    void (polling() ? poll(abort.signal) : stream(abort.signal));
-    onCleanup(() => abort.abort());
   }));
+  createEffect(on([id, scale], () => feed.start(id(), scale())));
 
   const rec = () => p.rec?.active ?? null;
   const elapsed = () => (rec() ? Math.max(0, (p.now - Date.parse(rec()!.started)) / 1000) : 0);
