@@ -1,10 +1,12 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createResource, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { createEffect, createResource, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js";
 import { AgentForm, AttachForm, ConfirmRemove } from "../components/AgentForm";
 import { Meter, powerKind, Sigil, StateBadge } from "../components/Bits";
+import { Frame } from "../components/Frame";
 import { Icon } from "../components/Icon";
 import { PlannerLog, Timeline } from "../components/Log";
 import { QuestsPlan, Rules } from "../components/Notes";
+import { Recordings } from "../components/Recordings";
 import { ZoneMap } from "../components/ZoneMap";
 import { api } from "../lib/api";
 import { LOG_LABELS } from "../../server/log-source";
@@ -130,10 +132,19 @@ function Detail(p: { a: AgentSummary; now: number; tab: Tab; onTab: (t: Tab) => 
 }
 
 function Overview(p: { a: AgentSummary; now: number; onLog: () => void }) {
+  // The clips and the recording running, read with the agent every second.
+  const [rec, { refetch }] = createResource(() => p.a.id, api.recordings);
+  createEffect(on(() => p.now, () => void refetch(), { defer: true }));
+  const [recError, setRecError] = createSignal<string | null>(null);
+  const act = (change: Promise<unknown>) => change.then(() => setRecError(null), (e: Error) => setRecError(e.message)).finally(() => void refetch());
   return (
     <>
+      <Show when={recError()}><div class="banner err">{recError()}</div></Show>
       <div class="ov">
-        <div class="ov-main"><Frame a={p.a} /><Timeline id={p.a.id} now={p.now} onAll={p.onLog} /></div>
+        <div class="ov-main">
+          <Frame a={p.a} rec={rec.latest} now={p.now} onRecord={() => act(api.record(p.a.id))} onStop={() => act(api.stopRecording(p.a.id))} />
+          <Timeline id={p.a.id} now={p.now} onAll={p.onLog} />
+        </div>
         <div class="ov-side">
           <ZoneMap a={p.a} />
           <section class="panel">
@@ -143,6 +154,7 @@ function Overview(p: { a: AgentSummary; now: number; onLog: () => void }) {
             </Show>
             <Show when={p.a.harness.goal}><p class="goal"><span class="dim">Goal</span> {p.a.harness.goal}</p></Show>
           </section>
+          <Recordings id={p.a.id} rec={rec.latest} onChange={() => void refetch()} />
         </div>
       </div>
     </>
@@ -194,63 +206,5 @@ function Settings(p: { a: AgentSummary; onEdit: () => void; onRemove: () => void
         <button class="btn danger" onClick={p.onRemove}><Icon name="trash" size={14} />{attached() ? "Forget client…" : "Remove agent…"}</button>
       </section>
     </div>
-  );
-}
-
-/**
- * What the agent sees: the client's JPEG screenshots through the console server, three requests in
- * flight as the client's own /view does (each capture waits a few frames for its readback), only a
- * newer frame replacing the one shown.
- */
-function Frame(p: { a: AgentSummary }) {
-  const IN_FLIGHT = 3;
-  const [src, setSrc] = createSignal<string | null>(null);
-  const [scale, setScale] = createSignal(0.5);
-  const [fps, setFps] = createSignal(0);
-  const live = () => p.a.badge !== "offline" && p.a.badge !== "stale" && !!p.a.status;
-  let stopped = false, nextSeq = 0, shownSeq = 0, times: number[] = [];
-  onCleanup(() => { stopped = true; const s = src(); if (s) URL.revokeObjectURL(s); });
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  async function loop() {
-    while (!stopped) {
-      const started = performance.now();
-      if (!live()) { await sleep(1000); continue; }
-      const seq = ++nextSeq;
-      try {
-        const r = await fetch(api.frame(p.a.id, scale()));
-        if (r.ok && seq > shownSeq) {
-          shownSeq = seq;
-          const old = src();
-          setSrc(URL.createObjectURL(await r.blob()));
-          if (old) URL.revokeObjectURL(old);
-          times = [...times, performance.now()].filter((t) => t > performance.now() - 3000);
-          setFps(times.length / 3);
-        }
-      } catch {
-        await sleep(1000);
-      }
-      await sleep(Math.max(0, 100 - (performance.now() - started)));
-    }
-  }
-  for (let i = 0; i < IN_FLIGHT; i++) void loop();
-  return (
-    <section class="frame" classList={{ stale: !live() }}>
-      <Show when={src()} fallback={
-        <div class="frame-empty">
-          <Icon name={p.a.badge === "offline" ? "unplug" : p.a.badge === "login" ? "door" : "eye"} size={28} />
-          <b>{p.a.badge === "offline" ? "Client not running" : p.a.badge === "stale" ? "Client not answering" : "Waiting for a frame"}</b>
-        </div>
-      }>
-        <img src={src()!} alt="What the agent sees" />
-      </Show>
-      <div class="frame-hud">
-        <span class="live-chip" classList={{ off: !live() }}><i />{live() ? "Live" : p.a.badge === "stale" ? "Frozen" : "Offline"}</span>
-        <span class="spacer" />
-        <Show when={live() && src()}>
-          <span class="hud-chip num">{fps().toFixed(1)} fps</span>
-          <button class="hud-chip" onClick={() => setScale(scale() === 1 ? 0.5 : 1)} title="Full resolution is heavier on the client">{scale() === 1 ? "Full res" : "Half res"}</button>
-        </Show>
-      </div>
-    </section>
   );
 }

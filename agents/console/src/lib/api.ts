@@ -1,5 +1,5 @@
 import { type LogQuery, logQuery } from "./logfeed";
-import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, MapsAnswer, NearbyAnswer, QuestLog, RulesAnswer } from "./types";
+import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, MapsAnswer, NearbyAnswer, QuestLog, Recordings, RulesAnswer } from "./types";
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -30,6 +30,14 @@ export const api = {
   harnesses: () => get<Harness[]>("/api/harnesses"),
   /** A frame from the agent's client, through the console server (which holds the token). */
   frame: (id: string, scale: number) => `/api/agents/${at(id)}/frame?scale=${scale}`,
+  /** The client's live MJPEG stream, through the console server; 404 with `fallback` for a client without one. */
+  stream: (id: string, scale: number) => `/api/agents/${at(id)}/stream?scale=${scale}&fps=30&quality=75`,
+  /** The agent's clips and the recording running. */
+  recordings: (id: string) => get<Recordings>(`/api/agents/${at(id)}/recordings`),
+  clip: (id: string, name: string, download = false) => `/api/agents/${at(id)}/recordings/${at(name)}${download ? "?download=1" : ""}`,
+  record: (id: string, seconds?: number) => send<{ recording: string; seconds: number }>("POST", `/api/agents/${at(id)}/record`, seconds ? { seconds } : {}),
+  stopRecording: (id: string) => send<{ clip: string | null; error: string | null }>("POST", `/api/agents/${at(id)}/record/stop`, {}),
+  deleteClip: (id: string, name: string) => send<unknown>("DELETE", `/api/agents/${at(id)}/recordings/${at(name)}`, {}),
   /** A launcher agent: the server runs `wrathplus-manager agents add`, then writes its agent.json. */
   create: (input: AgentInput) => send<{ id: string }>("POST", "/api/agents", input),
   update: (id: string, harness: HarnessSettings) => send<{ id: string }>("PUT", `/api/agents/${at(id)}`, { harness }),
