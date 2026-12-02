@@ -150,6 +150,7 @@ impl Hub {
     }
 
     /// A hub keeping its watchers to `timing`.
+    #[cfg(test)]
     pub(crate) fn with_timing(timing: Timing) -> Self {
         Hub {
             timing,
