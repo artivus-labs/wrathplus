@@ -28,11 +28,19 @@ export function Recordings(p: { id: string; rec: RecordingsAnswer | undefined; o
     p.onChange();
   }
   const failed = () => (p.rec?.last && !p.rec.last.file ? p.rec.last.error ?? "Nothing was recorded." : null);
+  /** A clip was kept, but not all of it is what the client sent. */
+  const caveat = () => {
+    const last = p.rec?.last;
+    if (!last?.file) return null;
+    const notes = [last.error ? `ended early: ${last.error}` : null, last.stalled ? `its last ${last.stalled} s repeat one frame: the client sent nothing` : null].filter(Boolean);
+    return notes.length ? `The last clip ${notes.join("; ")}.` : null;
+  };
   return (
     <section class="panel clips">
       <header class="panel-head"><h2>Recordings</h2><span class="dim small">{p.rec?.clips.length ? `${p.rec.clips.length} clip${p.rec.clips.length === 1 ? "" : "s"}` : ""}</span></header>
       <Show when={p.rec && !p.rec.ffmpeg}><p class="empty-line">Recording needs ffmpeg on the console's computer (brew install ffmpeg).</p></Show>
       <Show when={error() ?? failed()}><p class="clip-error">{error() ?? `The last recording failed: ${failed()}`}</p></Show>
+      <Show when={!error() && caveat()}><p class="clip-error">{caveat()}</p></Show>
       <Show when={p.rec?.clips.length} fallback={<Show when={p.rec?.ffmpeg}><p class="empty-line">No clips yet. Record from the live frame; clips are kept in the state home.</p></Show>}>
         <ul class="clip-list">
           <For each={p.rec!.clips}>{(clip) => (

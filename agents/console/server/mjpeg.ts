@@ -125,4 +125,40 @@ export class ConstantRate {
     this.written = slot + 1;
     return { fill, take: true };
   }
+
+  /** Copies of the last frame written to reach `frames` (none when there already). */
+  padTo(frames: number): number {
+    const pad = Math.max(0, frames - this.written);
+    this.written += pad;
+    return pad;
+  }
+}
+
+/**
+ * Which polled screenshots to keep (`/screenshot` replies, numbered in the order they were asked):
+ * each capture once (askers in flight together share one, with one time), a reply slower than a
+ * newer one dropped, and a client clock gone back by more than a second, in a reply asked after
+ * the newest kept one, taken as a new session (the client restarted): it is kept, and replies
+ * asked before it are dropped from then on, however late they come.
+ */
+export class CaptureOrder {
+  private last = -Infinity;
+  private lastAsked = -1;
+  private floor = 0;
+
+  keep(asked: number, time: number): boolean {
+    if (asked < this.floor) return false;
+    if (time > this.last) {
+      this.last = time;
+      this.lastAsked = Math.max(this.lastAsked, asked);
+      return true;
+    }
+    if (time < this.last - 1 && asked > this.lastAsked) {
+      this.last = time;
+      this.lastAsked = asked;
+      this.floor = asked;
+      return true;
+    }
+    return false;
+  }
 }

@@ -78,8 +78,10 @@ A value the harness has not measured shows as "–" and counts as nothing in the
     `POST …/record/stop`, `GET …/recordings` (clips and the recording running),
     `GET …/recordings/:name[?download=1]` (byte ranges), `DELETE …/recordings/:name`. The stream
     goes into ffmpeg (`WRATHPLUS_FFMPEG`, else the PATH or Homebrew's) as H.264 MP4, yuv420p,
-    faststart, at a constant 30 fps laid out from the frames' own times (a stall repeats the last
-    frame; a client without `/stream` is recorded from polled screenshots, about 9 a second).
+    faststart, at a constant 30 fps laid out from the frames' own times. A stall repeats the last
+    frame, at the end too (to the duration or the stop, reported as `stalled` seconds), and a
+    stream that ends early is reported. A client without `/stream` is recorded from polled
+    screenshots (about 9 a second; a client restart starts a new session).
     Clips are `recordings/<agent>/<UTC time>.mp4` in the state home; one recording per
     agent, at most `WRATHPLUS_RECORD_MAX_SECONDS` (default 600) each, none started with under
     1 GiB free. Stopping the server finishes the clips running. From a terminal:

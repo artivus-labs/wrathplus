@@ -11,7 +11,7 @@
 
 import { existsSync, mkdirSync, readdirSync, renameSync, statfsSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { boundaryOf, ConstantRate, type Part, partsOf } from "./mjpeg.ts";
+import { boundaryOf, CaptureOrder, ConstantRate, type Part, partsOf } from "./mjpeg.ts";
 
 export const DEFAULT_MAX_SECONDS = 600;
 const MIN_FREE_BYTES = 1024 ** 3;
@@ -113,6 +113,8 @@ export interface RecordResult {
   seconds: number;
   /** Where the frames came from: the client's `/stream`, or polled screenshots (an older client). */
   source: "stream" | "screenshots" | null;
+  /** Seconds at the clip's end with no frame from the client: its last frame is repeated. */
+  stalled?: number;
   error?: string;
 }
 
@@ -144,16 +146,18 @@ async function* framesOf(source: Source, asked: { fps: number; scale: number; qu
   await response.body?.cancel();
   if (response.status !== 404 && response.status !== 501) throw new Error(`the client answered ${response.status}`);
   said("screenshots");
-  const waiting: Part[] = [];
+  const waiting: (Part & { asked: number })[] = [];
+  let asks = 0;
   let wake: (() => void) | null = null;
   let failure: Error | null = null;
   const worker = async () => {
     while (!signal.aborted && !failure) {
+      const n = asks++;
       try {
         const r = await fetch(`${source.url}/screenshot?format=jpeg&quality=${asked.quality}&scale=${asked.scale}`, { headers, signal });
         if (!r.ok) throw new Error(`the client has no frame stream and answered ${r.status} to a screenshot`);
         const meta = JSON.parse(r.headers.get("X-Agent-Frame") ?? "null") as Part["meta"];
-        waiting.push({ jpeg: new Uint8Array(await r.arrayBuffer()), meta });
+        waiting.push({ jpeg: new Uint8Array(await r.arrayBuffer()), meta, asked: n });
       } catch (e) {
         if (!signal.aborted) failure = e instanceof Error ? e : new Error(String(e));
       }
@@ -162,7 +166,7 @@ async function* framesOf(source: Source, asked: { fps: number; scale: number; qu
   };
   // Not awaited: the workers end with the recording's abort.
   for (let i = 0; i < 3; i++) void worker();
-  let last = -Infinity;
+  const order = new CaptureOrder();
   while (!signal.aborted) {
     const part = waiting.shift();
     if (!part) {
@@ -171,10 +175,7 @@ async function* framesOf(source: Source, asked: { fps: number; scale: number; qu
       wake = null;
       continue;
     }
-    // Askers in flight together share one capture: each is kept once.
-    const time = part.meta?.time ?? -Infinity;
-    if (time <= last) continue;
-    last = time;
+    if (typeof part.meta?.time !== "number" || !order.keep(part.asked, part.meta.time)) continue;
     yield part;
   }
 }
@@ -185,12 +186,17 @@ export function startRecording(source: Source, file: string, options: RecordOpti
   const maxFrames = Math.max(1, Math.round(options.seconds * fps));
   const part = `${file}.part`;
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), options.seconds * 1000 + 5000);
+  // Until the first frame: the duration and 5 s more; from it, the duration exactly.
+  let timer = setTimeout(() => abort.abort(), options.seconds * 1000 + 5000);
+  let first: number | null = null;
+  let lastArrival = 0;
+  let ended: "duration" | "stopped" | "stream" | "error" = "stream";
   let ffmpeg: ReturnType<typeof Bun.spawn> | null = null;
   let killed = false;
   const rate = new ConstantRate(fps);
   let received = 0;
   let from: RecordResult["source"] = null;
+  let previous: Uint8Array | null = null;
 
   const spawn = () => {
     mkdirSync(join(file, ".."), { recursive: true });
@@ -205,10 +211,15 @@ export function startRecording(source: Source, file: string, options: RecordOpti
   const run = async (): Promise<RecordResult> => {
     let error: string | undefined;
     try {
-      let previous: Uint8Array | null = null;
       const asked = { fps, scale: options.scale ?? 1, quality: options.quality ?? 80 };
       for await (const { jpeg, meta } of framesOf(source, asked, abort.signal, (s) => { from = s; })) {
         received++;
+        lastArrival = performance.now();
+        if (first === null) {
+          first = lastArrival;
+          clearTimeout(timer);
+          timer = setTimeout(() => { ended = "duration"; abort.abort(); }, options.seconds * 1000);
+        }
         const { fill, take } = rate.place(typeof meta?.time === "number" ? meta.time : performance.now() / 1000);
         if (!take) continue;
         ffmpeg ??= spawn();
@@ -217,13 +228,30 @@ export function startRecording(source: Source, file: string, options: RecordOpti
         for (let i = 0; i < frames; i++) stdin.write(i < frames - 1 && previous ? previous : jpeg);
         await stdin.flush();
         previous = jpeg;
-        if (rate.written >= maxFrames) break;
+        if (rate.written >= maxFrames) { ended = "duration"; break; }
       }
+      // The screenshot fallback ends quietly on the abort.
+      if (abort.signal.aborted && ended === "stream") ended = "stopped";
     } catch (e) {
-      if (!abort.signal.aborted) error = e instanceof Error ? e.message : String(e);
+      if (!abort.signal.aborted) { error = e instanceof Error ? e.message : String(e); ended = "error"; }
+      else if (ended === "stream") ended = "stopped";
     } finally {
       clearTimeout(timer);
       abort.abort();
+    }
+    // The timeline runs on without frames: a stall repeats the last frame to the clip's end (the
+    // duration, or when it was stopped or the stream ended), and says so.
+    let stalled: number | undefined;
+    if (ffmpeg && previous && first !== null && !killed) {
+      const end = ended === "duration" ? first + options.seconds * 1000 : performance.now();
+      const pad = rate.padTo(Math.min(maxFrames, Math.round(((end - first) / 1000) * fps)));
+      const stdin = ffmpeg.stdin as import("bun").FileSink;
+      for (let i = 0; i < pad; i++) stdin.write(previous);
+      const quiet = (end - lastArrival) / 1000;
+      if (quiet >= 1) stalled = Math.round(quiet * 10) / 10;
+    }
+    if (ended === "stream" && !error && first !== null && rate.written < maxFrames) {
+      error = `the client's stream ended after ${(rate.written / fps).toFixed(1)} s`;
     }
     const frames = Math.min(rate.written, maxFrames);
     if (!ffmpeg) return { file: null, frames: 0, received, seconds: 0, source: from, error: error ?? "the client sent no frame" };
@@ -241,7 +269,7 @@ export function startRecording(source: Source, file: string, options: RecordOpti
       return { file: null, frames, received, seconds: frames / fps, source: from, error: `ffmpeg failed (${code}): ${why}` };
     }
     renameSync(part, file);
-    return { file, frames, received, seconds: frames / fps, source: from, ...(error ? { error } : {}) };
+    return { file, frames, received, seconds: frames / fps, source: from, ...(stalled ? { stalled } : {}), ...(error ? { error } : {}) };
   };
 
   const done = run();

@@ -201,7 +201,7 @@ export async function record(argv: string[], home = stateHome()): Promise<string
   console.log(`Recording ${agent.name} for up to ${seconds} s (Ctrl-C to stop)…`);
   const result = await recording.done.finally(() => process.off("SIGINT", stop));
   if (!result.file) throw new Error(`Nothing recorded: ${result.error}`);
-  return `${result.file}\n${result.seconds.toFixed(1)} s, ${result.frames} frames (${result.received} sent by the client)${result.error ? `; ended early: ${result.error}` : ""}`;
+  return `${result.file}\n${result.seconds.toFixed(1)} s, ${result.frames} frames (${result.received} sent by the client)${result.stalled ? `; the last ${result.stalled} s repeat one frame (the client sent nothing)` : ""}${result.error ? `; ended early: ${result.error}` : ""}`;
 }
 
 async function main(): Promise<void> {

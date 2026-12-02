@@ -216,7 +216,7 @@ async function videoRoute(request: Request, id: string, rest: string, ctx: ApiCo
   if (request.method === "POST" && rest === "record/stop") {
     const result = await ctx.recorder.stop(id);
     if (!result) return fail(409, "Nothing is being recorded.");
-    return Response.json({ clip: result.file?.split("/").pop() ?? null, frames: result.frames, seconds: result.seconds, error: result.error ?? null });
+    return Response.json({ clip: result.file?.split("/").pop() ?? null, frames: result.frames, seconds: result.seconds, stalled: result.stalled ?? null, error: result.error ?? null });
   }
   const clip = rest.match(/^recordings\/([^/]+)$/);
   if (request.method === "DELETE" && clip) {

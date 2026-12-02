@@ -1,8 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { boundaryOf, ConstantRate, MjpegParser } from "../mjpeg.ts";
+import { boundaryOf, CaptureOrder, ConstantRate, MjpegParser } from "../mjpeg.ts";
 import { clipFile, clipName, deleteClip, ffmpegBinary, listClips, maxSeconds, Recorder, startRecording, sweepPartials } from "../recordings.ts";
 
 const enc = new TextEncoder();
@@ -83,12 +83,27 @@ const jpeg = ffmpeg
   ? new Uint8Array(Bun.spawnSync([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x3366cc:s=64x36", "-frames:v", "1", "-f", "mjpeg", "-"]).stdout)
   : new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
 let served = 0;
+let asked = 0;
 const client = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  fetch(request) {
+  async fetch(request) {
     if (request.headers.get("Authorization") !== `Bearer ${TOKEN}`) return new Response("no", { status: 401 });
-    if (new URL(request.url).pathname !== "/stream") return new Response("not found", { status: 404 });
+    const path = new URL(request.url).pathname;
+    // One frame, then the response stays open with nothing more (a client that stalled).
+    if (path === "/stall/stream") {
+      const body = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(part(jpeg, { frame: 1, time: 5, width: 64, height: 36 }))); } });
+      return new Response(body, { headers: { "Content-Type": "multipart/x-mixed-replace; boundary=b" } });
+    }
+    // An old client restarting: screenshots at uptime 100 s, then from 0; reply 5 (asked before
+    // the restart) comes late, after replies from the new session.
+    if (path === "/reset/screenshot") {
+      const n = asked++;
+      if (n === 5) await Bun.sleep(400);
+      const time = n < 6 ? 100 + n * 0.1 : (n - 6) * 0.1 + 0.05;
+      return new Response(new Uint8Array([0xff, 0xd8, n, 0xff, 0xd9]), { headers: { "X-Agent-Frame": JSON.stringify({ frame: n, time }) } });
+    }
+    if (path !== "/stream") return new Response("not found", { status: 404 });
     let frame = 0;
     let timer: ReturnType<typeof setInterval>;
     const body = new ReadableStream<Uint8Array>({
@@ -159,4 +174,53 @@ test.skipIf(!ffmpeg)("a stream becomes an H.264 MP4 at a constant rate, faststar
 test("without ffmpeg the recorder says how to get it", () => {
   const recorder = new Recorder(mkdtempSync(join(tmpdir(), "wp-rec-")), { WRATHPLUS_FFMPEG: "/nonexistent/ffmpeg" });
   expect(recorder.start("AGENT1", source, {})).toContain("ffmpeg was not found");
+});
+
+test("screenshots are kept once each, late replies dropped, and a client restart starts a new session", () => {
+  const order = new CaptureOrder();
+  expect([order.keep(0, 10), order.keep(1, 10), order.keep(2, 10.1), order.keep(3, 10.05)]).toEqual([true, false, true, false]);
+  // Asked after the newest kept, a second and more back: the client restarted.
+  expect(order.keep(5, 0.2)).toBe(true);
+  // Asked before the restart was seen, however new its time looks: from the old session.
+  expect(order.keep(4, 10.2)).toBe(false);
+  expect([order.keep(6, 0.3), order.keep(7, 0.25)]).toEqual([true, false]);
+});
+
+// A fake ffmpeg that keeps what it is fed, so the frames' order can be read back.
+const fakeFfmpeg = join(mkdtempSync(join(tmpdir(), "wp-rec-ff-")), "ffmpeg");
+writeFileSync(fakeFfmpeg, '#!/bin/sh\nfor a; do out=$a; done\ncat > "$out"\n');
+chmodSync(fakeFfmpeg, 0o755);
+const fed = (file: string) => [...readFileSync(file)].filter((_, i) => i % 5 === 2);
+
+test("a restart seen through the three-request screenshot fallback carries on in a new session", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "wp-rec-")), "reset.mp4");
+  const result = await startRecording({ ...source, url: `${source.url}/reset` }, file, { seconds: 1, ffmpeg: fakeFfmpeg }).done;
+  expect(result).toMatchObject({ source: "screenshots", frames: 30 });
+  const order = fed(file);
+  const restart = order.findIndex((n) => n >= 6);
+  expect(restart).toBeGreaterThan(0);
+  // Nothing from before the restart after it (reply 5 came late), and the new session in order.
+  expect(order.slice(restart).every((n) => n >= 6)).toBe(true);
+  expect(new Set(order.slice(restart)).size).toBeGreaterThanOrEqual(5);
+  expect(order).not.toContain(5);
+});
+
+test("a stall after the first frame repeats it to the clip's end and says so", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wp-rec-"));
+  const started = performance.now();
+  const timed = await startRecording({ ...source, url: `${source.url}/stall` }, join(dir, "a.mp4"), { seconds: 1, ffmpeg: fakeFfmpeg }).done;
+  expect(performance.now() - started).toBeLessThan(3000);
+  expect(timed).toMatchObject({ file: join(dir, "a.mp4"), frames: 30, seconds: 1, received: 1 });
+  expect(timed.stalled).toBeGreaterThanOrEqual(0.9);
+  expect(readFileSync(join(dir, "a.mp4")).length).toBe(30 * jpeg.length);
+
+  const recording = startRecording({ ...source, url: `${source.url}/stall` }, join(dir, "b.mp4"), { seconds: 10, ffmpeg: fakeFfmpeg });
+  await Bun.sleep(1500);
+  recording.stop();
+  const stopped = await recording.done;
+  expect(stopped.file).toBe(join(dir, "b.mp4"));
+  expect(stopped.frames).toBeGreaterThanOrEqual(42);
+  expect(stopped.frames).toBeLessThanOrEqual(52);
+  expect(stopped.stalled).toBeGreaterThanOrEqual(1.4);
+  expect(stopped.error).toBeUndefined();
 });
