@@ -890,6 +890,7 @@ impl UiScript {
             wrath_char_state::install(&lua)?;
             wrath_game_queries::install(&lua)?;
         }
+        object::flatten_kind_tables(&lua)?;
 
         let s = UiScript {
             lua,

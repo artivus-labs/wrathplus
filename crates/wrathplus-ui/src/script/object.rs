@@ -437,9 +437,9 @@ const REG_KIND_METAS: &str = "__wrathplus_frame_meta_by_kind";
 
 /// The metatable a frame of `kind` wears, built once per kind and cached in [`REG_KIND_METAS`].
 /// Its `__index` is a table, so a method lookup never leaves `luaV_gettable` for Rust. The kind's
-/// method tables are linked, not merged, in the reference's probe order, each class's lookup
-/// tail-calling its base's (`CheckButton`, `Button`, `Frame`): a later write to a table shows
-/// through, and a plain Frame never reaches `StatusBar`'s methods, so `frame.SetValue` stays nil.
+/// tables are linked own first (`CheckButton`, `Button`, `Frame`) and made flat at the end of the
+/// engine pass ([`flatten_kind_tables`]); a plain Frame never reaches `StatusBar`'s methods, so
+/// `frame.SetValue` stays nil.
 fn frame_meta_for(lua: &Lua, kind: Option<FrameKind>) -> mlua::Result<Table> {
     let chain = kind_method_registries(kind);
     let key = chain.first().copied().unwrap_or("");
@@ -515,6 +515,58 @@ fn kind_method_registries(kind: Option<FrameKind>) -> &'static [&'static str] {
         Some(FrameKind::GameTooltip) => &[super::tooltip::REG_TOOLTIP_METHODS],
         _ => &[],
     }
+}
+
+/// The kinds with tables of their own, the ones [`kind_method_registries`] answers for.
+const OWN_TABLE_KINDS: [FrameKind; 20] = [
+    FrameKind::StatusBar,
+    FrameKind::EditBox,
+    FrameKind::ScrollingMessageFrame,
+    FrameKind::MessageFrame,
+    FrameKind::ScrollFrame,
+    FrameKind::SimpleHtml,
+    FrameKind::Slider,
+    FrameKind::ColorSelect,
+    FrameKind::Button,
+    FrameKind::LootButton,
+    FrameKind::CheckButton,
+    FrameKind::Model,
+    FrameKind::PlayerModel,
+    FrameKind::DressUpModel,
+    FrameKind::TabardModel,
+    FrameKind::Minimap,
+    FrameKind::Cooldown,
+    FrameKind::QuestPoiFrame,
+    FrameKind::MovieFrame,
+    FrameKind::GameTooltip,
+];
+
+/// Copy into each kind's own table every method it inherits, nearest base first, keeping its own:
+/// 12340's registrars fill one table per class, the base's entries first (Button `0x977040` calls
+/// Frame's `0x49e540`, which calls Region's `0x49ca90`, each adding its list through `0x8167e0`).
+/// So `pairs` over a Button's `__index` lists Frame's methods, and a hook replacing Frame's `Show`
+/// no longer reaches a Button. Run once, after every install. Deviation: the links stay, so a name
+/// added later (the glue's Model verbs) still reaches the kinds below it.
+pub(super) fn flatten_kind_tables(lua: &Lua) -> mlua::Result<()> {
+    let frame: Table = lua.named_registry_value(REG_FRAME_METHODS)?;
+    for kind in OWN_TABLE_KINDS {
+        let chain = kind_method_registries(Some(kind));
+        for (i, reg) in chain.iter().enumerate() {
+            let own: Table = lua.named_registry_value(reg)?;
+            let below = chain[i + 1..]
+                .iter()
+                .map(|r| lua.named_registry_value::<Table>(r));
+            for base in below.chain(std::iter::once(Ok(frame.clone()))) {
+                for pair in base?.pairs::<Value, Value>() {
+                    let (k, v) = pair?;
+                    if own.raw_get::<Value>(k.clone())?.is_nil() {
+                        own.raw_set(k, v)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `CreateFrame(kind, name?, parent?, inherits?, id?)` (`0x81bb20`), the runtime frame factory.
