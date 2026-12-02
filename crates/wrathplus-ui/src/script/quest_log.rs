@@ -561,7 +561,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     // The marked quest's title, "" for none; the reference (`0x4dfb60`) reads the quest cache by
-    // id, the source of the rows' titles too.
+    // id, the source of the rows' titles too. `AbandonQuest` clears the mark when it sends, so ""
+    // after it means sent, not "nothing selected".
     g.set(
         "GetAbandonQuestName",
         lua.create_function(|lua, ()| {
@@ -585,7 +586,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|_, ()| Ok(Value::Nil))?,
     )?;
     // The popup's Yes (`0x5e0cc0`): the reference searches every row, folded ones included,
-    // for the marked id; a hit sends and clears the mark, a miss keeps it.
+    // for the marked id; a hit sends and clears the mark, a miss keeps it. The row stays until the
+    // server clears its slot a round trip later (QUEST_LOG_UPDATE); a re-accept brings it back.
     g.set(
         "AbandonQuest",
         lua.create_function(|lua, ()| {
