@@ -3,7 +3,8 @@
 //! at `0xa0b708`), `GetNumMapDebugObjects` (`0x608560`, 0) and `HasDebugZoneMap` (`0x8e5250`,
 //! no results), `IsDesaturateSupported` (`0x511fb0`, 1: the desaturate shader always exists here),
 //! the enUS declension pair (`0x511dd0`, `0x511e80`: only ruRU, locale 8, declines) and
-//! `GetMovieResolution` (`0x4dd610`, `gxResolution`'s width).
+//! `GetMovieResolution` (`0x4dd610`, `gxResolution`'s width). The debug and voice names below
+//! answer nothing, false or an error in a retail 12340 session.
 //! Evidence: `/tmp/azb-app-mig/ghidra/audit{1,2}.log`.
 
 use mlua::{Lua, MultiValue, Value};
@@ -26,6 +27,35 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "HasDebugZoneMap",
         lua.create_function(|_, ()| Ok(MultiValue::new()))?,
+    )?;
+    // Nine debug toggles stock `Bindings.xml` names bind the shared `xor eax, eax; ret`
+    // (`0x8e5250`), and both push-to-talk names a call to a bare `ret` (`0x511d20` → `0x5eeb70`).
+    for name in [
+        "TogglePerformanceDisplay",
+        "TogglePerformancePause",
+        "TogglePerformanceValues",
+        "ResetPerformanceValues",
+        "ToggleTris",
+        "TogglePortals",
+        "ToggleCollision",
+        "ToggleCollisionDisplay",
+        "TogglePlayerBounds",
+        "VoicePushToTalkStart",
+        "VoicePushToTalkStop",
+    ] {
+        g.set(name, lua.create_function(|_, _: MultiValue| Ok(()))?)?;
+    }
+    // IsDebugBuild (`0x50fe80`) pushes false; IsBNLogin (`0x530f20`) is the login's type 1, false
+    // for the realm login this client makes.
+    for name in ["IsDebugBuild", "IsBNLogin"] {
+        g.set(name, lua.create_function(|_, _: MultiValue| Ok(false))?)?;
+    }
+    // GMRequestPlayerInfo (`0x510bb0`) always raises.
+    g.set(
+        "GMRequestPlayerInfo",
+        lua.create_function(|_, _: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::runtime("Access Denied"))
+        })?,
     )?;
     g.set(
         "IsDesaturateSupported",
@@ -90,7 +120,7 @@ mod tests {
     }
 
     /// enUS declines nothing; the desaturate shader is always there; the movie width is
-    /// `gxResolution`'s first number.
+    /// `gxResolution`'s first number; the debug and voice names answer nothing or false.
     #[test]
     fn the_locale_display_answers_read_as_build_12340() {
         let s = UiScript::new().unwrap();
@@ -99,7 +129,10 @@ mod tests {
             .eval::<bool>(
                 "return IsDesaturateSupported() == 1 and GetNumDeclensionSets('Thrall', 2) == 0 \
                  and select('#', DeclineName('Thrall', 2, 1)) == 5 \
-                 and DeclineName('Thrall', 2, 1) == nil and GetMovieResolution() == 1600"
+                 and DeclineName('Thrall', 2, 1) == nil and GetMovieResolution() == 1600 \
+                 and select('#', TogglePlayerBounds()) == 0 and select('#', ToggleTris()) == 0 \
+                 and select('#', VoicePushToTalkStart()) == 0 \
+                 and IsDebugBuild() == false and IsBNLogin() == false"
             )
             .unwrap());
         for (call, usage) in [
@@ -111,6 +144,7 @@ mod tests {
                 "DeclineName('a', 2)",
                 "Usage: DeclineName(\"name\", gender, declensionSet)",
             ),
+            ("GMRequestPlayerInfo()", "Access Denied"),
         ] {
             assert!(
                 s.run(call).unwrap_err().to_string().contains(usage),
