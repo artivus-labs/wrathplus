@@ -58,9 +58,9 @@ impl Loader<'_> {
         }
     }
 
-    /// `<Button>`, `<CheckButton>` and `<LootButton>` (`0x7788c0`, which `0x785170` runs first):
-    /// the label, the state textures with their own layout, `checked`, `text=` and the per-state
-    /// fonts. `$parent` in a child's anchors is this button.
+    /// `<Button>`, `<CheckButton>` and `<LootButton>` (`0x96fed0`; CheckButton `0x9624d0`): the
+    /// state textures with their own layout and the label, `text=`, the checked textures and
+    /// `checked`, then the per-state fonts. `$parent` in a child's anchors is this button.
     pub(super) fn apply_button(
         &mut self,
         el: &Element,
@@ -77,61 +77,58 @@ impl Loader<'_> {
         {
             return;
         }
-        let tex = |tag: &str, method: &str, this: &mut Self| {
-            for raw in children_named(el, tag) {
-                // A state texture may inherit a virtual `<Texture>`, the stock button kit's only
-                // form (`UIPanelButtonUpTexture`); it expands like a `<Layers>` region.
-                let expanded = this.expand_region(raw);
-                let t = &expanded;
-                // The reference sends all four state textures through the `<Layers>` texture adder
-                // (`0x6f26f0`, from `0x778903`), so a `<Color>` is the region's own colour fill; the
-                // Lua setter has no colour form (`0x781970`). `""` creates the slot unpainted.
-                let color = children_named(t, "Color").next().map(color_of);
-                match t.attr("file") {
-                    Some(file) => this.call(wrapper, method, file.to_string(), dbg),
-                    None => this.call(wrapper, method, String::new(), dbg),
+        let tex = |raw: &Element, method: &str, this: &mut Self| {
+            // A state texture may inherit a virtual `<Texture>`, the stock button kit's only
+            // form (`UIPanelButtonUpTexture`); it expands like a `<Layers>` region.
+            let expanded = this.expand_region(raw);
+            let t = &expanded;
+            // The reference sends all four state textures through the `<Layers>` texture adder
+            // (`0x6f26f0`, from `0x778903`), so a `<Color>` is the region's own colour fill; the
+            // Lua setter has no colour form (`0x781970`). `""` creates the slot unpainted.
+            let color = children_named(t, "Color").next().map(color_of);
+            match t.attr("file") {
+                Some(file) => this.call(wrapper, method, file.to_string(), dbg),
+                None => this.call(wrapper, method, String::new(), dbg),
+            }
+            let getter = method.replacen("Set", "Get", 1);
+            if let Ok(region) = wrapper.call_method::<Table>(getter.as_str(), ()) {
+                this.apply_parent_key(t, wrapper, &region);
+                if let (None, Some(c)) = (t.attr("file"), color) {
+                    this.call_region(&region, "SetTexture", (c[0], c[1], c[2], c[3]), dbg);
                 }
-                let getter = method.replacen("Set", "Get", 1);
-                if let Ok(region) = wrapper.call_method::<Table>(getter.as_str(), ()) {
-                    this.apply_parent_key(t, wrapper, &region);
-                    if let (None, Some(c)) = (t.attr("file"), color) {
-                        this.call_region(&region, "SetTexture", (c[0], c[1], c[2], c[3]), dbg);
-                    }
-                    if let Some(mode) = t.attr("alphaMode") {
-                        this.call_region(&region, "SetBlendMode", mode.to_string(), dbg);
-                    }
-                    // The setter gave the region the runtime path's implicit anchors, but the XML
-                    // path places the authored ones first and the implicit step after (`0x778903`):
-                    // clear, lay out, then re-run it, or a leftover implicit corner would pin it.
-                    this.call_region(&region, "ClearAllPoints", (), dbg);
-                    this.apply_region_layout(t, &region, self_name, dbg, FontAttrs::Own);
-                    if let Err(e) = crate::script::implicit_creation_anchor_lua(this.lua, &region) {
+                if let Some(mode) = t.attr("alphaMode") {
+                    this.call_region(&region, "SetBlendMode", mode.to_string(), dbg);
+                }
+                // The setter gave the region the runtime path's implicit anchors, but the XML
+                // path places the authored ones first and the implicit step after (`0x778903`):
+                // clear, lay out, then re-run it, or a leftover implicit corner would pin it.
+                this.call_region(&region, "ClearAllPoints", (), dbg);
+                this.apply_region_layout(t, &region, self_name, dbg, FontAttrs::Own);
+                if let Err(e) = crate::script::implicit_creation_anchor_lua(this.lua, &region) {
+                    this.report
+                        .errors
+                        .push(format!("{dbg}: implicit anchor: {e}"));
+                }
+                if let Some(tc) = tex_coords_of(t) {
+                    this.call_region(&region, "SetTexCoord", tc, dbg);
+                }
+                // A named state texture is published both ways: the region registry for its
+                // `GetName()`, `_G` for `getglobal` and a sibling's `relativeTo`.
+                if let Some(rname) = t.name().map(|raw| framexml::resolve_name(raw, self_name)) {
+                    crate::script::region::publish_region_name(this.lua(), &rname, &region);
+                    if let Err(e) = this.lua().globals().set(rname.clone(), region) {
                         this.report
-                            .errors
-                            .push(format!("{dbg}: implicit anchor: {e}"));
-                    }
-                    if let Some(tc) = tex_coords_of(t) {
-                        this.call_region(&region, "SetTexCoord", tc, dbg);
-                    }
-                    // A named state texture is published both ways: the region registry for its
-                    // `GetName()`, `_G` for `getglobal` and a sibling's `relativeTo`.
-                    if let Some(rname) = t.name().map(|raw| framexml::resolve_name(raw, self_name))
-                    {
-                        crate::script::region::publish_region_name(this.lua(), &rname, &region);
-                        if let Err(e) = this.lua().globals().set(rname.clone(), region) {
-                            this.report
-                                .warnings
-                                .push(format!("{dbg}: state-texture global '{rname}': {e}"));
-                        }
+                            .warnings
+                            .push(format!("{dbg}: state-texture global '{rname}': {e}"));
                     }
                 }
             }
         };
-        // Both label spellings build the label, in document order: `<ButtonText>` through the
-        // ordinary FontString builder (`0x7789d0` → `0x6f2780`), `<NormalText>` through an inline
-        // copy that disowns its font attributes (`0x778b7b`). `<HighlightText>` and
-        // `<DisabledText>` build no region, only fonts (`0x778bf4`).
-        for bt in children_named_any(el, &["ButtonText", "NormalText"]) {
+        // `<ButtonText>` is a FontString made where the loop meets it (`0x815fa0`), then made the
+        // label (`0x96f7b0`: the same parent, so it keeps its place). `<NormalText>`, which disowns
+        // its font attributes, and the `*Text` font spellings are 1.12's (`0x778b7b`, `0x778bf4`),
+        // kept here; 12340's loop has no such tags.
+        let label = |bt: &Element, this: &mut Self| {
             let font_attrs = if bt.tag.eq_ignore_ascii_case("NormalText") {
                 FontAttrs::Disowned
             } else {
@@ -139,7 +136,7 @@ impl Loader<'_> {
             };
             // `text=` is a global-string key (`0x703bf0`).
             let label = match bt.attr("text") {
-                Some(raw) => self.resolve_text(raw, dbg),
+                Some(raw) => this.resolve_text(raw, dbg),
                 None => String::new(),
             };
             // The builder makes the label (`SetText("")` makes none, `0x96f860`): a named one as a
@@ -149,55 +146,80 @@ impl Loader<'_> {
             if bt_name.is_some() || !own {
                 let named = (bt_name.clone(), Option::<String>::None);
                 match wrapper.call_method::<Table>("CreateFontString", named) {
-                    Ok(fs) => self.call(wrapper, "SetFontString", fs, dbg),
-                    Err(e) => self
+                    Ok(fs) => this.call(wrapper, "SetFontString", fs, dbg),
+                    Err(e) => this
                         .report
                         .warnings
                         .push(format!("{dbg}: ButtonText CreateFontString: {e}")),
                 }
             }
-            self.call(wrapper, "SetText", label, dbg);
+            this.call(wrapper, "SetText", label, dbg);
             if let Ok(region) = wrapper.call_method::<Table>("GetFontString", ()) {
                 // Clear, lay out, then the implicit step, as both reference legs do (`0x6f27f5`,
                 // `0x778b96`); the button's own adopter anchor never fires on them (`0x778d5f`).
                 // On `<NormalText>` the justify is the Normal font's, so the implicit anchor reads
                 // the ctor's CENTER (`0x212`); the justify still reaches the paint (`0x784111`).
-                self.call_region(&region, "ClearAllPoints", (), dbg);
-                self.apply_region_layout(bt, &region, self_name, dbg, font_attrs);
-                if let Err(e) = crate::script::implicit_creation_anchor_lua(self.lua, &region) {
-                    self.report
+                this.call_region(&region, "ClearAllPoints", (), dbg);
+                this.apply_region_layout(bt, &region, self_name, dbg, font_attrs);
+                if let Err(e) = crate::script::implicit_creation_anchor_lua(this.lua, &region) {
+                    this.report
                         .errors
                         .push(format!("{dbg}: implicit anchor: {e}"));
                 }
                 // Wrath's `parentKey="normalText"` (`QuestLogFrame.xml`'s title button).
-                self.apply_parent_key(bt, wrapper, &region);
+                this.apply_parent_key(bt, wrapper, &region);
                 // Published both ways, like a named state texture.
                 if let Some(rname) = bt_name {
-                    crate::script::region::publish_region_name(self.lua(), &rname, &region);
-                    if let Err(e) = self.lua().globals().set(rname.clone(), region) {
-                        self.report
+                    crate::script::region::publish_region_name(this.lua(), &rname, &region);
+                    if let Err(e) = this.lua().globals().set(rname.clone(), region) {
+                        this.report
                             .warnings
                             .push(format!("{dbg}: ButtonText global '{rname}': {e}"));
                     }
                 }
             }
-        }
-        tex("NormalTexture", "SetNormalTexture", self);
-        tex("PushedTexture", "SetPushedTexture", self);
-        tex("DisabledTexture", "SetDisabledTexture", self);
-        tex("HighlightTexture", "SetHighlightTexture", self);
-        if is_check {
-            tex("CheckedTexture", "SetCheckedTexture", self);
-            tex("DisabledCheckedTexture", "SetDisabledCheckedTexture", self);
-            if let Some(c) = el.attr("checked") {
-                let checked = c.eq_ignore_ascii_case("true") || c == "1";
-                self.call(wrapper, "SetChecked", checked, dbg);
+        };
+        // 12340's Button loop (`0x96fed0`) walks the children once, after the `<Layers>` regions
+        // (`0x4932c0`): each state texture and the label is made as it is met, and joins the region
+        // list then (`0x4880e0` → `0x490640`), so `GetRegions` answers them in document order.
+        const STATES: [(&str, &str); 4] = [
+            ("NormalTexture", "SetNormalTexture"),
+            ("PushedTexture", "SetPushedTexture"),
+            ("DisabledTexture", "SetDisabledTexture"),
+            ("HighlightTexture", "SetHighlightTexture"),
+        ];
+        for child in &el.children {
+            if let Some(&(_, setter)) = STATES
+                .iter()
+                .find(|(t, _)| child.tag.eq_ignore_ascii_case(t))
+            {
+                tex(child, setter, self);
+            } else if ["ButtonText", "NormalText"]
+                .iter()
+                .any(|t| child.tag.eq_ignore_ascii_case(t))
+            {
+                label(child, self);
             }
         }
+        // After the loop (`0x970275`): with no label yet, a non-empty `text=` makes one (`0x96f860`).
         if let Some(text) = el.attr("text") {
             // A global-string key (`0x703bf0`): `text="DELETE"` reads "Delete".
             let text = self.resolve_text(text, dbg);
             self.call(wrapper, "SetText", text, dbg);
+        }
+        // CheckButton's own loop (`0x9624d0`) runs after the whole Button load, `text=` included.
+        if is_check {
+            for child in &el.children {
+                if child.tag.eq_ignore_ascii_case("CheckedTexture") {
+                    tex(child, "SetCheckedTexture", self);
+                } else if child.tag.eq_ignore_ascii_case("DisabledCheckedTexture") {
+                    tex(child, "SetDisabledCheckedTexture", self);
+                }
+            }
+            if let Some(c) = el.attr("checked") {
+                let checked = c.eq_ignore_ascii_case("true") || c == "1";
+                self.call(wrapper, "SetChecked", checked, dbg);
+            }
         }
         // The per-state fonts, two spellings each; every occurrence applies, in document order.
         for (children, method, which) in [
