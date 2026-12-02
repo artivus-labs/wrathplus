@@ -29,6 +29,10 @@ const PATHS: Record<string, string> = {
   spark: "M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6",
   up: "M12 19V5M6 11l6-6l6 6",
   note: "M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h5",
+  map: "M9 4L3 6v14l6-2l6 2l6-2V4l-6 2zM9 4v14M15 6v14",
+  locate: "M12 3v3M12 18v3M3 12h3M18 12h3M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10z",
+  minus: "M5 12h14",
+  expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
 };
 
 export function Icon(p: { name: keyof typeof PATHS | string; size?: number; class?: string }) {

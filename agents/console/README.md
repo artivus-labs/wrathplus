@@ -32,6 +32,16 @@ runs.
   by lineage (a rule and its revisions): its why, when it was first set, its revisions and keeps
   (the last reasons, its drop-if), what it has cost since (or while it stood), and the line the
   agent itself reads at each review; revised and dropped rules are struck through with why.
+- **Maps** (beside the list, and on an agent's Overview): every agent placed from its client's
+  `/status.world` on the world map art your own install provides. On the landing: continent tabs
+  with counts, markers in their state's colour; markers closer than 30 px join a ring showing their
+  state mix and count, and clicking one zooms in and filters the list to its agents (the chip in
+  the toolbar clears it); past 5x zones with agents get their own art; hovering a row or card
+  lights its marker and the other way round. On an agent's page: its zone, the agent with its
+  facing, what its client sees around it (`/nearby`: players, friendly, neutral and hostile NPCs,
+  quest marks) and the other agents on the same map; drag, wheel or pinch to pan and zoom. The art
+  is exported once into a local cache (**Export maps** on the map, or
+  `wrathplus maps export --out <cache>`); a client too old to report its position says so.
 - **Across agents** (beside the list): the newest planner lines, levels and quests from every
   agent, a death in the last half hour on top in red.
 - **Numbers per agent**: XP per hour, deaths and quests handed in this session; spend this
@@ -82,6 +92,14 @@ A value the harness has not measured shows as "–" and counts as nothing in the
     same path resolution the log adapters use (`server/paths.ts`: named paths win, then the harness's
     defaults, e.g. `<state>/home/Agent/judge`). A revision carries two costs: from its lineage's
     first set (`cost`, as the reflection counts it) and its own wording's span (`own`).
+  - `GET /api/maps` (`server/maps.ts`): the map cache (`$WRATHPLUS_MAP_CACHE`, else
+    `<state home>/cache/maps`), its `worldmaparea.json` and the export's state;
+    `GET /api/maps/art/<Name>.png` one map's art, only by a name the index lists with art;
+    `POST /api/maps/export` (a guarded change) runs the client's `maps export --out <cache>` with
+    the Manager's install (`WRATHPLUS_CLIENT`, `WOW_DATA` override), one at a time.
+  - `GET /api/agents/:account/nearby?yards=` (`server/nearby.ts`): the units and players around the
+    agent from its client's `GET /nearby` (game objects left out); a client without the route says
+    `unsupported` (its 404 believed for five minutes).
   - `GET /api/agents/:account/quests` (`server/quests.ts`): the client's `GET /quests` when it
     has the route (`{count, quests}` as `crates/wrathplus-agent/src/console.rs` answers it; its
     `error` is passed on); a 404 is believed for five minutes, and meanwhile (or while the client does not
@@ -122,5 +140,9 @@ A value the harness has not measured shows as "–" and counts as nothing in the
 Agents are config-first: `agent.json` beside each agent's secrets, `console/attached.json` for
 attached clients and `runs/<run>.json` for eval runs, all under the state home (DESIGN.md 4.3).
 
-Next, each its own PR: Start/Stop and run editing, the read-only control-port routes and maps,
-then scores.
+The maps' projection, view maths and canvas drawing are adapted from WrathBench's dashboard map
+(MIT, Copyright (c) 2026 Mark Beukers; `third_party/wrathbench/` has the licence and what was
+taken): `src/lib/map/worldmap.ts`, `src/lib/map/mapview.ts`, `src/components/MapCanvas.tsx` and the
+unit drawing in `src/components/ZoneMap.tsx`.
+
+Next, each its own PR: Start/Stop and run editing, then scores.

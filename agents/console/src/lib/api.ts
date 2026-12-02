@@ -1,5 +1,5 @@
 import { type LogQuery, logQuery } from "./logfeed";
-import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, QuestLog, RulesAnswer } from "./types";
+import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, MapsAnswer, NearbyAnswer, QuestLog, RulesAnswer } from "./types";
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -47,4 +47,10 @@ export const api = {
   rules: (id: string) => get<RulesAnswer>(`/api/agents/${at(id)}/rules`),
   /** The quest log: the client's, else the scorecard's newest sample. */
   quests: (id: string) => get<QuestLog>(`/api/agents/${at(id)}/quests`),
+  /** The map art cache: where it is, its index, and the export's state. */
+  maps: () => get<MapsAnswer>("/api/maps"),
+  /** Run `wrathplus maps export` into the cache (the server finds the client and the install). */
+  exportMaps: () => send<MapsAnswer>("POST", "/api/maps/export", {}),
+  /** The units and players around the agent, from its client's `/nearby`. */
+  nearby: (id: string, yards: number) => get<NearbyAnswer>(`/api/agents/${at(id)}/nearby?yards=${yards}`),
 };

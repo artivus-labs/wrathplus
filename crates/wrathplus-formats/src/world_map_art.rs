@@ -19,7 +19,9 @@
 //! still there, is not decoded or written again, and the index is rewritten only when it changes.
 //! Files are written to a temporary name and renamed, so a reader never sees half of one. Art the
 //! install holds but cannot read or stitch is a failure ([`Report::failed`]), not missing art.
-//! Concurrent exports into one cache are not coordinated yet (DESIGN.md 4.6).
+//! An export holds an exclusive OS lock on [`LOCK`] in the cache for its whole run, so exports
+//! into one cache (by hand, the console's "Export maps", two installs or profiles) take turns and
+//! never leave PNGs and an index from different runs; the OS drops the lock when the holder exits.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -31,6 +33,8 @@ use super::WorldMapAreaCatalog;
 
 /// The index's file name in the cache folder.
 pub const INDEX: &str = "worldmaparea.json";
+/// The lock file in the cache folder an export holds while it runs.
+pub const LOCK: &str = ".export.lock";
 /// The map's part of the stitched tiles, in pixels.
 pub const WIDTH: u32 = 1002;
 pub const HEIGHT: u32 = 668;
@@ -116,6 +120,7 @@ pub fn export(
     mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
 ) -> Result<Report> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let _lock = lock(out)?;
     let before = previous_sources(&out.join(INDEX));
     let mut report = Report::default();
     // One stitch per art name: a name shared by rows is exported once.
@@ -274,6 +279,33 @@ fn previous_sources(index: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The cache's [`LOCK`], held exclusively until the returned file is dropped: another export's
+/// holder is waited for (said once on stderr, since a hand run would otherwise just sit there).
+fn lock(out: &Path) -> Result<std::fs::File> {
+    let path = out.join(LOCK);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "wrathplus maps: another export is writing {}; waiting for it",
+                out.display()
+            );
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
@@ -284,9 +316,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 pub const USAGE: &str = "\
 usage: wrathplus maps export [--out <dir>]
 Exports the world map art of your own install (WOW_DATA, else the client's usual places) as PNGs
-with a worldmaparea.json index of each map's world bounds, into <dir> (default: the client's
-state folder, cache/maps). Up-to-date maps are skipped. The files are Blizzard's art: keep them
-local; never share or commit them.";
+with a worldmaparea.json index of each map's world bounds, into <dir> (default: $WRATHPLUS_MAP_CACHE,
+else the client's state folder, cache/maps). Up-to-date maps are skipped, and exports into one
+folder take turns. The files are Blizzard's art: keep them local; never share or commit them.";
 
 /// `wrathplus maps …`'s arguments (after `maps`): the output folder asked for, if any.
 pub fn parse_args(args: &[String]) -> std::result::Result<Option<std::path::PathBuf>, String> {

@@ -303,3 +303,39 @@ fn unreadable_art_is_a_failure_not_missing_art() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn an_export_waits_for_another_holding_the_caches_lock() {
+    let out = scratch("lock");
+    std::fs::create_dir_all(&out).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(out.join(LOCK))
+        .unwrap();
+    held.lock().unwrap();
+    let files = install(&[("Elwynn", 3)]);
+    let (done, finished) = std::sync::mpsc::channel();
+    let dir = out.clone();
+    let worker = std::thread::spawn(move || {
+        let report = export(&[row(1, "Elwynn", 12)], &dir, |p| Ok(files.get(p).cloned())).unwrap();
+        done.send(report.written).unwrap();
+    });
+    // Nothing is written while the other export holds the lock...
+    assert!(finished
+        .recv_timeout(std::time::Duration::from_millis(300))
+        .is_err());
+    assert!(!out.join("Elwynn.png").exists());
+    // ...and it goes ahead once that one lets go.
+    drop(held);
+    assert_eq!(
+        finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap(),
+        1
+    );
+    worker.join().unwrap();
+    assert!(out.join("Elwynn.png").is_file());
+    let _ = std::fs::remove_dir_all(&out);
+}
