@@ -102,8 +102,8 @@ pub struct EditBoxState {
     pub rows: Vec<usize>,
     /// The row pitch in pixels (the snapped font em), answered with the advances; 0 until then.
     pub cell_h: f32,
-    /// The dirty word (`[E+0x31c]`) the box's flush (`0x77d3e0`) drains: [`Self::DIRTY_TEXT`] and
-    /// [`Self::DIRTY_CURSOR`]. The ctor sets bit 0 (`0x779a34`), so a box fires `OnTextChanged` at
+    /// The dirty word (`[E+0x2a4]`) the box's flush (`0x967020`) drains: [`Self::DIRTY_TEXT`] and
+    /// [`Self::DIRTY_CURSOR`]. The ctor sets bit 0 (`0x966c10`), so a box fires `OnTextChanged` at
     /// its first flush once shown.
     pub dirty: u8,
     /// A multi-line relayout that found its text's measure pending, retried at each flush until it

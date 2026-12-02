@@ -111,7 +111,7 @@ impl super::UiScript {
                 .map(|h| (h, false))
                 .collect();
             // The walk reaches every shown frame, not only those with a script, and an EditBox's
-            // update (`0x77a790`, vtable `+0x38`) flushes it whether or not it has an `OnUpdate`.
+            // update (`0x967670`, vtable `+0x78`) flushes it whether or not it has an `OnUpdate`.
             frames.extend(
                 model
                     .arena

@@ -139,7 +139,11 @@ fn the_structure_queries_report_the_structure() {
         r#"<Ui><Button name="SQButton"><Layers><Layer><Texture name="$parentIcon"/></Layer></Layers>
             <HighlightTexture name="$parentH"/><ButtonText name="$parentText"/>
             <NormalTexture name="$parentN"/></Button>
-            <CheckButton name="SQCheck" text="X"><CheckedTexture name="$parentC"/></CheckButton></Ui>"#,
+            <CheckButton name="SQCheck" text="X"><CheckedTexture name="$parentC"/></CheckButton>
+            <Button name="SQTmpl" virtual="true"><NormalTexture name="$parentN"/>
+            <ButtonText name="$parentText"/><HighlightTexture name="$parentH"/></Button>
+            <Button name="SQHeir" inherits="SQTmpl"><NormalTexture name="$parentN2"/><ButtonText/>
+            </Button></Ui>"#,
     )
     .unwrap();
     assert!(crate::loader::load(&s, &doc, &|_| None).errors.is_empty());
@@ -151,5 +155,17 @@ fn the_structure_queries_report_the_structure() {
         )
         .unwrap(),
         "SQButtonIcon SQButtonH SQButtonText SQButtonN | FontString SQCheckC | "
+    );
+    // A slot the template filled, declared again: a new region at the tail, the old destroyed
+    // (`0x96f920`, `0x96f7b0`), its global left on a dead object.
+    assert_eq!(
+        s.eval::<String>(
+            "local n = '' for _, v in ipairs({ SQHeir:GetRegions() }) do \
+             n = n .. (v:GetName() or v:GetObjectType()) .. ' ' end \
+             return n .. tostring(select(3, SQHeir:GetRegions()) == SQHeir:GetFontString()) \
+             .. tostring(pcall(SQHeirN.GetName, SQHeirN)) .. SQHeir:GetNormalTexture():GetName()"
+        )
+        .unwrap(),
+        "SQHeirH SQHeirN2 FontString truefalseSQHeirN2"
     );
 }

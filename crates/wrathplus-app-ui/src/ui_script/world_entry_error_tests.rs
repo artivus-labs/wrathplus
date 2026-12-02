@@ -62,10 +62,10 @@ fn an_addon_error_while_entering_world_reports_on_screen_and_the_sibling_loads()
         .remove_non_send_resource::<wrathplus_ui::script::UiScript>()
         .expect("VM");
     script.dispatch_script_errors_to_handler();
-    let shown = shown_script_error(&script);
-    assert!(
-        shown.contains("file-scope boom"),
-        "the handler filed the actual error, got: {shown:?} ",
+    assert_eq!(
+        shown_script_error(&script),
+        "Interface\\AddOns\\AaBroken\\boom.lua:1: file-scope boom",
+        "the handler filed the raise's own string (`0x818d6c`)",
     );
     drop(script);
     drop(world);

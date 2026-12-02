@@ -86,11 +86,20 @@ impl Loader<'_> {
             // (`0x6f26f0`, from `0x778903`), so a `<Color>` is the region's own colour fill; the
             // Lua setter has no colour form (`0x781970`). `""` creates the slot unpainted.
             let color = children_named(t, "Color").next().map(color_of);
+            let getter = method.replacen("Set", "Get", 1);
+            let released = match wrapper.call_method::<mlua::Value>(getter.as_str(), ()) {
+                Ok(mlua::Value::Table(old)) => {
+                    crate::script::release_button_slot(this.lua(), wrapper, &old).ok()
+                }
+                _ => None,
+            };
             match t.attr("file") {
                 Some(file) => this.call(wrapper, method, file.to_string(), dbg),
                 None => this.call(wrapper, method, String::new(), dbg),
             }
-            let getter = method.replacen("Set", "Get", 1);
+            if let Some(old) = released {
+                crate::script::destroy_released(this.lua(), old);
+            }
             if let Ok(region) = wrapper.call_method::<Table>(getter.as_str(), ()) {
                 this.apply_parent_key(t, wrapper, &region);
                 if let (None, Some(c)) = (t.attr("file"), color) {
@@ -139,19 +148,16 @@ impl Loader<'_> {
                 Some(raw) => this.resolve_text(raw, dbg),
                 None => String::new(),
             };
-            // The builder makes the label (`SetText("")` makes none, `0x96f860`): a named one as a
-            // named region, so `GetName()` answers; an unnamed one reuses the button's own.
+            // Each `<ButtonText>` makes a new FontString at the tail (`0x815fa0`), named if it is,
+            // and the adoption destroys a label the template made (`0x96f7b0`, as `SetFontString`).
             let bt_name = bt.name().map(|raw| framexml::resolve_name(raw, self_name));
-            let own = wrapper.call_method::<Table>("GetFontString", ()).is_ok();
-            if bt_name.is_some() || !own {
-                let named = (bt_name.clone(), Option::<String>::None);
-                match wrapper.call_method::<Table>("CreateFontString", named) {
-                    Ok(fs) => this.call(wrapper, "SetFontString", fs, dbg),
-                    Err(e) => this
-                        .report
-                        .warnings
-                        .push(format!("{dbg}: ButtonText CreateFontString: {e}")),
-                }
+            let named = (bt_name.clone(), Option::<String>::None);
+            match wrapper.call_method::<Table>("CreateFontString", named) {
+                Ok(fs) => this.call(wrapper, "SetFontString", fs, dbg),
+                Err(e) => this
+                    .report
+                    .warnings
+                    .push(format!("{dbg}: ButtonText CreateFontString: {e}")),
             }
             this.call(wrapper, "SetText", label, dbg);
             if let Ok(region) = wrapper.call_method::<Table>("GetFontString", ()) {
@@ -182,6 +188,9 @@ impl Loader<'_> {
         // 12340's Button loop (`0x96fed0`) walks the children once, after the `<Layers>` regions
         // (`0x4932c0`): each state texture and the label is made as it is met, and joins the region
         // list then (`0x4880e0` → `0x490640`), so `GetRegions` answers them in document order.
+        // Labelled: 12340 loads each `inherits=` node whole before the heir's (`0x4932c0` calls the
+        // class loader per template), where this merged walk puts an heir's `<Layers>` before a
+        // template's state textures.
         const STATES: [(&str, &str); 4] = [
             ("NormalTexture", "SetNormalTexture"),
             ("PushedTexture", "SetPushedTexture"),

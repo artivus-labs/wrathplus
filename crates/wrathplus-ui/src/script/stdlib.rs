@@ -19,7 +19,7 @@ mod strings;
 #[path = "stdlib_time.rs"]
 mod time;
 
-pub(super) use guards::install_wrath_budget_guards;
+pub(super) use guards::{install_wrath_budget_guards, record_load_raise};
 
 /// An mlua error's bare Lua message, as `loadstring` returns it: without the `syntax error: ` or
 /// `runtime error: ` word mlua's `Display` adds and the reference never does.
