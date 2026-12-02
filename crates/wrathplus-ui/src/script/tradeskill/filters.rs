@@ -1,4 +1,4 @@
-//! Build 12340's trade skill filters: item level, name and makeable, and their getters.
+//! Build 12340's trade skill filters: item level, name, makeable and skill-ups, and the getters.
 
 use mlua::{Lua, MultiValue, Value};
 
@@ -74,19 +74,27 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .clone())
         })?,
     )?;
-    // TradeSkillOnlyShowMakeable(flag) (`0x5dd3e0`).
-    g.set(
-        "TradeSkillOnlyShowMakeable",
-        lua.create_function(|lua, args: MultiValue| {
-            let on = binding_abi::bool_or_default(args.front(), false);
-            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            if model.trade_skill_only_makeable != on {
-                model.trade_skill_only_makeable = on;
-                model.trade_skill_touched = true;
-            }
-            Ok(())
-        })?,
-    )?;
+    // TradeSkillOnlyShowMakeable(flag) (`0x5dd3e0`) and TradeSkillOnlyShowSkillUps(flag)
+    // (`0x5dd420`, hides gray recipes, `0x5dcd7a`): an absent flag is true (`0x815500(L, 1, 1)`).
+    for (name, skill_ups) in [
+        ("TradeSkillOnlyShowMakeable", false),
+        ("TradeSkillOnlyShowSkillUps", true),
+    ] {
+        g.set(
+            name,
+            lua.create_function(move |lua, args: MultiValue| {
+                let on = binding_abi::bool_or_default(args.front(), true);
+                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+                let (makeable, ups) = &mut model.trade_skill_only;
+                let flag = if skill_ups { ups } else { makeable };
+                if *flag != on {
+                    *flag = on;
+                    model.trade_skill_touched = true;
+                }
+                Ok(())
+            })?,
+        )?;
+    }
     Ok(())
 }
 
@@ -95,8 +103,8 @@ mod tests {
     use super::super::tests::two_recipe_state;
     use crate::script::UiScript;
 
-    /// Build 12340's filters hide by makeable count, name and level, each change owed its event;
-    /// the description and recipe link read the visible row.
+    /// Build 12340's filters hide by makeable count, skill-up, name and level, each change owed its
+    /// event; the description and recipe link read the visible row.
     #[test]
     fn wrath_filters_description_and_recipe_link() {
         let mut s = UiScript::new().unwrap();
@@ -118,12 +126,21 @@ mod tests {
                 .unwrap(),
             "|cffffd000|Henchant:2963|h[Tailoring: Bolt of Linen Cloth]|h|r"
         );
-        s.run("TradeSkillOnlyShowMakeable(true)").unwrap();
+        // No argument is true (`0x5dd3e6`).
+        s.run("TradeSkillOnlyShowMakeable()").unwrap();
         assert!(s.take_trade_skill_touched());
         assert_eq!(
             s.eval::<i64>("return GetNumTradeSkills()").unwrap(),
             2,
             "the robe has 0"
+        );
+        s.run("TradeSkillOnlyShowMakeable(nil) TradeSkillOnlyShowSkillUps()")
+            .unwrap();
+        assert!(s.take_trade_skill_touched());
+        assert_eq!(
+            s.eval::<i64>("return GetNumTradeSkills()").unwrap(),
+            2,
+            "the bolt is gray"
         );
         let getters = "local a, b = GetTradeSkillItemLevelFilter() \
                        return tostring(GetTradeSkillItemNameFilter()) .. ':' .. a .. '-' .. b";
@@ -145,8 +162,18 @@ mod tests {
             0,
             "both products are level 0, and an emptied group drops its header"
         );
-        s.run("SetTradeSkillItemLevelFilter(0, 0) StopTradeSkillRepeat()")
+        // Another line clears the name, level and makeable filters but keeps skill-ups
+        // (`0x5de28e`-`0x5de2b5`).
+        s.run("SetTradeSkillItemNameFilter('robe') TradeSkillOnlyShowMakeable(1)")
             .unwrap();
+        let mut other = two_recipe_state();
+        other.line = 164;
+        s.set_trade_skill(Some(other));
+        assert_eq!(s.eval::<String>(getters).unwrap(), "nil:0-0");
+        assert_eq!(s.eval::<i64>("return GetNumTradeSkills()").unwrap(), 2);
+        s.run("TradeSkillOnlyShowSkillUps(false) StopTradeSkillRepeat()")
+            .unwrap();
+        assert_eq!(s.eval::<i64>("return GetNumTradeSkills()").unwrap(), 3);
         assert!(s.take_trade_skill_stop_repeat());
         assert!(s
             .eval::<bool>("local a, b = IsTradeSkillLinked() return a == nil and b == nil and GetTradeSkillListLink() == nil")
