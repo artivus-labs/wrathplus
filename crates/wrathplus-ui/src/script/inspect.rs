@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use mlua::{Lua, Value};
 
+use super::binding_abi::{optional_number, optional_string, string_arg};
 use super::char_stats::InventorySlots;
 use super::Model;
 
@@ -108,7 +109,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // ride in [`UnitReach::inspectable`].
     g.set(
         "CanInspect",
-        lua.create_function(|lua, unit: Option<String>| {
+        lua.create_function(|lua, unit: Value| {
+            // `lua_isstring` (`0x52271d`), else `0xa02b08`.
+            let unit = Some(string_arg(
+                lua,
+                unit,
+                "Usage: CanInspect(unit [, showError])",
+            )?);
             let ok = match reach(lua, &unit) {
                 Some(r) => {
                     r.inspectable
@@ -127,17 +134,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // CheckInteractDistance(unit, type) → 1/nil (`0x48ba00`): in range only when
     // `d² < table[type-1]`, strictly, unlike `CanInspect` (`test ah,0x5; jp`). A token with no unit
     // answers nil (`0x48babe`), as does a `type` outside 1..=4 once truncated toward zero, the
-    // compare being unsigned (`0x48bac5`); a missing or non-number `type` raises (`0x48bb48`).
-    // The reference also raises for a missing unit (`0x48ba18`), where this answers nil; its
-    // resolver never raises (`0x60abf0`).
+    // compare being unsigned (`0x48bac5`); a unit that fails `lua_isstring` or a `type` that fails
+    // `lua_isnumber` raises (`0x51b24d`, `0x51b260`, `0x9ff788`).
     g.set(
         "CheckInteractDistance",
-        lua.create_function(|lua, (unit, kind): (Option<String>, Option<f64>)| {
-            let Some(kind) = kind else {
-                return Err(mlua::Error::RuntimeError(
-                    "Usage: CheckInteractDistance(\"unit\", distIndex)".into(),
-                ));
-            };
+        lua.create_function(|lua, (unit, kind): (Value, Option<Value>)| {
+            let usage =
+                || mlua::Error::runtime(r#"Usage: CheckInteractDistance("unit", distIndex)"#);
+            let unit = Some(optional_string(lua, &unit).ok_or_else(usage)?);
+            let kind = optional_number(lua, kind.as_ref()).ok_or_else(usage)?;
             let thr = usize::try_from(kind.trunc() as i64)
                 .ok()
                 .and_then(|k| k.checked_sub(1))

@@ -31,7 +31,7 @@
 use mlua::{Lua, MultiValue, Value};
 
 use super::{with_unit, Model};
-use crate::script::binding_abi::flag;
+use crate::script::binding_abi::{flag, optional_string};
 
 /// Summon Friend, the spell `0xbe7d88` holds.
 const SUMMON_FRIEND: u32 = 45927;
@@ -254,14 +254,15 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     // FocusUnit(unit) (`0x522480`) focuses the unit a token names, and nothing for one that names
-    // none; ClearFocus() (`0x5225e0`) passes guid 0. Both through `0x51ff20`, the host's half.
+    // none; ClearFocus() (`0x5225e0`) passes guid 0. Both through `0x51ff20`, the host's half. A
+    // non-string or empty token is the target: `0x60abf0` under flag 1 reads `0xbd07b0`.
     g.set(
         "FocusUnit",
-        lua.create_function(|lua, token: Option<String>| {
+        lua.create_function(|lua, token: Value| {
+            let token = optional_string(lua, &token).filter(|t| !t.is_empty());
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            let guid = token
-                .as_deref()
-                .and_then(|t| model.unit(t))
+            let guid = model
+                .unit(token.as_deref().unwrap_or("target"))
                 .filter(|u| u.exists && u.guid != 0)
                 .map(|u| u.guid);
             if let Some(guid) = guid {
@@ -282,8 +283,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     // UnitIsPossessed(unit) (`0x60d860`): 1 or nil, no usage error.
     g.set(
         "UnitIsPossessed",
-        lua.create_function(|lua, token: Option<String>| {
-            let hit = with_unit(lua, &token, false, |u| {
+        lua.create_function(|lua, token: Value| {
+            let hit = with_unit(lua, &optional_string(lua, &token), false, |u| {
                 u.has_object && u.flags & UNIT_FLAG_POSSESSED != 0
             })?;
             Ok(flag(hit))
@@ -310,7 +311,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     }
     g.set(
         "IsReferAFriendLinked",
-        lua.create_function(|lua, token: Option<String>| {
+        lua.create_function(|lua, token: Value| {
+            let token = optional_string(lua, &token);
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             let unit = linked(&model, token.as_deref());
             Ok(flag(unit.is_some_and(|u| {
@@ -320,7 +322,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "CanSummonFriend",
-        lua.create_function(|lua, token: Option<String>| {
+        lua.create_function(|lua, token: Value| {
+            let token = optional_string(lua, &token);
             let eligible = {
                 let model = lua.app_data_ref::<Model>().expect("model app_data");
                 linked(&model, token.as_deref()).is_some_and(|u| {

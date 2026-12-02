@@ -176,7 +176,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // its texture under the folder, active while selected, "other". Past the end, nothing.
     g.set(
         "GetTrackingInfo",
-        lua.create_function(|lua, index: i64| {
+        // A bare `lua_tonumber` chopped by `fistp` (`0x57f1c1`): a non-number is 0, past the end.
+        lua.create_function(|lua, index: Option<mlua::Value>| {
+            let index = crate::script::binding_abi::coerced_number(lua, index) as i64;
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             let values = match entry(&model, index) {
                 None => Vec::new(),
