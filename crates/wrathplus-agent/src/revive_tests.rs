@@ -350,3 +350,80 @@ fn a_ghost_kept_from_its_corpse_says_so_once_per_interval() {
     ticks(&mut script, 1);
     assert_eq!(signals(&script).len(), 2, "{:?}", signals(&script));
 }
+
+/// Two graveyards west of the corpse, and a healer at the first that shows only up close.
+const GRAVEYARDS: &str = "healer = nil \
+     spirit = { guid = '0xF1300018BB000001', name = 'Spirit Healer', x = -150, y = 0, z = 0 } \
+     AgentFindNpc = function() if math.abs(me.x - spirit.x) < 60 then return spirit end end \
+     AgentGraveyards = function() \
+       return { { name = 'Raven Hill', x = -150, y = 0, z = 0 }, \
+                { name = 'Darkshire', x = -300, y = 0, z = 0 } } end";
+
+fn count(script: &UiScript, call: &str) -> usize {
+    calls(script).matches(call).count()
+}
+
+#[test]
+fn a_corpse_out_of_reach_with_nothing_hostile_about_still_falls_back_to_the_healer() {
+    // The review's probe: horizontally near the corpse, but a ledge apart. Walks never arrive and
+    // reclaims never take; with no hostile about, nothing used to count that as kept from it.
+    let mut script = revive("unreachable");
+    script
+        .run(&format!(
+            "dead, ghost = false, true {GRAVEYARDS} me = {{ x = 80, y = 0, z = 0 }} \
+             AgentMoveTo = function(x, y) calls[#calls + 1] = string.format('move %d,%d', x, y) end \
+             Revive.spirit_after = 2"
+        ))
+        .unwrap();
+    ticks(&mut script, 15);
+    assert!(
+        state(&script).starts_with("ghost, running to the graveyard Raven Hill"),
+        "{}",
+        state(&script)
+    );
+    assert!(count(&script, "move -150,0") > 0, "{}", calls(&script));
+    assert!(count(&script, "reclaim") <= 3, "{}", calls(&script));
+}
+
+#[test]
+fn the_last_walk_to_a_graveyard_is_let_finish() {
+    // Three walks to Raven Hill end short; the fourth is still walking when it would have been
+    // given up on. It arrives, the healer is there: ask it, and accept.
+    let mut script = revive("last-walk");
+    script
+        .run(&format!(
+            "dead, ghost = false, true {GRAVEYARDS} me = {{ x = 99, y = 0, z = 0 }} \
+             Revive.spirit_after = 2"
+        ))
+        .unwrap();
+    wolf_at(&script, 101);
+    ticks(&mut script, 5);
+    assert_eq!(count(&script, "move -150,0"), 1, "{}", calls(&script));
+    for walk in 2..=4 {
+        script.run("walking = false").unwrap();
+        ticks(&mut script, 6);
+        assert_eq!(count(&script, "move -150,0"), walk, "{}", calls(&script));
+    }
+    ticks(&mut script, 10);
+    assert_eq!(count(&script, "move -300,0"), 0, "{}", calls(&script));
+    assert!(
+        state(&script).starts_with("ghost, running to the graveyard Raven Hill"),
+        "{}",
+        state(&script)
+    );
+    script
+        .run("me = { x = -148, y = 0, z = 0 } walking = false")
+        .unwrap();
+    ticks(&mut script, 1);
+    assert!(
+        calls(&script).ends_with("interact 0xF1300018BB000001"),
+        "{}",
+        calls(&script)
+    );
+    script.fire_event("CONFIRM_XP_LOSS", vec![]);
+    assert!(
+        calls(&script).ends_with("accept xp loss"),
+        "{}",
+        calls(&script)
+    );
+}
