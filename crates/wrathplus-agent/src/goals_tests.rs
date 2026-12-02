@@ -432,3 +432,7 @@ mod goals_missing_tests;
 #[cfg(test)]
 #[path = "quest_hub_tests.rs"]
 mod quest_hub_tests;
+
+#[cfg(test)]
+#[path = "goals_hunt_tests.rs"]
+mod goals_hunt_tests;

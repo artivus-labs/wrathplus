@@ -5,7 +5,7 @@
 //! door: `require(name)` reads `<scripts>/<name with dots as slashes>.lua`, or a built-in module,
 //! and nothing else. Built-ins preloaded as globals (each described in `BUILT_IN`): `Agent`,
 //! `Revive`, `Upkeep`, `Survive`, `Rotation`, `Combat`, `Move`, `Quests`, `Avoid`, `Goals`,
-//! `Notice`, `Services`, `Taxi`, `Professions`, `Character`; `wp.engine` and `wp.values` load on
+//! `Notice`, `Services`, `Taxi`, `Hunt`, `Professions`, `Character`; `wp.engine` and `wp.values` load on
 //! `require`.
 //! `AgentReload(name)` loads a module again; `AgentModules()` lists the agent's files; an
 //! `autoexec.lua` runs in every new in-game VM.
@@ -55,6 +55,9 @@ const BUILT_IN: &[(&str, Option<&str>, &str)] = &[
     wp!("services", "Services"),
     // Flight paths: the ones known, learning new ones, and flying where it beats the walk.
     wp!("taxi", "Taxi"),
+    // Hunting spots for our level, walked to when nothing in sight is a safe pull (go_hunt), and
+    // a run of "no safe pull in sight" told to the planner once.
+    wp!("hunt", "Hunt"),
     // Cooking and First Aid learnt, made and used; it teaches `Goals` facts and actions.
     wp!("professions", "Professions"),
     // Character select by name: the races and classes with their ids, creating a character
