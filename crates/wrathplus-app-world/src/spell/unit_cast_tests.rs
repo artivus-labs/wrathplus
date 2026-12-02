@@ -140,17 +140,34 @@ fn a_cast_starts_for_every_token_then_succeeds_and_stops() {
     let mut names = crate::names::NameCache::default();
     names.insert_player(MOB, "Hogger".into(), None);
     app.insert_resource(names);
+    // Entry 700 as a GameObject and as an uncached creature: only the GameObject's high word
+    // reads the GameObject cache.
+    let (go, creature) = (0xF110_0002_BC00_0001, 0xF130_0002_BC00_0001);
+    let mut gos = crate::go_templates::GameObjectTemplates::default();
+    gos.insert(700, 19, "Mailbox".into(), &[0; 24]);
+    app.insert_resource(gos);
     let sent = |target| CastEdge::Sent {
         spell_id: FIREBALL,
         target,
     };
-    edges(&mut app, [sent(None), sent(Some(MOB)), sent(Some(0x99))]);
+    let targets = [
+        None,
+        Some(MOB),
+        Some(0x99),
+        Some(go),
+        Some(creature),
+        Some(0),
+    ];
+    edges(&mut app, targets.map(sent));
     assert_eq!(
         seen(&app),
         [
             "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,",
             "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,Hogger",
             "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,UKNOWNOBJECT",
+            "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,Mailbox",
+            "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,UKNOWNOBJECT",
+            "UNIT_SPELLCAST_SENT,player,Fireball,Rank 1,",
         ]
     );
     app.update();

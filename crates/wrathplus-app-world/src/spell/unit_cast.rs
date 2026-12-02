@@ -335,10 +335,11 @@ fn object_name(script: &UiScript, guid: u64, naming: &Naming, index: &GuidIndex)
     let (names, gos, stores) = naming;
     let store = index.0.get(&guid).and_then(|&e| stores.get(e).ok());
     let cached = names.as_deref().and_then(|n| n.peek_unit(guid, store));
+    // Only a GameObject's high word reads the GameObject cache (`0x74d856`).
+    let is_go = wrathplus_protocol::guid::high(guid) == wrathplus_protocol::guid::HIGH_GAMEOBJECT;
     let go = || {
-        gos.as_deref()
-            .and_then(|g| g.get(guid))
-            .map(|t| t.name.as_str())
+        let gos = gos.as_deref().filter(|_| is_go);
+        gos.and_then(|g| g.get(guid)).map(|t| t.name.as_str())
     };
     if let Some(name) = cached.or_else(go).filter(|n| !n.is_empty()) {
         return name.to_owned();
@@ -532,6 +533,8 @@ fn feed(
                 let Some(d) = def(spell_id) else {
                     continue;
                 };
+                // `0x80b520`: a zero guid names nothing.
+                let target = target.filter(|&g| g != 0);
                 let target = target.map(|g| object_name(&script, g, &naming, &index));
                 script.fire_event(
                     "UNIT_SPELLCAST_SENT",
