@@ -12,7 +12,7 @@ fn verdict(flags: u32, friendly: bool, talent: bool, distance: f32) -> i64 {
 }
 
 /// With `macro_aim`, the button is a macro casting the spell at its record's target (guid 8, at
-/// `distance`), the selection standing 1000 yards off.
+/// `distance`), the selection standing 1000 yards off. A negative `distance` aims it at the player.
 fn aimed_verdict(flags: u32, friendly: bool, talent: bool, distance: f32, macro_aim: bool) -> i64 {
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut app = App::new();
@@ -103,8 +103,10 @@ fn aimed_verdict(flags: u32, friendly: bool, talent: bool, distance: f32, macro_
             (Field::UnitFactionTemplate, id),
         ]))
     };
-    app.world_mut()
-        .spawn((SelfPlayer, Transform::default(), store(1)));
+    let me = app
+        .world_mut()
+        .spawn((SelfPlayer, Transform::default(), store(1)))
+        .id();
     let target = app
         .world_mut()
         .spawn((
@@ -116,6 +118,7 @@ fn aimed_verdict(flags: u32, friendly: bool, talent: bool, distance: f32, macro_
         .spawn((Transform::from_xyz(1000.0, 0.0, 0.0), store(2)))
         .id();
     let (aimed, selected) = match macro_aim {
+        true if distance < 0.0 => ((8, me), (7, far)),
         true => ((8, target), (7, far)),
         false => ((9, far), (7, target)),
     };
@@ -148,6 +151,9 @@ fn a_macro_slot_ranges_against_its_records_target() {
         "the target, in range"
     );
     assert_eq!(aimed_verdict(0, false, false, 33.5, true), 0);
+    // `[@player]`: `0x809610` looks the guid up with no test for the caster, so the player ranges,
+    // as an assistable unit at no distance: under the fixture's friendly minimum of 8.
+    assert_eq!(aimed_verdict(0, false, false, -1.0, true), 0);
 }
 
 #[test]
