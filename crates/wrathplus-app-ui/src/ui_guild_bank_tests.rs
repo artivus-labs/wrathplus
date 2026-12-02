@@ -435,3 +435,40 @@ fn a_never_opened_vault_publishes_a_shut_view_that_is_not_the_default() {
     assert!(s.take_guild_bank_deposits().is_empty());
     assert_eq!(s.take_container_uses(), vec![(0, 1)]);
 }
+
+/// A bank item on the cursor locks its slot, and each lock and release fires
+/// `GUILDBANK_ITEM_LOCK_CHANGED` once (`0x5137ec`, `0x51381c`, `0x51940c`).
+#[test]
+fn a_held_bank_item_fires_the_lock_on_pickup_and_release() {
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut app = App::new();
+    let mut bank = GuildBank::default();
+    apply(&mut bank, list(0, 1, vec![(0, 100, 5)]), true);
+    app.insert_resource(bank)
+        .init_resource::<GuildBankOpen>()
+        .init_resource::<crate::ui_guild::NativeGuild>()
+        .init_resource::<NameCache>()
+        .init_resource::<crate::items::Items>()
+        .insert_resource(NetCommands(tx))
+        .add_systems(Update, feed_guild_bank);
+    let mut s = UiScript::new().unwrap();
+    s.set_unit_guids(&wrathplus_ui::script::UnitGuids {
+        player: 0x10,
+        ..Default::default()
+    });
+    s.run("n = 0 local f = CreateFrame('Frame') f:RegisterEvent('GUILDBANK_ITEM_LOCK_CHANGED') f:SetScript('OnEvent', function() n = n + 1 end)")
+        .unwrap();
+    app.insert_non_send_resource(s);
+    let after = |app: &mut App, lua: &str| {
+        let s = app.world_mut().non_send_resource_mut::<UiScript>();
+        s.run(lua).unwrap();
+        app.update();
+        let s = app.world().non_send_resource::<UiScript>();
+        s.eval::<i64>("return n").unwrap()
+    };
+    assert_eq!(after(&mut app, ""), 0);
+    assert_eq!(after(&mut app, "PickupGuildBankItem(1, 1)"), 1);
+    assert_eq!(after(&mut app, ""), 1, "held: no new edge");
+    assert_eq!(after(&mut app, "ClearCursor()"), 2);
+    assert_eq!(after(&mut app, "SplitGuildBankItem(1, 1, 2)"), 3);
+}

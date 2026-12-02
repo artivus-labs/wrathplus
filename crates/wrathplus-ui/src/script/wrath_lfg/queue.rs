@@ -935,8 +935,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let value = (roles & class_mask(&m)).to_string();
             crate::script::cvars::set_from_engine(&mut m, "lfgSelectedRoles", value);
         }
-        let event = "LFG_ROLE_UPDATE";
-        fire(lua, event);
+        fire(lua, "LFG_ROLE_UPDATE");
         Ok(MultiValue::new())
     })?;
     // SetLFGComment([text]) (`0x553f50` → `0x5539a0`): sanitised, stored; sent only after a join,

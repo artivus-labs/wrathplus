@@ -19,6 +19,8 @@ pub(crate) struct NativeGuild {
     ranks: Vec<Rank>,
     /// The latest `MSG_GUILD_EVENT_LOG_QUERY` answer, newest first.
     log: Vec<EventLogEntry>,
+    /// That answer's `GUILD_EVENT_LOG_UPDATE` is still owed.
+    log_owed: bool,
 }
 
 impl NativeGuild {
@@ -76,7 +78,10 @@ fn receive(In(event): In<SessionEvent>, mut guild: ResMut<NativeGuild>) {
     if let SessionEvent::WrathGuild { packet } = event {
         match packet {
             Packet::Roster { ranks, .. } => guild.ranks = ranks,
-            Packet::EventLog { entries } => guild.log = entries,
+            Packet::EventLog { entries } => {
+                guild.log = entries;
+                guild.log_owed = true;
+            }
             _ => {}
         }
     }
@@ -110,7 +115,7 @@ fn events(
 
 fn feed_events(
     script: Option<NonSendMut<UiScript>>,
-    guild: Res<NativeGuild>,
+    mut guild: ResMut<NativeGuild>,
     state: Res<super::GuildState>,
     names: Res<NameCache>,
     commands: Res<NetCommands>,
@@ -124,10 +129,20 @@ fn feed_events(
         |guid| names.resolve(guid, &commands).map(str::to_string),
         |rank| state.own_rank_name(u32::from(rank)).to_string(),
     );
+    // The answer's handler (`0x5ca6a0`) counts each player name it lacks (`0x5ca795`, `0x5ca7df`)
+    // and fires once the last lands (`0x5ca460`), or at once when none was missing (`0x5ca857`).
+    let named =
+        guild.log.iter().zip(&rows).all(|(e, r)| {
+            r.player1.is_some() && (e.other.unwrap_or(0) == 0 || r.player2.is_some())
+        });
     let (last, reset) = last.get_reset(&script);
     if reset || last.as_ref() != Some(&rows) {
         *last = Some(rows.clone());
         script.set_wrath_guild_events(rows);
+    }
+    if guild.log_owed && named {
+        guild.log_owed = false;
+        script.fire_event("GUILD_EVENT_LOG_UPDATE", vec![]);
     }
 }
 
