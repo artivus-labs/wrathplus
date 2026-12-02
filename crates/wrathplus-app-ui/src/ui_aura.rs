@@ -374,7 +374,7 @@ fn feed_auras(
     let mem = mem.into_inner();
     mem.book.update(catalog, actions.as_ref(), catalog_moved);
     let held = |guid: u64| index.0.get(&guid).and_then(|&e| stores.get(e).ok());
-    let pet_book: Vec<u32> = units.pet.spells.spells.iter().map(|e| e.action()).collect();
+    let pet_book = native::pet_book(&units.pet);
     mem.order.retain(units.packets.as_deref());
     let ctx = native::ListCtx {
         steal: mem.book.steal,

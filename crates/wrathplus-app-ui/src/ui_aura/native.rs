@@ -101,6 +101,15 @@ impl<'a> ListCtx<'a> {
     }
 }
 
+/// The pet's book, [`ListCtx::pet_known`]: the 12340 packet's spell list (`SMSG_PET_SPELLS`).
+pub(super) fn pet_book(bar: &crate::app_core::state::PetBar) -> Vec<u32> {
+    bar.native
+        .iter()
+        .flat_map(|n| &n.spells)
+        .map(|e| e.id())
+        .collect()
+}
+
 #[cfg(test)]
 fn nothing_held<'a>(_: u64) -> Option<&'a ObjectStore> {
     None

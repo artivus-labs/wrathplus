@@ -191,11 +191,14 @@
             },
         };
         let mut packets = PacketAuras::default();
-        packets.by_guid.insert(ME, vec![aura.clone()]);
+        let mut second = aura.clone();
+        (second.aura.slot, second.aura.spell_id) = (64, 124);
+        packets.by_guid.insert(ME, vec![aura.clone(), second]);
         packets.by_guid.insert(MEMBER, vec![aura]);
         app.insert_resource(packets);
         app.update();
-        assert_eq!(listed(&mut app, "player", false), [123]);
+        // The player's list is its object's too: one batch, high slot first (`0x72c6ca`).
+        assert_eq!(listed(&mut app, "player", false), [124, 123]);
         assert_eq!(listed(&mut app, "party1", false), [123]);
         app.world_mut()
             .resource_mut::<PacketAuras>()
