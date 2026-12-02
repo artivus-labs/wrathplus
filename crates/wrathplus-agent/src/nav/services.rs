@@ -163,6 +163,7 @@ fn ask(
             any_height: false,
             kinds,
             radius,
+            generation: 0,
         },
         now,
     );
