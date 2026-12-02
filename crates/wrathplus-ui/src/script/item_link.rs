@@ -42,6 +42,17 @@ fn stamp(link: &mut Option<String>, level: &str) {
     }
 }
 
+/// `link` with the local player's level, as `0x61e290` writes it when `GetCursorInfo` builds a
+/// held item's link (`0x515267`, `0x5152d4`).
+pub(super) fn leveled(link: &str, model: &Model) -> String {
+    let mut link = Some(link.to_string());
+    stamp(
+        &mut link,
+        &model.unit("player").map_or(0, |u| u.level).to_string(),
+    );
+    link.unwrap_or_default()
+}
+
 impl Model {
     /// The app builds an item's link with level 0, since a level baked in would make every
     /// level-up a bag update; stamp the local player's into each held one, the bags, the worn

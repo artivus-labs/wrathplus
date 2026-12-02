@@ -168,6 +168,11 @@ fn container_snapshot_reads() {
     assert_eq!(level(&s).unwrap(), "12");
     s.set_container(0, Some(backpack()));
     assert_eq!(level(&s).unwrap(), "12");
+    // `GetCursorInfo` builds a held item's link at the call (`0x515267`), so it takes a level-up.
+    s.run("PickupContainerItem(0, 1)").unwrap();
+    s.set_unit("player", player(13));
+    let held = "return (select(3, GetCursorInfo())):match(':(%d+)|h')";
+    assert_eq!(s.eval::<String>(held).unwrap(), "13");
 }
 
 #[test]

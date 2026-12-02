@@ -492,7 +492,7 @@ pub(super) fn install_wrath(lua: &Lua) -> mlua::Result<()> {
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             let text = |s: &str| lua.create_string(s).map(Value::String);
             let link = |l: &Option<String>| match l {
-                Some(l) => text(l),
+                Some(l) => text(&super::item_link::leveled(l, &model)),
                 None => Ok(Value::Nil),
             };
             let out = match &model.cursor {
