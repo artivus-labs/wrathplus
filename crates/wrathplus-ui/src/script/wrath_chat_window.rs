@@ -46,11 +46,8 @@ impl super::UiScript {
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
-    // GetChatWindowSavedDimensions(index) (`0x4fc020`) → width, height, which 12340 pushes for every
-    // window, the static zeros (`0x9c9360`) of one never sized included. Deviation: a stored
-    // (0, 0) answers nothing, because stock then calls `SetSize(0, 0)` (FloatingChatFrame.lua:1128),
-    // and a frame on one anchor with no size resolves no rect here, so ChatFrame1 would stop
-    // drawing. GetChatWindowSavedPosition(index) (`0x4fbf60`) → point, x, y once saved (`+0xf4`).
+    // GetChatWindowSavedDimensions(index) (`0x4fc020`) → width, height for every window, with no
+    // saved test. GetChatWindowSavedPosition(index) (`0x4fbf60`) → point, x, y once saved (`+0xf4`).
     g.set(
         "GetChatWindowSavedDimensions",
         lua.create_function(|lua, args: MultiValue| {
@@ -60,9 +57,6 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new());
             };
             let geo = geometry(lua, i);
-            if geo.width == 0.0 && geo.height == 0.0 {
-                return Ok(MultiValue::new());
-            }
             Ok(MultiValue::from_vec(vec![
                 Value::Number(f64::from(geo.width)),
                 Value::Number(f64::from(geo.height)),
@@ -327,10 +321,15 @@ mod tests {
         let mut s = wrath();
         let n = |s: &UiScript, e: &str| s.arity(e).unwrap();
         assert_eq!(n(&s, "GetChatWindowSavedPosition(1)"), 0, "never saved");
+        let dims = |s: &UiScript, e: &str| s.eval::<(f64, f64)>(e).unwrap();
+        for i in [1, 10] {
+            let e = format!("return GetChatWindowSavedDimensions({i})");
+            assert_eq!(dims(&s, &e), (430.0, 120.0), "the `0x501800` default");
+        }
+        s.run("SetChatWindowSavedDimensions(1, 0, 0)").unwrap();
         assert_eq!(
-            n(&s, "GetChatWindowSavedDimensions(1)"),
-            0,
-            "the labelled (0, 0)"
+            dims(&s, "return GetChatWindowSavedDimensions(1)"),
+            (0.0, 0.0)
         );
         s.run("SetChatWindowSavedDimensions(1, 400, 100)").unwrap();
         assert_eq!(
