@@ -121,6 +121,12 @@ impl RelationInputs<'_, '_> {
         super::ring::can_interact_from_player(factions, reps, target, me, self.context())
     }
 
+    /// [`super::ring::can_attack_from_player`] on these live inputs: may `me` attack `target`.
+    pub fn can_attack(&self, target: Option<&ObjectStore>, me: Option<&ObjectStore>) -> bool {
+        let (factions, reps) = (self.factions.as_deref(), self.reputations());
+        super::ring::can_attack_from_player(factions, reps, target, me, self.context())
+    }
+
     pub(super) fn reputations(&self) -> &crate::net::Reputations {
         static NONE: crate::net::Reputations = crate::net::Reputations(Vec::new());
         self.reputations.as_deref().unwrap_or(&NONE)

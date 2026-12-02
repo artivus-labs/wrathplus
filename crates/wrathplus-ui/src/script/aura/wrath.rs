@@ -5,7 +5,7 @@
 //!
 //! One argument parser (`0x6110a0` + `0x608390`) and one search (`0x72c9b0`) serve the three, and
 //! `CancelUnitBuff` and `GameTooltip:SetUnitAura` with them. Labelled: the list is in the app's
-//! slot order, not 12340's caster-ranked insertion order (`0x727c00`), and isStealable is nil.
+//! slot order, not 12340's caster-ranked insertion order (`0x727c00`).
 
 use mlua::{Lua, MultiValue, Value};
 
@@ -210,8 +210,8 @@ fn returns(lua: &Lua, model: &Model, a: &AuraState) -> mlua::Result<MultiValue> 
         Value::Number(a.duration),
         Value::Number(a.expiration_time),
         text(caster_token(model, a).as_deref())?,
-        // isStealable (`0x53d680`) needs the player's steal mask; labelled nil.
-        Value::Nil,
+        // `0x61499e`: isStealable (`0x53d680`), the number 1 or nil.
+        one(a.stealable),
         // `0x6149c1`: `AttributesEx7 & 0x10000000`, the number 1 or nil.
         one(a.consolidate),
         Value::Integer(i64::from(a.spell_id)),
@@ -336,10 +336,12 @@ mod tests {
         spring.caster_links = [ME, 0];
         let mut fort = aura(1243, "Power Word: Fortitude", "Rank 1", true, PARTY1);
         (fort.consolidate, fort.raid) = (true, true);
+        let mut mark = aura(1126, "Mark of the Wild", "Rank 2", true, 0x99);
+        mark.stealable = true;
         s.set_unit_auras(
             TARGET,
             Some(vec![
-                aura(1126, "Mark of the Wild", "Rank 2", true, 0x99),
+                mark,
                 fort,
                 shout,
                 totem,
@@ -429,7 +431,7 @@ mod tests {
             ))
             .unwrap()
         };
-        assert_eq!(row(1), "Rank 2,nil,nil,nil");
+        assert_eq!(row(1), "Rank 2,nil,1,nil", "0x61499e: isStealable as 1");
         assert_eq!(row(2), "Rank 1,party1,nil,1");
         assert_eq!(row(3), "Rank 1,pet,nil,nil");
         assert_eq!(row(4), "Rank 1,party1,nil,nil");

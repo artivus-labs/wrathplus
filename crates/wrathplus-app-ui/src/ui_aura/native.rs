@@ -28,14 +28,50 @@ pub(super) fn all_visible(has_295: bool, local_guid: u64, reaction: u8, type_fla
     !has_295 || local_guid == 0 || reaction >= 4 || type_flags & 0x0400_0000 != 0
 }
 
+/// [`all_visible`] on live inputs: the creature's type flags off its template, permanent pets
+/// included, and the player's reaction to `target`. Reconsidered every feed.
+pub(super) fn visible(
+    catalog: Option<&SpellCatalog>,
+    auras: &[StampedAura],
+    local_guid: u64,
+    guid: u64,
+    target: Option<&ObjectStore>,
+    player: &ObjectStore,
+    relations: &crate::target::RelationInputs,
+    names: Option<&crate::names::NameCache>,
+    commands: &crate::net::NetCommands,
+) -> bool {
+    let type_flags = target
+        .and_then(|s| s.0.object_entry())
+        .filter(|&e| e != 0)
+        .and_then(|entry| {
+            names.map(|names| {
+                names.resolve_creature(entry, guid, commands);
+                names.creature_record(entry).map_or(0, |r| r.type_flags)
+            })
+        })
+        .unwrap_or(0);
+    let has_295 = has_active_aura_295(catalog, auras);
+    all_visible(
+        has_295,
+        local_guid,
+        relations.ring_reaction(target, Some(player)),
+        type_flags,
+    )
+}
+
+/// The persistent and area-aura effects `0x76bed0` answers.
+const AREA_EFFECTS: [u32; 7] = [27, 35, 65, 119, 128, 129, 143];
+
 /// What [`list`] reads beside the auras: the catalog, the object manager's lookup for a caster's
 /// links (`0x60b6a6`), and the player's learned spells and the dispel types they remove, which
-/// the `RAID` list reads as each aura enters it (`0x72c8a1`).
+/// the `RAID` list reads as each aura enters it (`0x72c8a1`), and the steal mask `[0xbe5d68]`.
 pub(super) struct ListCtx<'a> {
     pub(super) catalog: Option<&'a SpellCatalog>,
     pub(super) held: &'a dyn Fn(u64) -> Option<&'a ObjectStore>,
     pub(super) known: Option<&'a BTreeSet<u32>>,
     pub(super) dispels: &'a [u32],
+    pub(super) steal: u32,
 }
 
 impl<'a> ListCtx<'a> {
@@ -51,6 +87,7 @@ impl<'a> ListCtx<'a> {
             held,
             known,
             dispels,
+            steal: 0,
         }
     }
 }
@@ -66,29 +103,50 @@ pub(super) fn bare(catalog: Option<&SpellCatalog>) -> ListCtx<'_> {
     ListCtx::new(catalog, &nothing_held, None, &[])
 }
 
-/// `0x542170`: each learned spell's `SPELL_EFFECT_DISPEL` (38) not aimed at an enemy (implicit
-/// target A 6) adds its misc value to the dispel types `0x53bdf0` searches. Rebuilt into `out`
-/// when the catalog (`catalog_moved`) or the book moved.
-pub(super) fn dispel_types(
-    out: &mut Vec<u32>,
-    catalog: Option<&SpellCatalog>,
-    actions: Option<&bevy::prelude::Res<PlayerActions>>,
-    catalog_moved: bool,
-) {
-    let Some(actions) = actions else {
-        out.clear();
-        return;
-    };
-    if !catalog_moved && !bevy::prelude::DetectChanges::is_changed(actions) {
-        return;
+/// What the known-spell scan `0x542170` leaves for the aura lists, rebuilt when the catalog or
+/// the book moves.
+#[derive(Default)]
+pub(super) struct BookScan {
+    /// The dispel types `0x53bdf0` searches (`0xbe8e3c`).
+    pub(super) dispels: Vec<u32>,
+    /// The steal mask `[0xbe5d68]`, zeroed per scan (`0x53ee50`).
+    pub(super) steal: u32,
+}
+
+impl BookScan {
+    /// Rescan when the catalog (`catalog_moved`) or the book moved; no book, nothing.
+    pub(super) fn update(
+        &mut self,
+        catalog: Option<&SpellCatalog>,
+        actions: Option<&bevy::prelude::Res<PlayerActions>>,
+        catalog_moved: bool,
+    ) {
+        match actions {
+            None => *self = BookScan::default(),
+            Some(a) if catalog_moved || bevy::prelude::DetectChanges::is_changed(a) => {
+                self.scan(a.spells.iter().filter_map(|&id| catalog?.get(id)));
+            }
+            Some(_) => {}
+        }
     }
-    out.clear();
-    let known = actions.spells.iter();
-    for d in known.filter_map(|&id| catalog?.get(id)) {
-        for i in 0..3 {
-            let misc = d.effect_misc_value[i] as u32;
-            if d.effects[i] == 38 && d.effect_implicit_target_a[i] != 6 && !out.contains(&misc) {
-                out.push(misc);
+
+    /// Each learned `SPELL_EFFECT_DISPEL` (38) not aimed at an enemy (implicit target A 6) adds
+    /// its misc value to the dispel types; the last learned spell whose `Effect[0]` is 126 (steal
+    /// a buff) at an enemy sets the steal mask to `1 << EffectMiscValue[0]` (`0x542222`). The
+    /// scan prefers a nonzero `SpellDispelType.dbc` mask (`+8`, `0x54225b`), which is 0 on the
+    /// row of the one such 12340 spell (Spellsteal, Magic), so the fallback is what runs.
+    pub(super) fn scan<'d>(&mut self, book: impl Iterator<Item = &'d SpellDisplay>) {
+        *self = BookScan::default();
+        for d in book {
+            for i in 0..3 {
+                let misc = d.effect_misc_value[i] as u32;
+                let dispel = d.effects[i] == 38 && d.effect_implicit_target_a[i] != 6;
+                if dispel && !self.dispels.contains(&misc) {
+                    self.dispels.push(misc);
+                }
+            }
+            if d.effects[0] == 126 && d.effect_implicit_target_a[0] == 6 {
+                self.steal = 1u32.wrapping_shl(d.effect_misc_value[0] as u32);
             }
         }
     }
@@ -98,21 +156,43 @@ pub(super) fn dispel_types(
 /// others (no `AttributesEx3 & 0x4000`, implicit target A not the caster, no area or persistent
 /// area effect), or a harmful one whose dispel type the player removes (`0x53bdf0`).
 fn in_raid_list(ctx: &ListCtx, d: Option<&SpellDisplay>, spell_id: u32, helpful: bool) -> bool {
-    const AREA: [u32; 7] = [0x1b, 0x23, 0x41, 0x77, 0x80, 0x81, 0x8f];
     d.is_some_and(|d| match helpful {
         true => {
             ctx.known.is_some_and(|k| k.contains(&spell_id))
                 && d.attributes_ex3 & 0x4000 == 0
                 && d.effect_implicit_target_a[0] != 1
-                && !d.effects.iter().any(|e| AREA.contains(e))
+                && !d.effects.iter().any(|e| AREA_EFFECTS.contains(e))
         }
         false => ctx.dispels.contains(&d.dispel),
     })
 }
 
-/// Refresh only metadata whose inputs can move without an aura packet. Keep the cached row's
-/// strings, slot order and absolute expiration time; report only observable metadata changes.
-pub(super) fn refresh_context(ctx: &ListCtx, state: &mut AuraState) -> bool {
+/// `isStealable` (`0x53d680`): a steal mask, the player able to attack the holder
+/// (`CanAttack 0x729740`), and a helpful (`0x80` clear), not passive aura with no active effect
+/// in `0x76bed0`'s set, not channeled (`AttributesEx & 0x44`) nor `AttributesEx4 & 0x40`, whose
+/// `1 << Dispel` the mask covers (a `shl`, so the count wraps at 32).
+fn stealable(steal: u32, can_attack: bool, d: Option<&SpellDisplay>, flags: u8) -> bool {
+    steal != 0
+        && can_attack
+        && flags & 0x80 == 0
+        && d.is_some_and(|d| {
+            d.attributes & 0x40 == 0
+                && !(0..3).any(|i| flags & (1 << i) != 0 && AREA_EFFECTS.contains(&d.effects[i]))
+                && d.attributes_ex & 0x44 == 0
+                && d.attributes_ex4 & 0x40 == 0
+                && 1u32.wrapping_shl(d.dispel) & steal != 0
+        })
+}
+
+/// Refresh only metadata whose inputs can move without an aura packet, given the aura's wire
+/// `flags` and whether the player can attack its holder. Keep the cached row's strings, slot
+/// order and absolute expiration time; report only observable metadata changes.
+pub(super) fn refresh_context(
+    ctx: &ListCtx,
+    state: &mut AuraState,
+    flags: u8,
+    can_attack: bool,
+) -> bool {
     let caster_links = (ctx.held)(state.caster)
         .filter(|c| c.is_unit())
         .map_or([0; 2], |c| {
@@ -124,24 +204,29 @@ pub(super) fn refresh_context(ctx: &ListCtx, state: &mut AuraState) -> bool {
         });
     let d = ctx.catalog.and_then(|c| c.get(state.spell_id));
     let raid = in_raid_list(ctx, d, state.spell_id, state.helpful);
-    let changed = state.caster_links != caster_links || state.raid != raid;
+    let steal = stealable(ctx.steal, can_attack, d, flags);
+    let changed =
+        state.caster_links != caster_links || state.raid != raid || state.stealable != steal;
     state.caster_links = caster_links;
     state.raid = raid;
+    state.stealable = steal;
     changed
 }
 
-/// `unit`'s list: the record's caster is the wire's, or `unit` itself under `AFLAG_CASTER`
-/// (`0x716553`); a roster record's has none, so it passes `unit` 0 and casters of 0.
+/// `unit`'s list, with each row's wire flags: the record's caster is the wire's, or `unit` itself
+/// under `AFLAG_CASTER` (`0x716553`); a roster record's has none, so it passes `unit` 0 and
+/// casters of 0, and `can_attack` (the player can attack `unit`) false.
 pub(super) fn list(
     ctx: &ListCtx,
     unit: u64,
     auras: &[StampedAura],
     all_visible: bool,
-    now: f64,
-    script_now: f64,
-) -> Vec<AuraState> {
+    clocks: (f64, f64),
+    can_attack: bool,
+) -> (Vec<AuraState>, Vec<u8>) {
+    let (now, script_now) = clocks;
     if !all_visible {
-        return Vec::new();
+        return Default::default();
     }
     auras
         .iter()
@@ -162,10 +247,10 @@ pub(super) fn list(
             state.caster = a.caster_guid.unwrap_or(unit);
             state.rank = d.and_then(|d| d.rank.clone());
             state.consolidate = d.is_some_and(|d| d.attributes_ex7 & 0x1000_0000 != 0);
-            refresh_context(ctx, &mut state);
-            state
+            refresh_context(ctx, &mut state, a.flags, can_attack);
+            (state, a.flags)
         })
-        .collect()
+        .unzip()
 }
 
 #[cfg(test)]
@@ -227,9 +312,10 @@ mod tests {
             0,
             &[stamp(2), stamp(0x82)],
             false,
-            0.0,
-            0.0
+            (0.0, 0.0),
+            false
         )
+        .0
         .is_empty());
     }
 
@@ -249,7 +335,7 @@ mod tests {
             aura: aura.clone(),
             received_at: 4.0,
         };
-        let list = list(&bare(None), 5, &[stamp], true, 7.0, 100.0);
+        let list = list(&bare(None), 5, &[stamp], true, (7.0, 100.0), false).0;
         assert!(list[0].helpful);
         assert_eq!(list[0].caster, 9, "the wire's caster");
         assert_eq!(list[0].count, 0);
@@ -264,7 +350,15 @@ mod tests {
             aura,
             received_at: 4.0,
         };
-        let list = super::list(&bare(None), 5, &[stamp(aura.clone())], true, 7.0, 100.0);
+        let list = super::list(
+            &bare(None),
+            5,
+            &[stamp(aura.clone())],
+            true,
+            (7.0, 100.0),
+            false,
+        )
+        .0;
         assert!(!list[0].helpful, "0x72caa1 reads 0x80");
         assert!(list[0].cancelable, "0x72cad0 reads 0x10 alone");
         assert_eq!(list[0].expiration_time, 0.0);
@@ -314,7 +408,7 @@ mod tests {
             })
             .map(stamp)
             .collect();
-        let list = super::list(&ctx, 5, &auras, true, 7.0, 100.0);
+        let list = super::list(&ctx, 5, &auras, true, (7.0, 100.0), false).0;
         let a = &list[0];
         assert_eq!((a.rank.as_deref(), a.consolidate), (Some("Rank 2"), true));
         assert_eq!(a.caster_links, [0x10, 0], "CREATEDBY, no pet (0x60b6c0)");
@@ -324,5 +418,86 @@ mod tests {
             [true, false, false, false, true, false],
             "0x53d8a0, 0x53bdf0"
         );
+    }
+
+    /// The steal mask (`0x542222`) and `isStealable` (`0x53d680`).
+    #[test]
+    fn a_helpful_magic_aura_is_stealable_only_with_a_steal_spell_on_an_attackable_holder() {
+        let steal = |target_a| SpellDisplay {
+            effects: [126, 0, 0],
+            effect_implicit_target_a: [target_a, 0, 0],
+            effect_misc_value: [1, 0, 0],
+            ..Default::default()
+        };
+        let mut book = BookScan::default();
+        book.scan([steal(21)].iter());
+        assert_eq!(book.steal, 0, "implicit target A 6 only");
+        book.scan([steal(6)].iter());
+        assert_eq!(book.steal, 2, "1 << EffectMiscValue[0], Magic");
+
+        let magic = |id, f: fn(&mut SpellDisplay)| {
+            let mut d = SpellDisplay {
+                dispel: 1,
+                effects: [6, 6, 0],
+                ..Default::default()
+            };
+            f(&mut d);
+            (id, d)
+        };
+        let catalog = SpellCatalog::from_displays(std::collections::HashMap::from([
+            magic(1, |_| {}),
+            magic(2, |d| d.attributes = 0x40),
+            magic(3, |d| d.attributes_ex = 0x4),
+            magic(4, |d| d.attributes_ex4 = 0x40),
+            magic(5, |d| d.effects[1] = 35),
+            magic(6, |d| d.dispel = 2),
+        ]));
+        let stamp = |spell_id, flags| StampedAura {
+            aura: NativeAura {
+                slot: 0,
+                spell_id,
+                flags,
+                level: 80,
+                stacks: 0,
+                caster_guid: Some(9),
+                max_duration_ms: None,
+                remaining_ms: None,
+            },
+            received_at: 0.0,
+        };
+        let auras: Vec<_> = (1..=6)
+            .map(|id| stamp(id, 0x13))
+            .chain([stamp(1, 0x93), stamp(5, 0x11)])
+            .collect();
+        let stealable = |steal, can_attack| {
+            let ctx = ListCtx {
+                steal,
+                ..bare(Some(&catalog))
+            };
+            let (list, _) = list(&ctx, 5, &auras, true, (0.0, 0.0), can_attack);
+            list.iter().map(|a| a.stealable).collect::<Vec<_>>()
+        };
+        let want = [true, false, false, false, false, false, false, true];
+        assert_eq!(
+            stealable(2, true),
+            want,
+            "passive, channeled, Ex4 0x40, an active area effect, another type or harmful: no"
+        );
+        assert_eq!(stealable(0, true), [false; 8], "no steal spell known");
+        assert_eq!(
+            stealable(2, false),
+            [false; 8],
+            "a holder the player cannot attack"
+        );
+
+        // The mask and the holder move with no aura packet: the cached row follows.
+        let ctx = ListCtx {
+            steal: 2,
+            ..bare(Some(&catalog))
+        };
+        let (mut list, flags) = list(&ctx, 5, &auras[..1], true, (0.0, 0.0), false);
+        assert!(refresh_context(&ctx, &mut list[0], flags[0], true));
+        assert!(list[0].stealable);
+        assert!(!refresh_context(&ctx, &mut list[0], flags[0], true));
     }
 }

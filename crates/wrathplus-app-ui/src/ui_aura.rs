@@ -109,8 +109,8 @@ struct AuraFeedMemory {
     vm: crate::app_core::vm_memo::VmMemo<AuraFeedMemo>,
     /// When [`trace_timers`] last printed: host state, outliving any one VM.
     traced_at: f64,
-    /// The player's dispel types (`0xbe8e38`), host state as the book is ([`native::ListCtx`]).
-    dispels: Vec<u32>,
+    /// The known-spell scan's results, host state as the book is ([`native::ListCtx`]).
+    book: native::BookScan,
 }
 
 /// The per-VM `UNIT_AURA` edge keys.
@@ -325,37 +325,6 @@ struct AuraUnits<'w> {
     commands: Res<'w, NetCommands>,
 }
 
-/// Resolve template metadata through descriptor entry, including permanent pets whose
-/// name resolution otherwise uses a pet cache. Context is reconsidered every feed.
-fn native_visible(
-    catalog: Option<&SpellCatalog>,
-    auras: &[crate::net::wrath_auras::StampedAura],
-    local_guid: u64,
-    guid: u64,
-    target: Option<&ObjectStore>,
-    player: &ObjectStore,
-    relations: &crate::target::RelationInputs,
-    names: Option<&crate::names::NameCache>,
-    commands: &NetCommands,
-) -> bool {
-    let type_flags = target
-        .and_then(|s| s.0.object_entry())
-        .filter(|&e| e != 0)
-        .and_then(|entry| {
-            names.map(|names| {
-                names.resolve_creature(entry, guid, commands);
-                names.creature_record(entry).map_or(0, |r| r.type_flags)
-            })
-        })
-        .unwrap_or(0);
-    native::all_visible(
-        native::has_active_aura_295(catalog, auras),
-        local_guid,
-        relations.ring_reaction(target, Some(player)),
-        type_flags,
-    )
-}
-
 fn feed_auras(
     script: Option<NonSendMut<UiScript>>,
     self_q: Query<(&ObjectStore, &Guid), With<SelfPlayer>>,
@@ -401,9 +370,13 @@ fn feed_auras(
 
     let catalog_moved = spells.as_ref().is_some_and(|s| s.is_changed());
     let mem = mem.into_inner();
-    native::dispel_types(&mut mem.dispels, catalog, actions.as_ref(), catalog_moved);
+    mem.book.update(catalog, actions.as_ref(), catalog_moved);
     let held = |guid: u64| index.0.get(&guid).and_then(|&e| stores.get(e).ok());
-    let ctx = native::ListCtx::new(catalog, &held, actions.as_deref(), &mem.dispels);
+    let ctx = native::ListCtx {
+        steal: mem.book.steal,
+        ..native::ListCtx::new(catalog, &held, actions.as_deref(), &mem.book.dispels)
+    };
+    let can_attack = |unit: &ObjectStore| relations.can_attack(Some(unit), Some(store));
     let script_now = script.now();
 
     let mut list: Vec<AuraState> = cache
@@ -448,7 +421,7 @@ fn feed_auras(
         .as_deref()
         .and_then(|p| p.by_guid.get(&self_guid.0));
     if let Some(auras) = packet_player {
-        let visible = native_visible(
+        let visible = native::visible(
             catalog,
             auras,
             self_guid.0,
@@ -459,7 +432,16 @@ fn feed_auras(
             units.names.as_deref(),
             &units.commands,
         );
-        list = native::list(&ctx, self_guid.0, auras, visible, bevy_now, script_now);
+        let attack = ctx.steal != 0 && can_attack(store);
+        list = native::list(
+            &ctx,
+            self_guid.0,
+            auras,
+            visible,
+            (bevy_now, script_now),
+            attack,
+        )
+        .0;
     }
 
     // Before the memory update, so a tracking change joins the edge key.
@@ -554,7 +536,7 @@ fn feed_auras(
                 |guid,
                  target: Option<&ObjectStore>,
                  auras: &[crate::net::wrath_auras::StampedAura]| {
-                    native_visible(
+                    native::visible(
                         catalog,
                         auras,
                         self_guid.0,
@@ -566,6 +548,7 @@ fn feed_auras(
                         &units.commands,
                     )
                 },
+            can_attack,
             ctx: &ctx,
             catalog_moved,
             packets: units.packets.as_deref(),

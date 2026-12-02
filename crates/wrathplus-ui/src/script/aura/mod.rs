@@ -60,6 +60,8 @@ pub struct AuraState {
     pub consolidate: bool,
     /// In the `RAID` list (`0x72c8a1`): a buff the player can cast or a debuff it can dispel.
     pub raid: bool,
+    /// `isStealable` (`0x53d680`), the host's answer: the player could steal it now.
+    pub stealable: bool,
 }
 
 /// The player's active tracking aura, 12340's `[0xbeba68]`: an aura of one of the book's tracking

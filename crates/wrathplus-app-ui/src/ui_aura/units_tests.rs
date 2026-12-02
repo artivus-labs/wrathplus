@@ -27,14 +27,14 @@
             received_at: 0.0,
         };
         let (snapshot, bare) = ([aura], super::super::native::bare(None));
-        cache.refresh_native(7, &snapshot, true, &bare, (0.0, 0.0));
+        cache.refresh_native(7, &snapshot, (true, false), &bare, (0.0, 0.0));
         assert_eq!(cache.list(7).unwrap().len(), 1);
         let version = cache.versions;
-        cache.refresh_native(7, &snapshot, true, &bare, (1.0, 1.0));
+        cache.refresh_native(7, &snapshot, (true, false), &bare, (1.0, 1.0));
         assert_eq!(cache.versions, version);
-        cache.refresh_native(7, &snapshot, false, &bare, (1.0, 1.0));
+        cache.refresh_native(7, &snapshot, (false, false), &bare, (1.0, 1.0));
         assert!(cache.list(7).unwrap().is_empty());
-        cache.refresh_native(7, &snapshot, true, &bare, (2.0, 2.0));
+        cache.refresh_native(7, &snapshot, (true, false), &bare, (2.0, 2.0));
         assert_eq!(cache.list(7).unwrap().len(), 1);
     }
 
@@ -91,6 +91,7 @@
                                 flags,
                             )
                         },
+                        can_attack: |_: &ObjectStore| false,
                         ctx: &super::super::native::bare(catalog),
                         catalog_moved: moved,
                         packets: Some(&packets),

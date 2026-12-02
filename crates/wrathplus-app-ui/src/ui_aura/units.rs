@@ -82,7 +82,7 @@ fn fill_group<'a>(
 }
 
 /// What [`UnitAuras::feed`] reads this frame.
-pub(super) struct Inputs<'g, 'a, H, V, N> {
+pub(super) struct Inputs<'g, 'a, H, V, N, C> {
     pub(super) group: Option<&'g GroupState>,
     /// Our guid, and whether the player's list moved this frame: a token naming us reads the
     /// player's list, which the caller pushes.
@@ -99,6 +99,8 @@ pub(super) struct Inputs<'g, 'a, H, V, N> {
     /// `UnitBuff`'s unit gate on a live unit, by guid.
     pub(super) buffs_visible: V,
     pub(super) native_visible: N,
+    /// `CanAttack 0x729740` from the player, on a held unit's store.
+    pub(super) can_attack: C,
     pub(super) ctx: &'g super::native::ListCtx<'a>,
     /// The spell catalog was replaced, so every list is rebuilt.
     pub(super) catalog_moved: bool,
@@ -111,6 +113,8 @@ struct GuidList {
     /// What the list was built from; the list is rebuilt only when these move.
     inputs: Vec<AuraInput>,
     list: Vec<AuraState>,
+    /// Each row's wire flags, for [`super::native::refresh_context`].
+    flags: Vec<u8>,
     native: Option<Vec<crate::net::wrath_auras::StampedAura>>,
     native_all_visible: bool,
     /// Taken from [`UnitAuras::versions`] each time the list changes.
@@ -145,15 +149,16 @@ impl UnitAuras {
     /// Build the resolver's inputs and every nameable guid's list, push what moved, and return
     /// the tokens `UNIT_AURA` fires for: every event token naming a unit whose list moved
     /// (`0x515e50`), or that names a new unit. A token clearing fires nothing.
-    pub(super) fn feed<'a, H, V, N>(
+    pub(super) fn feed<'a, H, V, N, C>(
         &mut self,
         script: &mut UiScript,
-        inputs: Inputs<'_, 'a, H, V, N>,
+        inputs: Inputs<'_, 'a, H, V, N, C>,
     ) -> Vec<&'static str>
     where
         H: Fn(u64) -> Option<&'a ObjectStore>,
         V: Fn(u64, &ObjectStore) -> bool,
         N: Fn(u64, Option<&ObjectStore>, &[crate::net::wrath_auras::StampedAura]) -> bool,
+        C: Fn(&ObjectStore) -> bool,
     {
         let Inputs {
             group,
@@ -166,6 +171,7 @@ impl UnitAuras {
             held,
             buffs_visible,
             native_visible,
+            can_attack,
             ctx,
             catalog_moved,
             packets,
@@ -225,24 +231,16 @@ impl UnitAuras {
                                 }
                             })
                             .collect::<Vec<_>>();
-                        self.refresh_native(
-                            guid,
-                            &stamps,
-                            native_visible(guid, store, &stamps),
-                            ctx,
-                            clocks,
-                        );
+                        let visible = native_visible(guid, store, &stamps);
+                        self.refresh_native(guid, &stamps, (visible, false), ctx, clocks);
                         continue;
                     }
                 }
                 if let Some(auras) = packets.and_then(|p| p.by_guid.get(&guid)) {
-                    self.refresh_native(
-                        guid,
-                        auras,
-                        native_visible(guid, store, auras),
-                        ctx,
-                        clocks,
-                    );
+                    // Asked only with a steal mask: nothing else reads it.
+                    let attack = ctx.steal != 0 && store.is_some_and(&can_attack);
+                    let visible = native_visible(guid, store, auras);
+                    self.refresh_native(guid, auras, (visible, attack), ctx, clocks);
                 } else {
                     self.refresh(guid, store, record_ok, group, &buffs_visible, ctx.catalog);
                 }
@@ -285,11 +283,12 @@ impl UnitAuras {
         fire
     }
 
+    /// `gates` is the whole-unit gate and whether the player can attack the unit.
     fn refresh_native(
         &mut self,
         guid: u64,
         auras: &[crate::net::wrath_auras::StampedAura],
-        all_visible: bool,
+        (all_visible, can_attack): (bool, bool),
         ctx: &super::native::ListCtx,
         clocks: (f64, f64),
     ) {
@@ -299,8 +298,8 @@ impl UnitAuras {
                 // The packet and gate cache the expensive row construction, not the book or
                 // object manager: a caster may stream in, despawn or change owners independently.
                 let mut changed = false;
-                for state in &mut e.list {
-                    changed |= super::native::refresh_context(ctx, state);
+                for (state, &flags) in e.list.iter_mut().zip(&e.flags) {
+                    changed |= super::native::refresh_context(ctx, state, flags, can_attack);
                 }
                 if changed {
                     self.versions += 1;
@@ -310,13 +309,15 @@ impl UnitAuras {
             }
         }
         self.versions += 1;
+        let (list, flags) = super::native::list(ctx, guid, auras, all_visible, clocks, can_attack);
         self.by_guid.insert(
             guid,
             GuidList {
                 inputs: Vec::new(),
                 native: Some(auras.to_vec()),
                 native_all_visible: all_visible,
-                list: super::native::list(ctx, guid, auras, all_visible, clocks.0, clocks.1),
+                list,
+                flags,
                 version: self.versions,
                 frame: self.frame,
             },
@@ -390,6 +391,7 @@ impl UnitAuras {
                     native: None,
                     native_all_visible: true,
                     list,
+                    flags: Vec::new(),
                     version: self.versions,
                     frame: self.frame,
                 });
