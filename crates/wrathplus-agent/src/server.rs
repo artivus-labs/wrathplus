@@ -92,6 +92,8 @@ pub(crate) struct Port {
     pub contract: Option<crate::contract::AgentContract>,
     /// The world snapshot (`world`), which `GET /nearby` reads on its own thread.
     pub world: Arc<Mutex<crate::world::Snapshot>>,
+    /// The watchers of `GET /stream` (`stream`); none outside a headless client.
+    pub stream: Option<Arc<crate::stream::Hub>>,
 }
 
 /// Bind and serve on background threads. Returns the bound address.
@@ -118,15 +120,41 @@ pub(crate) fn start(port: u16, shared: Port) -> Result<std::net::SocketAddr, Str
 }
 
 fn handle(shared: &Port, mut request: HttpRequest) {
-    let response =
-        if !authorized(&request, &shared.token) && !view_with_token(&request, &shared.token) {
-            json_response(401, &json!({"error": "missing or wrong bearer token"}))
-        } else if let Some(why) = contract_refused(&request, shared.contract) {
-            json_response(409, &json!({"error": why}))
-        } else {
-            route(shared, &mut request)
-        };
+    let response = if !authorized(&request, &shared.token)
+        && !view_with_token(&request, &shared.token)
+    {
+        json_response(401, &json!({"error": "missing or wrong bearer token"}))
+    } else if let Some(why) = contract_refused(&request, shared.contract) {
+        json_response(409, &json!({"error": why}))
+    } else if *request.method() == Method::Get && request.url().split('?').next() == Some("/stream")
+    {
+        return stream(shared, request);
+    } else {
+        route(shared, &mut request)
+    };
     let _ = request.respond(response);
+}
+
+/// `GET /stream[?fps=30][&scale=1][&quality=75]`: MJPEG on this request's thread until the
+/// watcher hangs up (`stream`).
+fn stream(shared: &Port, request: HttpRequest) {
+    let Some(hub) = &shared.stream else {
+        let _ = request.respond(json_response(
+            501,
+            &json!({"error": "the stream reads a headless client's frame (WOW_HEADLESS=1); use /screenshot"}),
+        ));
+        return;
+    };
+    let query = request.url().split_once('?').map(|(_, q)| q).unwrap_or("");
+    let param = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+    };
+    let ask = crate::stream::Ask::parse(param("fps"), param("scale"), param("quality"));
+    crate::stream::serve(hub, request, ask);
 }
 
 /// Why a request is refused for the contract it expects (`X-Agent-Contract`), if it is: a caller
@@ -349,7 +377,7 @@ fn route(shared: &Port, request: &mut HttpRequest) -> Reply {
         }
         _ => json_response(
             404,
-            &json!({"error": "unknown route", "routes": ["GET /status", "POST /lua", "GET /screenshot", "GET /point", "GET /events", "GET /view", "GET|PUT|DELETE /files/<module>", "GET /lua/search", "GET /lua/doc", "GET /nearby", "GET /quests"]}),
+            &json!({"error": "unknown route", "routes": ["GET /status", "POST /lua", "GET /screenshot", "GET /stream", "GET /point", "GET /events", "GET /view", "GET|PUT|DELETE /files/<module>", "GET /lua/search", "GET /lua/doc", "GET /nearby", "GET /quests"]}),
         ),
     }
 }

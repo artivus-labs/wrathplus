@@ -7,6 +7,7 @@
 //! | `GET /status` | client state (login, character select, in world), `cinematic`, in world the player, where routes come from (`nav`) and the contract kept to (`contract`) |
 //! | `POST /lua[?budget=N]` | run the body in the UI's Lua; values, `print` output or the error |
 //! | `GET /screenshot[?scale=0.5][&format=jpeg[&quality=85]]` | the next rendered frame, PNG or JPEG; its camera and player in the `X-Agent-Frame` header (`look`) |
+//! | `GET /stream[?fps=30][&scale=1][&quality=75]` | a headless client's frames live as MJPEG (`multipart/x-mixed-replace`), read back only while watched (`stream`) |
 //! | `GET /point?u=…&v=…[&frame=N]` | what is at pixel (u, v) of a screenshot: a world point, or the bearing (`point`) |
 //! | `GET /events[?since=N][&wait_ms=M][&limit=K][&names=A,B_][&exclude=C*]` | UI events after cursor `N`, long-polling, filtered by name |
 //! | `GET /view?token=…` | a read-only page for people: the live frame, the character, events and the agent's Lua |
@@ -69,6 +70,7 @@ mod server;
 mod stock_api;
 #[cfg(test)]
 mod stock_extract;
+mod stream;
 mod taxi;
 mod world;
 mod zones;
@@ -127,6 +129,7 @@ impl Plugin for AgentPlugin {
         let (jobs, queue) = crossbeam_channel::unbounded();
         let events = Arc::new(EventLog::new());
         let (world, world_link) = world::link();
+        let stream = wrathplus_world::headless::active().then(|| Arc::new(stream::Hub::default()));
         match server::start(
             port,
             Port {
@@ -136,6 +139,7 @@ impl Plugin for AgentPlugin {
                 scripts: env::scripts_dir(),
                 contract: plan.agent_contract,
                 world: world.snapshot.clone(),
+                stream: stream.clone(),
             },
         ) {
             Ok(address) => info!("agent port: listening on http://{address}"),
@@ -145,6 +149,10 @@ impl Plugin for AgentPlugin {
             }
         }
         let started = Instant::now();
+        if let Some(hub) = stream {
+            app.insert_resource(stream::Feed::new(hub, started))
+                .add_systems(Update, stream::drive);
+        }
         let (nav, nav_link) = nav::link(events.clone(), started, world.orders.clone());
         nav.set_contract(plan.agent_contract);
         let (pois, poi_link) = quest_poi::link();
