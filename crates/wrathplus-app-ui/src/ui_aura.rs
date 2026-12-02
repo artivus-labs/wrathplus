@@ -2,10 +2,11 @@
 //! the ordered [`AuraState`] lists the aura bindings read, with the player's durations, and the
 //! unit-token resolver's inputs the bindings reach them through ([`units`]). The player's list
 //! keeps the reference cache's insertion order (`0xbc6040`, repacked by `PlayerAuras_Update
-//! 0x4e4170`); any other unit's reads its descriptor by ascending slot, or, for a group member or
-//! pet with no live object, its roster record.
+//! 0x4e4170`); a held unit's packet auras keep its object's display order ([`order`]); a group
+//! member or pet with no live object reads its roster record by slot.
 
 mod native;
+mod order;
 #[path = "ui_aura_tracking_order.rs"]
 pub(crate) mod tracking_order;
 mod units;
@@ -111,6 +112,7 @@ struct AuraFeedMemory {
     traced_at: f64,
     /// The known-spell scan's results, host state as the book is ([`native::ListCtx`]).
     book: native::BookScan,
+    order: order::AuraOrder,
 }
 
 /// The per-VM `UNIT_AURA` edge keys.
@@ -372,10 +374,13 @@ fn feed_auras(
     let mem = mem.into_inner();
     mem.book.update(catalog, actions.as_ref(), catalog_moved);
     let held = |guid: u64| index.0.get(&guid).and_then(|&e| stores.get(e).ok());
+    let pet_book: Vec<u32> = units.pet.spells.spells.iter().map(|e| e.action()).collect();
+    mem.order.retain(units.packets.as_deref());
     let ctx = native::ListCtx {
         steal: mem.book.steal,
         me: self_guid.0,
         pet: units.pet.guid(),
+        pet_known: &pet_book,
         ..native::ListCtx::new(catalog, &held, actions.as_deref(), &mem.book.dispels)
     };
     let can_attack = |unit: &ObjectStore| relations.can_attack(Some(unit), Some(store));
@@ -435,15 +440,16 @@ fn feed_auras(
             &units.commands,
         );
         let attack = ctx.steal != 0 && can_attack(store);
-        list = native::held_list(
-            &ctx,
-            self_guid.0,
-            auras,
-            visible,
-            (bevy_now, script_now),
-            attack,
-        )
-        .0;
+        let life = units
+            .packets
+            .as_deref()
+            .and_then(|p| p.life.get(&self_guid.0));
+        let auras = (auras.as_slice(), life.copied().unwrap_or(0));
+        let clocks = (bevy_now, script_now);
+        list = mem
+            .order
+            .list(&ctx, self_guid.0, auras, visible, clocks, attack)
+            .0;
     }
 
     // Before the memory update, so a tracking change joins the edge key.
@@ -552,6 +558,7 @@ fn feed_auras(
                 },
             can_attack,
             ctx: &ctx,
+            order: &mut mem.order,
             catalog_moved,
             packets: units.packets.as_deref(),
             clocks: (bevy_now, script_now),

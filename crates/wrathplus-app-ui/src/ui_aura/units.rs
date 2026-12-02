@@ -102,6 +102,8 @@ pub(super) struct Inputs<'g, 'a, H, V, N, C> {
     /// `CanAttack 0x729740` from the player, on a held unit's store.
     pub(super) can_attack: C,
     pub(super) ctx: &'g super::native::ListCtx<'a>,
+    /// The unit objects' display lists, host state ([`super::order`]).
+    pub(super) order: &'g mut super::order::AuraOrder,
     /// The spell catalog was replaced, so every list is rebuilt.
     pub(super) catalog_moved: bool,
     pub(super) packets: Option<&'g crate::net::wrath_auras::PacketAuras>,
@@ -113,8 +115,8 @@ struct GuidList {
     /// What the list was built from; the list is rebuilt only when these move.
     inputs: Vec<AuraInput>,
     list: Vec<AuraState>,
-    /// Each row's wire flags, for [`super::native::refresh_context`].
-    flags: Vec<u8>,
+    /// Each row's slot and wire flags, for [`super::native::refresh_context`].
+    wire: Vec<(u8, u8)>,
     native: Option<Vec<crate::net::wrath_auras::StampedAura>>,
     native_all_visible: bool,
     /// Taken from [`UnitAuras::versions`] each time the list changes.
@@ -173,6 +175,7 @@ impl UnitAuras {
             native_visible,
             can_attack,
             ctx,
+            order,
             catalog_moved,
             packets,
             clocks,
@@ -232,7 +235,7 @@ impl UnitAuras {
                             })
                             .collect::<Vec<_>>();
                         let visible = native_visible(guid, store, &stamps);
-                        self.refresh_native(guid, &stamps, (visible, false, false), ctx, clocks);
+                        self.refresh_native(guid, &stamps, (visible, false), ctx, clocks, None);
                         continue;
                     }
                 }
@@ -240,7 +243,9 @@ impl UnitAuras {
                     // Asked only with a steal mask: nothing else reads it.
                     let attack = ctx.steal != 0 && store.is_some_and(&can_attack);
                     let visible = native_visible(guid, store, auras);
-                    self.refresh_native(guid, auras, (visible, attack, true), ctx, clocks);
+                    let life = packets.and_then(|p| p.life.get(&guid)).copied();
+                    let order = Some((&mut *order, life.unwrap_or(0)));
+                    self.refresh_native(guid, auras, (visible, attack), ctx, clocks, order);
                 } else {
                     self.refresh(guid, store, record_ok, group, &buffs_visible, ctx.catalog);
                 }
@@ -283,15 +288,16 @@ impl UnitAuras {
         fire
     }
 
-    /// The tuple is the whole-unit gate, whether the player can attack the unit, and whether it
-    /// is held, so its list keeps only members ([`super::native::held_list`]), not a record's.
+    /// The tuple is the whole-unit gate and whether the player can attack the unit. A held unit
+    /// passes its object's display lists and life ([`super::order`]); a roster record, none.
     fn refresh_native(
         &mut self,
         guid: u64,
         auras: &[crate::net::wrath_auras::StampedAura],
-        (all_visible, can_attack, held): (bool, bool, bool),
+        (all_visible, can_attack): (bool, bool),
         ctx: &super::native::ListCtx,
         clocks: (f64, f64),
+        order: Option<(&mut super::order::AuraOrder, u64)>,
     ) {
         if let Some(e) = self.by_guid.get_mut(&guid) {
             e.frame = self.frame;
@@ -299,8 +305,11 @@ impl UnitAuras {
                 // The packet and gate cache the expensive row construction, not the book or
                 // object manager: a caster may stream in, despawn or change owners independently.
                 let mut changed = false;
-                for (state, &flags) in e.list.iter_mut().zip(&e.flags) {
+                for (state, &(_, flags)) in e.list.iter_mut().zip(&e.wire) {
                     changed |= super::native::refresh_context(ctx, state, flags, can_attack);
+                }
+                if order.is_none() {
+                    changed |= super::native::record_raid(ctx, &mut e.list);
                 }
                 if changed {
                     self.versions += 1;
@@ -310,11 +319,12 @@ impl UnitAuras {
             }
         }
         self.versions += 1;
-        let build = match held {
-            true => super::native::held_list,
-            false => super::native::list,
+        let (list, wire) = match order {
+            Some((order, life)) => {
+                order.list(ctx, guid, (auras, life), all_visible, clocks, can_attack)
+            }
+            None => super::native::list(ctx, guid, auras, all_visible, clocks, can_attack),
         };
-        let (list, flags) = build(ctx, guid, auras, all_visible, clocks, can_attack);
         self.by_guid.insert(
             guid,
             GuidList {
@@ -322,7 +332,7 @@ impl UnitAuras {
                 native: Some(auras.to_vec()),
                 native_all_visible: all_visible,
                 list,
-                flags,
+                wire,
                 version: self.versions,
                 frame: self.frame,
             },
@@ -396,7 +406,7 @@ impl UnitAuras {
                     native: None,
                     native_all_visible: true,
                     list,
-                    flags: Vec::new(),
+                    wire: Vec::new(),
                     version: self.versions,
                     frame: self.frame,
                 });

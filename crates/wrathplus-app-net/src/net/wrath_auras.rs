@@ -16,6 +16,10 @@ pub struct StampedAura {
 #[derive(Resource, Default)]
 pub struct PacketAuras {
     pub by_guid: HashMap<u64, Vec<StampedAura>>,
+    /// Each snapshot's object life, new whenever a guid's snapshot starts again after its object
+    /// went (create, destroy, out of range), as a new unit object starts with empty aura lists.
+    pub life: HashMap<u64, u64>,
+    lives: u64,
 }
 
 /// Replace `guid`'s snapshot with helpful `(slot, spell)` auras, as `SMSG_AURA_UPDATE_ALL` does.
@@ -86,6 +90,10 @@ impl PacketAuras {
                 auras,
                 updated_slots,
             } => {
+                if !self.by_guid.contains_key(&guid) {
+                    self.lives += 1;
+                    self.life.insert(guid, self.lives);
+                }
                 let old = self.by_guid.entry(guid).or_default();
                 let next = auras
                     .into_iter()
@@ -103,14 +111,17 @@ impl PacketAuras {
                 *old = next;
             }
             SessionEvent::Connected { .. } | SessionEvent::Disconnected { .. } => {
-                self.by_guid.clear()
+                self.by_guid.clear();
+                self.life.clear();
             }
             SessionEvent::ObjectCreate { guid, .. } | SessionEvent::ObjectDestroyed(guid) => {
                 self.by_guid.remove(&guid);
+                self.life.remove(&guid);
             }
             SessionEvent::ObjectsRemoved(guids) => {
                 for guid in guids {
                     self.by_guid.remove(&guid);
+                    self.life.remove(&guid);
                 }
             }
             _ => {}
@@ -182,7 +193,17 @@ mod tests {
             },
             8.0,
         );
+        let life = state.life[&8];
         state.apply(SessionEvent::ObjectDestroyed(8), 9.0);
         assert!(state.by_guid.is_empty());
+        state.apply(
+            SessionEvent::UnitAuras {
+                guid: 8,
+                auras: vec![aura(0)],
+                updated_slots: vec![0],
+            },
+            10.0,
+        );
+        assert_ne!(state.life[&8], life, "a recreated object is a new life");
     }
 }

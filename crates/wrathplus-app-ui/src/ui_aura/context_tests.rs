@@ -101,6 +101,27 @@ use super::*;
                 .spells
                 .extend([456, 789]);
             app.update();
+            if live {
+                // A held unit's `RAID` list moves only at a rebuild after an aura packet
+                // (`0x72f71e`), and keeps what it holds (`0x72c510`).
+                assert_eq!(eligible(&mut app), (false, false));
+                let restamp = |app: &mut App, at| {
+                    let mut packets = app
+                        .world_mut()
+                        .resource_mut::<crate::net::wrath_auras::PacketAuras>();
+                    for s in packets.by_guid.get_mut(&MEMBER).unwrap() {
+                        s.received_at = at;
+                    }
+                };
+                restamp(&mut app, 1.0);
+                app.update();
+                assert_eq!(eligible(&mut app), (true, true));
+                app.world_mut().remove_resource::<PlayerActions>();
+                restamp(&mut app, 2.0);
+                app.update();
+                assert_eq!(eligible(&mut app), (true, true), "never retested");
+                continue;
+            }
             assert_eq!(eligible(&mut app), (true, true));
             assert_eq!(seen(&mut app), ["party1"]);
             app.update();
@@ -136,8 +157,8 @@ use super::*;
         use wrathplus_protocol::wrath_auras::NativeAura;
         let mut app = party_app();
         stream(&mut app, MEMBER, &unit_fields(0x19, 0));
-        app.insert_resource(PacketAuras {
-            by_guid: std::collections::HashMap::from([(
+        let mut packets = PacketAuras::default();
+        packets.by_guid = std::collections::HashMap::from([(
                 MEMBER,
                 vec![StampedAura {
                     received_at: 0.0,
@@ -152,8 +173,8 @@ use super::*;
                         remaining_ms: None,
                     },
                 }],
-            )]),
-        });
+            )]);
+        app.insert_resource(packets);
         let query = |app: &mut App| {
             app.world_mut()
                 .non_send_resource::<UiScript>()

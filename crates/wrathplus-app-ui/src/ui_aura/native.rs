@@ -66,8 +66,9 @@ const AREA_EFFECTS: [u32; 7] = [27, 35, 65, 119, 128, 129, 143];
 
 /// What [`list`] reads beside the auras: the catalog, the object manager's lookup for a caster's
 /// links (`0x60b6a6`), and the player's learned spells and the dispel types they remove, which
-/// the `RAID` list reads as each aura enters it (`0x72c8a1`), the steal mask `[0xbe5d68]`, and
-/// the player's and its pet's guids.
+/// the `RAID` list reads as each aura enters it (`0x72c8a1`), the steal mask `[0xbe5d68]`, the
+/// player's and its pet's guids, and the pet's book (`0xbe7d98`, sorted beside the player's at
+/// `0x53cae7`).
 pub(super) struct ListCtx<'a> {
     pub(super) catalog: Option<&'a SpellCatalog>,
     pub(super) held: &'a dyn Fn(u64) -> Option<&'a ObjectStore>,
@@ -76,6 +77,7 @@ pub(super) struct ListCtx<'a> {
     pub(super) steal: u32,
     pub(super) me: u64,
     pub(super) pet: u64,
+    pub(super) pet_known: &'a [u32],
 }
 
 impl<'a> ListCtx<'a> {
@@ -94,6 +96,7 @@ impl<'a> ListCtx<'a> {
             steal: 0,
             me: 0,
             pet: 0,
+            pet_known: &[],
         }
     }
 }
@@ -161,7 +164,8 @@ impl BookScan {
 /// The `RAID` list's test (`0x72c8a1`): a helpful aura of a learned spell `0x53d8a0` lets reach
 /// others (no `AttributesEx3 & 0x4000`, implicit target A not the caster, no area or persistent
 /// area effect), or a harmful one whose dispel type the player removes (`0x53bdf0`).
-fn in_raid_list(ctx: &ListCtx, d: Option<&SpellDisplay>, spell_id: u32, helpful: bool) -> bool {
+pub(super) fn in_raid_list(ctx: &ListCtx, spell_id: u32, helpful: bool) -> bool {
+    let d = ctx.catalog.and_then(|c| c.get(spell_id));
     d.is_some_and(|d| match helpful {
         true => {
             ctx.known.is_some_and(|k| k.contains(&spell_id))
@@ -198,8 +202,8 @@ fn listed(ctx: &ListCtx, unit: u64, a: &NativeAura) -> bool {
         })
 }
 
-/// A held unit's list ([`list`]), its members only ([`listed`]). The roster record's walk
-/// (`0x614a29`) runs neither test.
+/// A held unit's rows ([`list`]) in slot order, its members only ([`listed`]), which
+/// [`super::order`] arranges. The roster record's walk (`0x614a29`) runs neither test.
 pub(super) fn held_list(
     ctx: &ListCtx,
     unit: u64,
@@ -207,7 +211,7 @@ pub(super) fn held_list(
     all_visible: bool,
     clocks: (f64, f64),
     can_attack: bool,
-) -> (Vec<AuraState>, Vec<u8>) {
+) -> (Vec<AuraState>, Vec<(u8, u8)>) {
     let members: Vec<_> = auras
         .iter()
         .filter(|s| listed(ctx, unit, &s.aura))
@@ -252,19 +256,33 @@ pub(super) fn refresh_context(
             ]
         });
     let d = ctx.catalog.and_then(|c| c.get(state.spell_id));
-    let raid = in_raid_list(ctx, d, state.spell_id, state.helpful);
     let steal = stealable(ctx.steal, can_attack, d, flags);
-    let changed =
-        state.caster_links != caster_links || state.raid != raid || state.stealable != steal;
+    let changed = state.caster_links != caster_links || state.stealable != steal;
     state.caster_links = caster_links;
-    state.raid = raid;
     state.stealable = steal;
     changed
 }
 
-/// `unit`'s list, with each row's wire flags: the record's caster is the wire's, or `unit` itself
-/// under `AFLAG_CASTER` (`0x716553`); a roster record's has none, so it passes `unit` 0 and
-/// casters of 0, and `can_attack` (the player can attack `unit`) false.
+/// A roster record's `RAID` positions: its walk (`0x614a29`) tests each aura as it reads, in slot
+/// order, so they follow the book with no aura packet.
+pub(super) fn record_raid(ctx: &ListCtx, list: &mut [AuraState]) -> bool {
+    let mut next = 0;
+    let mut changed = false;
+    for a in list {
+        let raid = in_raid_list(ctx, a.spell_id, a.helpful).then(|| {
+            next += 1;
+            next - 1
+        });
+        changed |= a.raid != raid;
+        a.raid = raid;
+    }
+    changed
+}
+
+/// `unit`'s list in slot order, with each row's slot and wire flags and its record `RAID`
+/// positions ([`record_raid`]): the record's caster is the wire's, or `unit` itself under
+/// `AFLAG_CASTER` (`0x716553`); a roster record's has none, so it passes `unit` 0 and casters of
+/// 0, and `can_attack` (the player can attack `unit`) false.
 pub(super) fn list(
     ctx: &ListCtx,
     unit: u64,
@@ -272,12 +290,12 @@ pub(super) fn list(
     all_visible: bool,
     clocks: (f64, f64),
     can_attack: bool,
-) -> (Vec<AuraState>, Vec<u8>) {
+) -> (Vec<AuraState>, Vec<(u8, u8)>) {
     let (now, script_now) = clocks;
     if !all_visible {
         return Default::default();
     }
-    auras
+    let (mut states, wire): (Vec<_>, Vec<_>) = auras
         .iter()
         .filter(|s| super::shown_in_aura_ui(ctx.catalog, s.aura.spell_id))
         .map(|s| {
@@ -297,9 +315,11 @@ pub(super) fn list(
             state.rank = d.and_then(|d| d.rank.clone());
             state.consolidate = d.is_some_and(|d| d.attributes_ex7 & 0x1000_0000 != 0);
             refresh_context(ctx, &mut state, a.flags, can_attack);
-            (state, a.flags)
+            (state, (a.slot, a.flags))
         })
-        .unzip()
+        .unzip();
+    record_raid(ctx, &mut states);
+    (states, wire)
 }
 
 #[cfg(test)]
@@ -461,12 +481,9 @@ mod tests {
         let a = &list[0];
         assert_eq!((a.rank.as_deref(), a.consolidate), (Some("Rank 2"), true));
         assert_eq!(a.caster_links, [0x10, 0], "CREATEDBY, no pet (0x60b6c0)");
-        let raid: Vec<bool> = list.iter().map(|a| a.raid).collect();
-        assert_eq!(
-            raid,
-            [true, false, false, false, true, false],
-            "0x53d8a0, 0x53bdf0"
-        );
+        let raid: Vec<_> = list.iter().map(|a| a.raid).collect();
+        let want = [Some(0), None, None, None, Some(1), None];
+        assert_eq!(raid, want, "0x53d8a0, 0x53bdf0, in a record's slot order");
     }
 
     /// The steal mask (`0x542222`) and `isStealable` (`0x53d680`).
@@ -545,9 +562,9 @@ mod tests {
             ..bare(Some(&catalog))
         };
         let (mut list, flags) = list(&ctx, 5, &auras[..1], true, (0.0, 0.0), false);
-        assert!(refresh_context(&ctx, &mut list[0], flags[0], true));
+        assert!(refresh_context(&ctx, &mut list[0], flags[0].1, true));
         assert!(list[0].stealable);
-        assert!(!refresh_context(&ctx, &mut list[0], flags[0], true));
+        assert!(!refresh_context(&ctx, &mut list[0], flags[0].1, true));
     }
 
     /// A held unit's members (`0x72c733`, `0x53d580`); a roster record's walk tests neither.

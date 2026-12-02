@@ -4,8 +4,8 @@
 //! shouldConsolidate, spellId` (`0x6147c0`).
 //!
 //! One argument parser (`0x6110a0` + `0x608390`) and one search (`0x72c9b0`) serve the three, and
-//! `CancelUnitBuff` and `GameTooltip:SetUnitAura` with them. Labelled: the list is in the app's
-//! slot order, not 12340's caster-ranked insertion order (`0x727c00`).
+//! `CancelUnitBuff` and `GameTooltip:SetUnitAura` with them, over the list the app pushes in the
+//! unit's display order (`0x72c510`, `0x727c00`).
 
 use mlua::{Lua, MultiValue, Value};
 
@@ -108,15 +108,23 @@ fn cast_by_player(model: &Model, a: &AuraState) -> bool {
 /// The aura `query` names on its unit (`0x72c9b0`): each entry must match the sign (`!(flags &
 /// 0x80)`) and the caster when `PLAYER` is set, and a cancelable aura fails `NOT_CANCELABLE`, any
 /// other `CANCELABLE` (`0x72cad0`), so both reject all; an index counts the entries
-/// that pass, a name compares `SStrCmpI` on the name and, if one is given, the rank.
+/// that pass, a name compares `SStrCmpI` on the name and, if one is given, the rank. `RAID`
+/// reads the second list (`(flags >> 3) & 1`, `0x72c9e5`), in its own order.
 pub(crate) fn find_aura(model: &Model, query: &Query) -> mlua::Result<Option<AuraState>> {
     let f = query.filter;
     let Some(list) = auras_of(model, &query.token)? else {
         return Ok(None);
     };
-    let mut passing = list.iter().filter(|a| {
+    let entries: Box<dyn Iterator<Item = &AuraState>> = match f.raid {
+        true => {
+            let mut raid: Vec<_> = list.iter().filter(|a| a.raid.is_some()).collect();
+            raid.sort_by_key(|a| a.raid);
+            Box::new(raid.into_iter())
+        }
+        false => Box::new(list.iter()),
+    };
+    let mut passing = entries.filter(|a| {
         a.helpful == f.helpful
-            && (!f.raid || a.raid)
             && (!f.player || cast_by_player(model, a))
             && !(if a.cancelable {
                 f.not_cancelable
@@ -333,9 +341,9 @@ mod tests {
         let mut shout = aura(6673, "Battle Shout", "Rank 1", true, PET);
         shout.caster_links = [ME, 0];
         let mut spring = aura(5677, "Mana Spring", "Rank 1", true, MY_TOTEM);
-        spring.caster_links = [ME, 0];
+        (spring.caster_links, spring.raid) = ([ME, 0], Some(0));
         let mut fort = aura(1243, "Power Word: Fortitude", "Rank 1", true, PARTY1);
-        (fort.consolidate, fort.raid) = (true, true);
+        (fort.consolidate, fort.raid) = (true, Some(1));
         let mut mark = aura(1126, "Mark of the Wild", "Rank 2", true, 0x99);
         mark.stealable = true;
         s.set_unit_auras(
@@ -400,11 +408,13 @@ mod tests {
                 Some("Mana Spring"),
             ),
             ("UnitAura('target', 3, 'HELPFUL|PLAYER')", None),
+            // The `RAID` list keeps its own order (`unit+0xe58`).
+            ("UnitBuff('target', 1, 'RAID')", Some("Mana Spring")),
             (
-                "UnitBuff('target', 1, 'RAID')",
+                "UnitBuff('target', 2, 'RAID')",
                 Some("Power Word: Fortitude"),
             ),
-            ("UnitBuff('target', 2, 'RAID')", None),
+            ("UnitBuff('target', 3, 'RAID')", None),
             (
                 "UnitDebuff('target', 1, 'PLAYER')",
                 Some("Shadow Word: Pain"),
@@ -450,11 +460,26 @@ mod tests {
         // A cancelable harmful aura cancels too: the gate has no sign test (`0x8042ec`).
         let mut harmful = aura(589, "Shadow Word: Pain", "Rank 1", false, 0x99);
         harmful.cancelable = true;
-        let mark = aura(1126, "Mark of the Wild", "Rank 2", true, 0x99);
-        s.set_player_auras(vec![mark, harmful]);
+        let mut mark = aura(1126, "Mark of the Wild", "Rank 2", true, 0x99);
+        let mut fort = aura(1243, "Power Word: Fortitude", "Rank 1", true, PARTY1);
+        (mark.raid, fort.raid) = (Some(1), Some(0));
+        s.set_player_auras(vec![mark, harmful, fort]);
         s.run("CancelUnitBuff('target', 1) CancelUnitBuff('aldren', 1)")
             .unwrap();
         s.run("CancelUnitBuff('player', 1, 'HARMFUL')").unwrap();
         assert_eq!(s.take_cancel_aura_requests(), vec![1126, 589]);
+        // Every index-taking verb reads the one search (`0x72c9b0`): the `RAID` list's first.
+        s.run("CancelUnitBuff('player', 1, 'RAID')").unwrap();
+        assert_eq!(s.take_cancel_aura_requests(), vec![1243]);
+        s.run(
+            "local a = CreateFrame('Button', 'TF1') a:SetWidth(10) a:SetHeight(10) \
+             TT = CreateFrame('GameTooltip', 'TT') TT:SetOwner(a, 'ANCHOR_BOTTOMRIGHT') \
+             TT:SetUnitAura('player', 2, 'RAID')",
+        )
+        .unwrap();
+        assert_eq!(
+            s.eval::<String>("return TTTextLeft1:GetText()").unwrap(),
+            "Mark of the Wild"
+        );
     }
 }

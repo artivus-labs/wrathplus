@@ -13,6 +13,7 @@
     #[test]
     fn unchanged_native_snapshot_rebuilds_when_visibility_changes() {
         let mut cache = super::UnitAuras::default();
+        let mut order = super::super::order::AuraOrder::default();
         let aura = crate::net::wrath_auras::StampedAura {
             aura: wrathplus_protocol::wrath_auras::NativeAura {
                 slot: 0,
@@ -27,14 +28,14 @@
             received_at: 0.0,
         };
         let (snapshot, bare) = ([aura], super::super::native::bare(None));
-        cache.refresh_native(7, &snapshot, (true, false, true), &bare, (0.0, 0.0));
+        cache.refresh_native(7, &snapshot, (true, false), &bare, (0.0, 0.0), Some((&mut order, 0)));
         assert_eq!(cache.list(7).unwrap().len(), 1);
         let version = cache.versions;
-        cache.refresh_native(7, &snapshot, (true, false, true), &bare, (1.0, 1.0));
+        cache.refresh_native(7, &snapshot, (true, false), &bare, (1.0, 1.0), Some((&mut order, 0)));
         assert_eq!(cache.versions, version);
-        cache.refresh_native(7, &snapshot, (false, false, true), &bare, (1.0, 1.0));
+        cache.refresh_native(7, &snapshot, (false, false), &bare, (1.0, 1.0), Some((&mut order, 0)));
         assert!(cache.list(7).unwrap().is_empty());
-        cache.refresh_native(7, &snapshot, (true, false, true), &bare, (2.0, 2.0));
+        cache.refresh_native(7, &snapshot, (true, false), &bare, (2.0, 2.0), Some((&mut order, 0)));
         assert_eq!(cache.list(7).unwrap().len(), 1);
     }
 
@@ -42,9 +43,10 @@
     fn native_feed_rechecks_catalog_and_context_without_packet_changes() {
         use crate::net::wrath_auras::{PacketAuras, StampedAura};
         let mut cache = super::UnitAuras::default();
+        let mut order = super::super::order::AuraOrder::default();
         let mut script = UiScript::new().unwrap();
-        let packets = PacketAuras {
-            by_guid: std::collections::HashMap::from([(
+        let mut packets = PacketAuras::default();
+        packets.by_guid = std::collections::HashMap::from([(
                 MEMBER,
                 vec![StampedAura {
                     aura: wrathplus_protocol::wrath_auras::NativeAura {
@@ -59,8 +61,7 @@
                     },
                     received_at: 0.0,
                 }],
-            )]),
-        };
+            )]);
         let catalog =
             wrathplus_formats::SpellCatalog::from_displays(std::collections::HashMap::from([(
                 123,
@@ -93,6 +94,7 @@
                         },
                         can_attack: |_: &ObjectStore| false,
                         ctx: &super::super::native::bare(catalog),
+                        order: &mut order,
                         catalog_moved: moved,
                         packets: Some(&packets),
                         clocks: (0.0, 0.0),
@@ -289,7 +291,8 @@
             },
         );
         app.update();
-        assert_eq!(listed(&mut app, "party1", true), [589, 11976]);
+        // One batch enters high slot first (`0x72c6ca`).
+        assert_eq!(listed(&mut app, "party1", true), [11976, 589]);
         assert_eq!(listed(&mut app, "party1", false), [1126]);
         assert!(
             listed(&mut app, "party2", true).is_empty(),
