@@ -308,11 +308,12 @@ export function wakeMessage(
     : "";
   const rules = reviewed && review.rules.length ? `\n\n${RULES_HEAD}\n${review.rules.map((l) => `- ${l}`).join("\n")}${review.note ? `\n${review.note}` : ""}` : "";
   const overrides = reviewed && review.overrides?.length ? `\n\n${OVERRIDES_HEAD}\n${review.overrides.map((l) => `- ${l}`).join("\n")}` : "";
+  const gear = reviewed && review.gear ? `\n${review.gear}` : "";
   const questLog = reviewed && review.questLog ? `\n\n${review.questLog}` : "";
   const decision = reviewed && review.decision ? `\n\n${review.decision}` : "";
   const pass =
     reason === "reflect" && (rules || overrides || decision) ? "\n\nGive the reflector the rules, the overrides and any stall above in its task." : "";
-  return `[launcher ${new Date().toISOString()}] ${head[reason]}\n${status}${body}${seen}${rules}${overrides}${questLog}${decision}${pass}`;
+  return `[launcher ${new Date().toISOString()}] ${head[reason]}\n${status}${gear}${body}${seen}${rules}${overrides}${questLog}${decision}${pass}`;
 }
 
 export const RULES_HEAD = "Rules you set yourself, and what has happened since each was set:";

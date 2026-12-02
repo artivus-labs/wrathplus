@@ -178,8 +178,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             })
         })?,
     )?;
-    // GetRepairAllCost() (`0x585990`) → one 0 away from a repairer; else the carried total and 1
-    // or nil for any carried damage, which enables Repair All (`MerchantFrame.lua:546`).
+    // GetRepairAllCost() (`0x585990`) answers only while a merchant window that can repair is
+    // open: then the carried total in copper and 1 or nil for any carried damage, which enables
+    // Repair All (`MerchantFrame.lua:546`). Anywhere else it is a single 0, however worn the gear:
+    // it is no test of wear. For durability anywhere, GetInventoryItemDurability(slot) → cur, max.
     g.set(
         "GetRepairAllCost",
         lua.create_function(|lua, ()| {

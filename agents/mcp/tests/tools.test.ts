@@ -719,12 +719,13 @@ describe("state_summary", () => {
           ? Response.json({ events: [], next: 42, missed: 0 })
           : Response.json({
               ok: true,
-              values: [{ xp: { value: 10, nextLevel: 400 }, money: 123, questLog: [{ slot: 1, questId: 7, title: "Q" }], recent: ["1.0 CHAT_MSG_SAY hi"], move: {} }],
+              values: [{ xp: { value: 10, nextLevel: 400 }, money: 47_623, gear: { broken: 1, low: 0, worst: [{ slot: 16, name: "Main Hand", cur: 0, max: 50 }] }, questLog: [{ slot: 1, questId: 7, title: "Q" }], recent: ["1.0 CHAT_MSG_SAY hi"], move: {} }],
               output: [],
             });
     const summary = JSON.parse(textOf(await call("state_summary")));
-    expect(Object.keys(summary)).toEqual(["sessionLive", "self", "xp", "money", "questLog", "eventCount", "lastSeq", "observation", "move"]);
-    expect(summary).toMatchObject({ sessionLive: true, self: player, money: 123, lastSeq: 41, eventCount: 41, observation: { connected: true, recent: ["1.0 CHAT_MSG_SAY hi"] } });
+    expect(Object.keys(summary)).toEqual(["sessionLive", "self", "xp", "money", "gear", "questLog", "eventCount", "lastSeq", "observation", "move"]);
+    expect(summary).toMatchObject({ sessionLive: true, self: player, money: 47_623, lastSeq: 41, eventCount: 41, observation: { connected: true, recent: ["1.0 CHAT_MSG_SAY hi"] } });
+    expect(summary.gear).toEqual({ broken: 1, low: 0, worst: [{ slot: 16, name: "Main Hand", cur: 0, max: 50 }], line: "Gear: 1 item broken (0 durability) (Main Hand 0/50); you have 4g 76s 23c." });
     expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual(["GET /status", "GET /events", "POST /lua"]);
     expect(seen[1]?.query).toEqual({ limit: "1" });
   });
@@ -732,7 +733,7 @@ describe("state_summary", () => {
   test("out of the world it reads no Lua", async () => {
     reply = (req) => (req.path === "/status" ? Response.json({ state: "CharSelect", in_world: false, player: null }) : Response.json({ events: [], next: 1, missed: 0 }));
     const summary = JSON.parse(textOf(await call("state_summary")));
-    expect(summary).toMatchObject({ sessionLive: false, self: null, xp: null, money: null, questLog: [], move: null });
+    expect(summary).toMatchObject({ sessionLive: false, self: null, xp: null, money: null, gear: null, questLog: [], move: null });
     expect(seen.some((s) => s.path === "/lua")).toBe(false);
   });
 });

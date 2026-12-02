@@ -80,6 +80,12 @@ describe("messages", () => {
     expect(statusLine({ in_world: false, state: "CharSelect", player: null })).toContain("CharSelect");
     expect(statusLine(undefined)).toContain("not in the world");
   });
+  test("a check-in names broken gear under the status line; an event wake does not", () => {
+    const gear = "Gear: 7 items broken (0 durability), 2 under 20%; you have 4g 76s.";
+    expect(wakeMessage("checkin", [], "Fizzwick, level 23 Mage.", 20, [], { rules: [], gear })).toContain(`Fizzwick, level 23 Mage.\n${gear}`);
+    expect(wakeMessage("reflect", [], "s", 20, [], { rules: [], gear })).toContain(gear);
+    expect(wakeMessage("events", ["x"], "s", 20, [], { rules: [], gear })).not.toContain("Gear:");
+  });
   test("a wake message carries its reason, status and events", () => {
     const m = wakeMessage("events", ["Bob whispers: hi"], "Sixer, level 3 Mage.");
     expect(m).toContain("Something happened");

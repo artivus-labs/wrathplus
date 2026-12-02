@@ -238,6 +238,23 @@ test("resting a lot with meat and cloth in the bags and no profession is pointed
   expect(unusedTrade({ ...w, trade: undefined })).toBeNull();
 });
 
+test("broken gear is named in the review, with the money to repair it", () => {
+  const { clock, r } = setup({ settleMs: 0, minGapMs: 0 });
+  const worst = [
+    { slot: 3, name: "Shoulder", cur: 0, max: 40 },
+    { slot: 5, name: "Chest", cur: 0, max: 70 },
+  ];
+  r.sample({ level: 23, xp: 100, max: 20_000, gear: { broken: 7, low: 2, worst }, money: 47_600 });
+  clock.now = 10 * MIN;
+  r.trigger("asked");
+  expect(r.check()).toContain("Gear: 7 items broken (0 durability), 2 under 20% (Shoulder 0/40, Chest 0/70); you have 4g 76s.");
+  // Nothing worn down: no line.
+  r.sample({ level: 23, xp: 200, max: 20_000, gear: { broken: 0, low: 0, worst: {} }, money: 47_600 });
+  clock.now = 20 * MIN;
+  r.trigger("asked");
+  expect(r.check()).not.toContain("Gear:");
+});
+
 test("a sample out of the world (level 0) is not a sample: the next one in the world gains nothing", () => {
   const { clock, r } = setup();
   r.sample({ level: 14, xp: 65, max: 12_300 });

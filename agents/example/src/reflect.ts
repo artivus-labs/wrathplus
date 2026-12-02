@@ -17,6 +17,7 @@
 // each still earns its keep; a stall with an empty quest log says so plainly. Which change is never
 // suggested, and nothing is enforced.
 
+import { asGear, gearLine } from "../../mcp/src/gear.ts";
 import { EMPTY_QUEST_LOG, OVERRIDES_HEAD } from "../../mcp/src/hygiene.ts";
 import type { Change, ModuleVersions } from "./modules.ts";
 import { line as changeLine } from "./modules.ts";
@@ -43,9 +44,12 @@ export interface XpSample {
   quests?: number;
   /** Professions.digest(): secondary professions known, reagents held for them, food held. */
   trade?: { professions: number; reagents: number; food: number };
+  /** Upkeep.durability(): worn gear's wear (agents/mcp/src/gear.ts), and the money carried. */
+  gear?: unknown;
+  money?: number;
 }
 
-export const XP_LUA = `return { level = UnitLevel("player") or 0, xp = UnitXP("player") or 0, max = UnitXPMax("player") or 0, quests = select(2, GetNumQuestLogEntries()), trade = Professions and Professions.digest and Professions.digest() or nil }`;
+export const XP_LUA = `return { level = UnitLevel("player") or 0, xp = UnitXP("player") or 0, max = UnitXPMax("player") or 0, quests = select(2, GetNumQuestLogEntries()), trade = Professions and Professions.digest and Professions.digest() or nil, gear = Upkeep and Upkeep.durability and Upkeep.durability() or nil, money = GetMoney and GetMoney() or nil }`;
 
 /** The goal planner's facts now (`Reflection.observe`), or false without wp.goals. */
 export const FACTS_LUA = "return Goals and Goals.facts() or false";
@@ -424,6 +428,7 @@ export class Reflection {
     const history = { rules, now, ...(lastSaid ? { lastSaid } : {}) };
     const overrides = this.options.overrides?.() ?? [];
     const emptyLog = (stall || stalled(score, w)) && this.#xp?.quests === 0;
+    const gear = gearLine(asGear(this.#xp?.gear), this.#xp?.money);
     const text = digest(reasons, w, score, this.options.fast?.(), this.options.versions?.changelog(undefined, 200) ?? [], {
       memory,
       ...(this.#facts ? { facts: this.#facts } : {}),
@@ -433,6 +438,7 @@ export class Reflection {
       }),
       ...(stall && rules.some(fromRecordOnly) ? { rulesNote: OLDER_THAN_RECORD } : {}),
       ...(overrides.length ? { overrides } : {}),
+      ...(gear ? { gear } : {}),
       ...(emptyLog ? { questLog: EMPTY_QUEST_LOG } : {}),
       ...(stall ? { decision: decisionRequest(stall, KEEP, rules.length, "reviews", history) } : {}),
     });
@@ -470,6 +476,7 @@ export function digest(
     rules?: string[];
     rulesNote?: string;
     overrides?: string[];
+    gear?: string;
     questLog?: string;
     decision?: string;
   } = {},
@@ -479,6 +486,7 @@ export function digest(
   const stall = stalled(score, w);
   if (stall) out.push(stall);
   if (notes.questLog) out.push(notes.questLog);
+  if (notes.gear) out.push(notes.gear);
   const rate = (v: number | null) => (v === null ? "n/a" : v.toLocaleString("en"));
   out.push(
     [
