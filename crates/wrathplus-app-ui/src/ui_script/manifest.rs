@@ -29,11 +29,13 @@ pub(super) fn shipped_manifest_files() -> Vec<String> {
 }
 
 /// What a screen-size change re-runs, from `extract::tick_script`'s resize arm: the Wrath root's
-/// `UIParent` follows the screen, as its OnLoad sized it.
-pub(super) fn on_screen_resized(script: &UiScript) {
+/// `UIParent` follows the screen, as its OnLoad sized it; then, as each of the reference's scale
+/// setters does after its relayout, `UPDATE_FLOATING_CHAT_WINDOWS` (`0x51327c`, `0x51fc5b`).
+pub(super) fn on_screen_resized(script: &mut UiScript) {
     if let Err(error) = script.run("if UIParent then UIParent:SetWidth(GetScreenWidth()); UIParent:SetHeight(GetScreenHeight()) end") {
         error!("ui_script: Wrath root resize: {error}");
     }
+    script.fire_event("UPDATE_FLOATING_CHAT_WINDOWS", Vec::new());
 }
 
 /// Runs a UI load in the counted sound-suppression scope, as `CGGameUI::Initialize` (`0x48fbf0`,

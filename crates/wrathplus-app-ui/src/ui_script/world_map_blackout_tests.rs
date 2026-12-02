@@ -41,8 +41,15 @@ fn the_blackout_follows_the_map_and_a_resize() {
         "the open map's blackout spans the screen"
     );
 
+    s.run(
+        "FLOATS = 0 local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_FLOATING_CHAT_WINDOWS') \
+         f:SetScript('OnEvent', function() FLOATS = FLOATS + 1 end)",
+    )
+    .unwrap();
     assert!(s.set_screen_size(1920.0, 1080.0), "the size changed");
-    super::super::manifest::on_screen_resized(&s);
+    super::super::manifest::on_screen_resized(&mut s);
+    // The stock chat frames re-seat their geometry on it (`FloatingChatFrame.lua:71`).
+    assert_eq!(s.eval::<i64>("return FLOATS").unwrap(), 1);
     s.resolve();
     assert_eq!(
         size(&s),

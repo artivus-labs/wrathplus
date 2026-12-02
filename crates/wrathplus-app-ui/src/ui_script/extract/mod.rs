@@ -496,7 +496,7 @@ pub(super) fn tick_script(
         let resized = script.set_screen_size(w / s, if h > 0.0 { h / s } else { 768.0 });
         // A resize re-runs what the interface computed from the old screen size.
         if resized {
-            super::manifest::on_screen_resized(&script);
+            super::manifest::on_screen_resized(&mut script);
         }
         script.tick(time.delta_secs());
     }
