@@ -332,6 +332,26 @@ fn the_inheritable_reference_templates_confer_their_shape() {
     assert!(s
         .eval::<bool>(r#"return MicroProbe:GetScript("OnEnter") ~= nil"#)
         .unwrap());
+
+    // `protected="true"` (`SecureTemplates.xml:4`, `UIParent.xml:4`) reaches a header two templates
+    // down, which stock `SecureHandlerWrapScript` requires (`SecureHandlers.lua:661`).
+    s.run(
+        r#"
+        HeaderProbe = CreateFrame("Frame", nil, UIParent, "SecureHandlerBaseTemplate")
+        SecureHandlerWrapScript(HeaderProbe, "OnShow", HeaderProbe, "self:SetAttribute('seen', 1)")
+        HeaderProbe:Hide() HeaderProbe:Show()
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        s.eval::<(Option<i64>, Option<i64>, Option<i64>)>(
+            "return select(2, UIParent:IsProtected()), select(2, HeaderProbe:IsProtected()), \
+             HeaderProbe:GetAttribute('seen')"
+        )
+        .unwrap(),
+        (Some(1), Some(1), Some(1)),
+        "UIParent and the header are explicitly protected, and the wrapped OnShow ran"
+    );
     assert!(s.errors().is_empty(), "no script errors: {:?}", s.errors());
 }
 

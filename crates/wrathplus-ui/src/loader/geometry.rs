@@ -116,6 +116,18 @@ impl Loader<'_> {
         if el.attr_bool("clampedToScreen") {
             self.call(wrapper, "SetClampedToScreen", true, dbg);
         }
+        // `protected="true"` (12340 `0x493734` → `0x489690`), no Lua setter: a template's reaches
+        // its heirs, as `0x4932c0` loads each `inherits=` node first. Labelled: an heir's own
+        // `"false"` wins in the merge, where the reference never clears the bit.
+        if el.attr_bool("protected") {
+            if let Ok(id) = crate::script::object::decode_id(wrapper) {
+                let mut model = self.model();
+                let h = model.id_to_frame.get(&id).copied();
+                if let Some(f) = h.and_then(|h| model.arena.frame_mut(h)) {
+                    f.protected = true;
+                }
+            }
+        }
         if el.attr_bool("enableMouse") {
             self.call(wrapper, "EnableMouse", true, dbg);
         }
