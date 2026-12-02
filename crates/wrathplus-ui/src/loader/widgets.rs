@@ -86,11 +86,19 @@ impl Loader<'_> {
             // (`0x6f26f0`, from `0x778903`), so a `<Color>` is the region's own colour fill; the
             // Lua setter has no colour form (`0x781970`). `""` creates the slot unpainted.
             let color = children_named(t, "Color").next().map(color_of);
+            // Each element is a new texture (`0x815f40`), appended to the region list as it is
+            // made; the slot store destroys the one it replaces (`0x96f920`, `0x96f3c0`,
+            // CheckButton `0x962559`). So a template's texture redeclared by the frame leaves the
+            // list and the new one joins the tail: clearing with nil frees the old region, and the
+            // path setter below then makes a new one.
+            let getter = method.replacen("Set", "Get", 1);
+            if wrapper.call_method::<Table>(getter.as_str(), ()).is_ok() {
+                this.call(wrapper, method, mlua::Value::Nil, dbg);
+            }
             match t.attr("file") {
                 Some(file) => this.call(wrapper, method, file.to_string(), dbg),
                 None => this.call(wrapper, method, String::new(), dbg),
             }
-            let getter = method.replacen("Set", "Get", 1);
             if let Ok(region) = wrapper.call_method::<Table>(getter.as_str(), ()) {
                 this.apply_parent_key(t, wrapper, &region);
                 if let (None, Some(c)) = (t.attr("file"), color) {
@@ -139,19 +147,18 @@ impl Loader<'_> {
                 Some(raw) => this.resolve_text(raw, dbg),
                 None => String::new(),
             };
-            // The builder makes the label (`SetText("")` makes none, `0x96f860`): a named one as a
-            // named region, so `GetName()` answers; an unnamed one reuses the button's own.
+            // Every element is a new FontString (`SetText("")` would make none, `0x96f860`), named
+            // when it has a name so `GetName()` answers. A label the button already has, a
+            // template's, is destroyed by the label store (`0x96f7b0` deletes the one it
+            // replaces), as `SetFontString` does here; the new one stays at the tail.
             let bt_name = bt.name().map(|raw| framexml::resolve_name(raw, self_name));
-            let own = wrapper.call_method::<Table>("GetFontString", ()).is_ok();
-            if bt_name.is_some() || !own {
-                let named = (bt_name.clone(), Option::<String>::None);
-                match wrapper.call_method::<Table>("CreateFontString", named) {
-                    Ok(fs) => this.call(wrapper, "SetFontString", fs, dbg),
-                    Err(e) => this
-                        .report
-                        .warnings
-                        .push(format!("{dbg}: ButtonText CreateFontString: {e}")),
-                }
+            let named = (bt_name.clone(), Option::<String>::None);
+            match wrapper.call_method::<Table>("CreateFontString", named) {
+                Ok(fs) => this.call(wrapper, "SetFontString", fs, dbg),
+                Err(e) => this
+                    .report
+                    .warnings
+                    .push(format!("{dbg}: ButtonText CreateFontString: {e}")),
             }
             this.call(wrapper, "SetText", label, dbg);
             if let Ok(region) = wrapper.call_method::<Table>("GetFontString", ()) {
@@ -182,6 +189,11 @@ impl Loader<'_> {
         // 12340's Button loop (`0x96fed0`) walks the children once, after the `<Layers>` regions
         // (`0x4932c0`): each state texture and the label is made as it is met, and joins the region
         // list then (`0x4880e0` → `0x490640`), so `GetRegions` answers them in document order.
+        // Labelled: 12340 runs this loop once per template and once for the frame (`0x76985c`), and
+        // stores only a pass's last `<ButtonText>` as the label, after its loop; a second one in
+        // the same element stays in the list unowned. Here the merged children run as one pass:
+        // a later pass's `<Layers>` regions precede an earlier pass's state textures, and every
+        // repeated label replaces the one before it.
         const STATES: [(&str, &str); 4] = [
             ("NormalTexture", "SetNormalTexture"),
             ("PushedTexture", "SetPushedTexture"),

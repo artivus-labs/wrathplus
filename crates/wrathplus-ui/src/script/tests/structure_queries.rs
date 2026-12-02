@@ -153,3 +153,69 @@ fn the_structure_queries_report_the_structure() {
         "SQButtonIcon SQButtonH SQButtonText SQButtonN | FontString SQCheckC | "
     );
 }
+
+/// A Button that redeclares a template's state texture or label: 12340 makes a new region for
+/// each element (`0x815f40`, `0x815fa0`), appended as it is made, and the slot store destroys the
+/// one it replaces (`0x96f920`, label `0x96f7b0`, CheckButton `0x962559`). The old region leaves
+/// the list and its handle goes stale; the new one is at the tail.
+#[test]
+fn a_redeclared_button_region_replaces_the_templates_at_the_tail() {
+    let s = script();
+    let doc = crate::framexml::parse(
+        r#"<Ui><Button name="RDTemplate" virtual="true">
+              <NormalTexture name="$parentOldN" file="Interface\Old"/>
+              <ButtonText name="$parentOldText" text="old"/>
+              <PushedTexture name="$parentP"/></Button>
+            <Button name="RDButton" inherits="RDTemplate">
+              <NormalTexture name="$parentNewN" file="Interface\New"/>
+              <ButtonText name="$parentNewText" text="new"/></Button>
+            <Button name="RDAnonTemplate" virtual="true"><ButtonText/><NormalTexture/></Button>
+            <Button name="RDAnon" inherits="RDAnonTemplate"><ButtonText/></Button>
+            <CheckButton name="RDCheckTemplate" virtual="true">
+              <CheckedTexture name="$parentOldC"/><NormalTexture name="$parentN"/></CheckButton>
+            <CheckButton name="RDCheck" inherits="RDCheckTemplate" text="X">
+              <CheckedTexture name="$parentNewC"/></CheckButton>
+            <CheckButton name="RDPlain" inherits="RDCheckTemplate" text="X"/></Ui>"#,
+    )
+    .unwrap();
+    let report = crate::loader::load(&s, &doc, &|_| None);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let regions = |frame: &str| {
+        s.eval::<String>(&format!(
+            "local n = {{}} for _, v in ipairs({{ {frame}:GetRegions() }}) do \
+             n[#n + 1] = v:GetName() or v:GetObjectType() end return table.concat(n, ' ')"
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        regions("RDButton"),
+        "RDButtonP RDButtonNewN RDButtonNewText",
+        "the template's texture and label are gone; the new ones are at the tail"
+    );
+    assert_eq!(
+        s.eval::<String>(
+            "return RDButton:GetNormalTexture():GetName() .. ' ' .. \
+             RDButton:GetNormalTexture():GetTexture() .. ' ' .. \
+             RDButton:GetFontString():GetName() .. ' ' .. RDButton:GetText()"
+        )
+        .unwrap(),
+        "RDButtonNewN Interface\\New RDButtonNewText new"
+    );
+    // The destroyed regions' old globals are dead handles, as a freed region's are.
+    for old in ["RDButtonOldN", "RDButtonOldText"] {
+        assert!(
+            s.eval::<bool>(&format!("return not pcall({old}.GetName, {old})"))
+                .unwrap(),
+            "{old} must be stale"
+        );
+    }
+    assert_eq!(
+        regions("RDAnon"),
+        "Texture FontString",
+        "an unnamed label is replaced too, not reused in place"
+    );
+    // A CheckButton's checked texture is replaced the same way; one that redeclares nothing keeps
+    // the template's regions in document order, its `text=` label before the checked texture.
+    assert_eq!(regions("RDCheck"), "RDCheckN FontString RDCheckNewC");
+    assert_eq!(regions("RDPlain"), "RDPlainN FontString RDPlainOldC");
+}

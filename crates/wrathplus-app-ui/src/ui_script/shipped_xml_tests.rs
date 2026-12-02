@@ -39,6 +39,19 @@ fn the_whole_shipped_manifest_loads_without_errors() {
     assert!(failures.is_empty(), "manifest load errors: {failures:#?}");
     s.resolve();
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
+    // `TradeFrameTradeButton` redeclares `UIPanelButtonTemplate`'s `<ButtonText>`: the template's
+    // label is destroyed and the frame's joins the tail (`0x96f7b0`), so it is the last region
+    // and the only FontString.
+    assert_eq!(
+        s.eval::<String>(
+            "local b, n = TradeFrameTradeButton, 0 for _, v in ipairs({ b:GetRegions() }) do \
+             if v:IsObjectType('FontString') then n = n + 1 end end \
+             return tostring(select(b:GetNumRegions(), b:GetRegions()) == b:GetFontString()) \
+             .. ' ' .. n"
+        )
+        .unwrap(),
+        "true 1"
+    );
 }
 
 /// Loading the UI makes no sound: a dropdown's OnLoad runs `UIDropDownMenu_Initialize`, which calls
