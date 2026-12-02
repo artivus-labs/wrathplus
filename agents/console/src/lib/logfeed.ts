@@ -2,7 +2,9 @@
 // matching line exactly once. New lines are fetched forward from the last seen seq (`after`), the
 // earliest first, and drained page by page until the server says there are no more before the
 // cursor moves, so a burst bigger than a page (or a tab that slept) skips nothing. Polls never
-// overlap, and lines are kept unique by seq. A withdrawn file (`epoch` changed) or a restarted
+// overlap, and lines are kept unique by seq. Repeats come folded (one line with a count); a run
+// that grows between polls comes back as its new events marked `joins`, and is added to the line
+// already shown. A withdrawn file (`epoch` changed) or a restarted
 // server (a new `incarnation`: its seqs number the lines afresh) loads afresh.
 
 import type { LogEvent, LogKind, LogPage } from "./types";
@@ -17,6 +19,26 @@ export function logQuery(query: LogQuery): string {
   for (const k of ["before", "after", "limit"] as const) if (query[k] !== undefined) p.set(k, String(query[k]));
   return p.toString();
 }
+
+/** `newer` (newest first) above `older`: a `joins` line at the bottom of `newer` is added to the
+ *  top line of `older` (the same text), as one run. */
+export function stack(newer: LogEvent[], older: LogEvent[]): LogEvent[] {
+  const bottom = newer.at(-1);
+  const top = older[0];
+  if (!bottom?.joins || !top || top.kind !== bottom.kind || top.text !== bottom.text) {
+    return bottom?.joins ? [...newer.slice(0, -1), withoutJoins(bottom), ...older] : [...newer, ...older];
+  }
+  const run: LogEvent = { ...withoutJoins(bottom), count: (top.count ?? 1) + (bottom.count ?? 1), from: top.from ?? top.seq, first: top.first ?? top.at };
+  return [...newer.slice(0, -1), run, ...older.slice(1)];
+}
+
+function withoutJoins(l: LogEvent): LogEvent {
+  const { joins: _, ...rest } = l;
+  return rest;
+}
+
+/** The events a list of lines stands for. */
+export const eventCount = (lines: LogEvent[]) => lines.reduce((n, l) => n + (l.count ?? 1), 0);
 
 export type FetchPage = (query: LogQuery) => Promise<LogPage>;
 
@@ -104,15 +126,17 @@ export class LogFollower {
           this.#generation++;
           return void (await this.#reload());
         }
-        // Each page is newest first and older than the next one.
-        fresh = [...r.events.filter((l) => !seen.has(l.seq)), ...fresh];
+        // Each page is newest first and older than the next one. A first page that joins the shown
+        // top line keeps its mark until it meets it; a later page joins the page before.
+        const got = r.events.filter((l) => !seen.has(l.seq));
+        fresh = fresh.length ? stack(got, fresh) : got;
         for (const l of r.events) seen.add(l.seq);
         gap ||= r.gap;
         cursor = r.after;
         s = { ...s, matched: r.matched, kept: r.kept, since: r.since };
         if (!r.more) break;
       }
-      this.#set({ ...s, lines: [...fresh, ...s.lines], after: cursor, gap });
+      this.#set({ ...s, lines: stack(fresh, s.lines), after: cursor, gap });
     });
   }
 

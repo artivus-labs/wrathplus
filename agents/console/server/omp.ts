@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { rulesInNotes } from "../../mcp/src/rules.ts";
 import { Adapter, dayOf, emptyMetrics, type HarnessNotes, type LogEvent, type LogKind, type Metrics } from "./events.ts";
+import { effectivePaths, type OmpPaths } from "./paths.ts";
 import { JudgeSamples } from "./scores.ts";
 import { Tail } from "./tail.ts";
 
@@ -52,14 +53,8 @@ export class OmpAdapter extends Adapter {
   }
 
   /** The paths an OMP state folder holds: `launcher.log` (else the run script's `agent.log`). */
-  static pathsIn(state: string, over: { log?: string; usage?: string; notes?: string; judge?: string } = {}) {
-    const judge = over.judge ?? join(state, "home", "Agent", "judge");
-    return {
-      log: over.log ?? (existsSync(join(state, "launcher.log")) ? join(state, "launcher.log") : join(state, "agent.log")),
-      usage: over.usage ?? join(state, "usage.jsonl"),
-      notes: over.notes ?? join(state, "work", "notes"),
-      ...(existsSync(judge) ? { judge } : {}),
-    };
+  static pathsIn(state: string, over: { log?: string; usage?: string; notes?: string; judge?: string } = {}): OmpPaths {
+    return effectivePaths({ kind: "omp", paths: { state, ...over } }) as OmpPaths;
   }
 
   poll(): void {
@@ -163,11 +158,16 @@ export class OmpAdapter extends Adapter {
         : [],
       plan: read("plan.md", 8000),
       journal: read("journal.md", 8000),
+      goal: null,
       scores: [],
     };
   }
 
   model(): string | null {
     return this.#fromUsage.model ?? this.#fromLog.model;
+  }
+
+  override newestSample() {
+    return this.#judge?.samples.at(-1);
   }
 }

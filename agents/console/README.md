@@ -24,7 +24,14 @@ runs.
   it sees: the client's frames, through the server. *Overview* adds its recent activity; *Planner
   log* is the harness's log, newest first: searched (matches marked), filtered by kind (planner,
   thinking, tool calls, wake-ups, game events, deaths, levels, quests, turn ends, notes), paged
-  back with "Older lines", and kept current while open.
+  back with "Older lines", and kept current while open. A run of identical lines written one after
+  another (a game event repeated forty times) shows as one line with its count, in the log, the
+  activity and the feed alike. *Quests & plan* has the quest log (the client's `/quests`, else the
+  scorecard's newest sample: ids only) beside the planner's plan (the example harness's to-dos and
+  session goal, OMP's `notes/plan.md`). *Rules* lists every rule the planner set itself, grouped
+  by lineage (a rule and its revisions): its why, when it was first set, its revisions and keeps
+  (the last reasons, its drop-if), what it has cost since (or while it stood), and the line the
+  agent itself reads at each review; revised and dropped rules are struck through with why.
 - **Across agents** (beside the list): the newest planner lines, levels and quests from every
   agent, a death in the last half hour on top in red.
 - **Numbers per agent**: XP per hour, deaths and quests handed in this session; spend this
@@ -59,13 +66,26 @@ A value the harness has not measured shows as "–" and counts as nothing in the
     a release or debug build in the Manager's target folder
     (`cargo build --release -p wrathplus-manager`).
   - `GET /api/agents/:account/log?q=&kinds=&before=&after=&limit=`: a page of the harness's log,
-    newest first (`LogPage`). `before` pages back; `after` pages forward: the earliest matching
+    newest first (`LogPage`), each run of identical consecutive lines folded into one with
+    `count`, `from` (its oldest seq, the next `before` cursor) and `first`. `before` pages back; `after` pages forward: the earliest matching
     lines newer than it, up to `limit`, with `more` and the next `after` cursor, so a follower
-    drains every new line before moving on. `epoch` changes when lines already served were
+    drains every new line before moving on; a run that grew since the last poll comes back as its
+    new lines marked `joins`, to add to the line already shown. `epoch` changes when lines already served were
     withdrawn (a log file was replaced) and `incarnation` at each server start: either means load
     afresh.
   - `GET /api/agents/:account/metrics`, `GET /api/agents/:account/notes` (to-dos, rules, plan,
-    journal, score windows) and `GET /api/feed?limit=`.
+    journal, session goal, score windows) and `GET /api/feed?limit=`.
+  - `GET /api/agents/:account/rules` (`server/rules.ts`): every rule by lineage, with its keeps
+    and its cost from the scorecard's samples (agents/mcp's `costFromSamples` and `ruleLine`, as
+    the reflections use them): the example harness's `rules.json`, `-- rule:` lines in module
+    headers (the `scripts` folder beside the judge folder) and OMP's `notes/rules.md`, found by the
+    same path resolution the log adapters use (`server/paths.ts`: named paths win, then the harness's
+    defaults, e.g. `<state>/home/Agent/judge`). A revision carries two costs: from its lineage's
+    first set (`cost`, as the reflection counts it) and its own wording's span (`own`).
+  - `GET /api/agents/:account/quests` (`server/quests.ts`): the client's `GET /quests` when it
+    has the route (`{count, quests}` as `crates/wrathplus-agent/src/console.rs` answers it; its
+    `error` is passed on); a 404 is believed for five minutes, and meanwhile (or while the client does not
+    answer) the quests come from the scorecard's newest sample, ids and completion only.
   - Everything else is the built app, with its routes falling back to `index.html`.
 - `server/` reads the harness logs (`server/harness.ts` hooks into `dashboard.ts`): one adapter per
   harness kind turns its files into one event shape (`{agent, at, kind, text}`) and one metrics
@@ -103,4 +123,4 @@ Agents are config-first: `agent.json` beside each agent's secrets, `console/atta
 attached clients and `runs/<run>.json` for eval runs, all under the state home (DESIGN.md 4.3).
 
 Next, each its own PR: Start/Stop and run editing, the read-only control-port routes and maps,
-the Quests & plan and Rules tabs (on `/notes`), then scores.
+then scores.

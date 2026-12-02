@@ -2,7 +2,7 @@ import { A } from "@solidjs/router";
 import { createEffect, createSignal, For, type JSX, on, onCleanup, Show } from "solid-js";
 import { api } from "../lib/api";
 import { ago, clock, KIND, LOG_KINDS, MONO } from "../lib/format";
-import { type FollowState, LogFollower } from "../lib/logfeed";
+import { eventCount, type FollowState, LogFollower } from "../lib/logfeed";
 import type { AgentSummary, LogEvent, LogKind } from "../lib/types";
 import { Icon } from "./Icon";
 
@@ -23,6 +23,15 @@ export function marked(text: string, needle: string): JSX.Element {
   return <>{parts}</>;
 }
 
+/** A folded run's count: "×47", with when it began. */
+export function Repeats(p: { l: LogEvent }) {
+  return (
+    <Show when={(p.l.count ?? 1) > 1}>
+      <span class="repeats num" title={`${p.l.count} times in a row${p.l.first ? `, from ${new Date(p.l.first).toLocaleString()}` : ""}`}>×{p.l.count}</span>
+    </Show>
+  );
+}
+
 /** Recent activity: the newest few lines, without thinking, turn ends or notes. */
 export function Timeline(p: { id: string; now: number; onAll: () => void }) {
   const KINDS: LogKind[] = ["planner", "tool", "wake", "death", "level", "quest"];
@@ -41,7 +50,7 @@ export function Timeline(p: { id: string; now: number; onAll: () => void }) {
               <span class="tl-icon"><Icon name={KIND[l.kind].icon} size={13} /></span>
               <div class="tl-body">
                 <span class="tl-meta"><b>{KIND[l.kind].label}</b><time title={l.at}>{ago(l.at, p.now)}</time></span>
-                <p>{l.text}</p>
+                <p>{l.text}<Repeats l={l} /></p>
               </div>
             </li>
           )}</For>
@@ -117,7 +126,7 @@ export function PlannerLog(p: { id: string }) {
         <span class="spacer" />
         <Show when={meta()}>{(m) => (
           <span class="dim small log-count" title={m().since ? `The server keeps ${m().kept} lines, from ${new Date(m().since!).toLocaleString()}; older ones are in the files` : ""}>
-            {lines().length} of {m().matched}{m().session ? ` · session ${m().session!.slice(0, 8)}` : ""}
+            {eventCount(lines())} of {m().matched}{m().session ? ` · session ${m().session!.slice(0, 8)}` : ""}
           </span>
         )}</Show>
       </div>
@@ -131,7 +140,7 @@ export function PlannerLog(p: { id: string }) {
               <li class={`log-row tl-${KIND[l.kind].tone}`}>
                 <time class="num" title={l.at}>{clock(l.at)}</time>
                 <span class="log-kind"><Icon name={KIND[l.kind].icon} size={13} />{KIND[l.kind].label}</span>
-                <p classList={{ mono: MONO.includes(l.kind) }}>{marked(l.text, q())}</p>
+                <p classList={{ mono: MONO.includes(l.kind) }}>{marked(l.text, q())}<Repeats l={l} /></p>
               </li>
             )}
           </For>
@@ -167,7 +176,7 @@ export function Feed(p: { agents: AgentSummary[]; now: number; onHover: (id: str
           <For each={lines()!}>{(l) => (
             <li class={`tl-${KIND[l.kind].tone}`} classList={{ alert: l.kind === "death" }} onMouseEnter={() => p.onHover(l.agent)} onMouseLeave={() => p.onHover(null)}>
               <span class="tl-icon"><Icon name={KIND[l.kind].icon} size={12} /></span>
-              <A href={`/agents/${encodeURIComponent(l.agent)}?tab=log`} class="what"><span class="who">{who(l.agent)}</span>{what(l)}</A>
+              <A href={`/agents/${encodeURIComponent(l.agent)}?tab=log`} class="what"><span class="who">{who(l.agent)}</span>{what(l)}<Repeats l={l} /></A>
               <time title={l.at}>{ago(l.at, p.now).replace(" ago", "")}</time>
             </li>
           )}</For>

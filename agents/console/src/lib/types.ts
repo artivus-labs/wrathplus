@@ -30,8 +30,14 @@ export type SpendPeriod = keyof Spend;
 export interface Session { xpPerHour: number | null; deaths: number | null; quests: number | null; spend: Spend; turns: number | null }
 
 export type LogKind = "planner" | "thinking" | "tool" | "wake" | "event" | "turn" | "death" | "level" | "quest" | "note";
-/** One line of a harness's log, normalised (`GET /api/agents/:id/log`, `GET /api/feed`). */
-export interface LogEvent { agent: string; seq: number; at: string; kind: LogKind; text: string }
+/** One line of a harness's log, normalised (`GET /api/agents/:id/log`, `GET /api/feed`). A run of
+ *  identical events written one after another comes as one line with the newest one's seq and time,
+ *  `count` events in all from seq `from` (time `first`); `joins` marks a forward page's oldest line
+ *  as more of the run the reader already shows as its newest. */
+export interface LogEvent {
+  agent: string; seq: number; at: string; kind: LogKind; text: string;
+  count?: number; from?: number; first?: string; joins?: boolean;
+}
 export interface LogPage {
   harness: "example" | "omp" | null;
   /** The server's incarnation (new at each start): seqs and cursors belong to it. */
@@ -95,3 +101,43 @@ export interface Effective extends HarnessSettings {
 
 export interface AgentInput { name: string; port?: number; harness: HarnessSettings }
 export interface AttachInput { name: string; url: string; tokenFile: string; logs: LogSource | null }
+
+/** The harness's notes (`GET /api/agents/:id/notes`): to-dos (example), plan and journal (OMP),
+ *  the session's goal (example). */
+export interface HarnessNotes {
+  harness: "example" | "omp" | null;
+  todos: { text: string; status: string }[];
+  plan: string | null;
+  journal: string | null;
+  goal: { at: string; text: string } | null;
+}
+
+/** What playing under a rule cost (agents/mcp's rules.ts `Cost`). */
+export interface RuleCost { hours: number; xp: number; quests: number; deaths: number; places?: number }
+
+/** One rule (`GET /api/agents/:id/rules`, agents/console/server/rules.ts). */
+export interface RuleView {
+  id: string | null; rule: string; why: string | null; applies: string | null; where: string | null;
+  state: "active" | "revised" | "dropped";
+  set: string | null; setAt: number | null; recordedOnly: boolean;
+  firstSet: string | null; revisions: number;
+  ended: { at: string; why: string } | null; revisedBy: string | null;
+  keeps: { count: number; last: { at: string | null; because: string; dropIf: string | null }[]; dropIf: string | null };
+  /** From the lineage's first set for a revision (as the reflection counts), else from its set. */
+  cost: RuleCost | null;
+  /** A revision's own wording alone: from its set to its end. */
+  own: RuleCost | null;
+  /** The reflection's own line for the rule, as the agent reads it. */
+  line: string;
+}
+export interface RuleGroup { root: string; active: boolean; rules: RuleView[] }
+export interface RulesAnswer { harness: "example" | "omp" | null; sources: string[]; measured: boolean; groups: RuleGroup[] }
+
+/** The quest log (`GET /api/agents/:id/quests`): the client's `/quests`, else the scorecard's newest
+ *  sample (ids and completion only). */
+export interface Quest {
+  id: number | null; title: string | null; level: number | null; tag: string | null; daily: boolean; header: string | null;
+  complete: boolean; failed: boolean; objectives: { text: string; done: boolean }[];
+}
+/** `error`: what the client said instead of its quest log (a Lua error, the UI loading). */
+export interface QuestLog { source: "client" | "scorecard" | null; at: string | null; count: number | null; quests: Quest[]; error: string | null }

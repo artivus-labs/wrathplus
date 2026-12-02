@@ -3,6 +3,7 @@
 // that tails its files and keeps only the newest events, so memory stays bounded however long the
 // logs grow.
 
+import type { Sample } from "../../mcp/src/scorecard.ts";
 import type { LogSource } from "./log-source.ts";
 
 export const KINDS = ["planner", "thinking", "tool", "wake", "event", "turn", "death", "level", "quest", "note"] as const;
@@ -16,6 +17,21 @@ export interface LogEvent {
   at: string;
   kind: LogKind;
   text: string;
+}
+
+/** A page's line: an event, or a run of identical events written one after another (the same kind
+ *  and text, nothing between them in the log) folded into one, carrying the newest one's seq and
+ *  time. A run never mixes matching and non-matching events: what a filter matches is the kind and
+ *  the text. */
+export interface LogLine extends LogEvent {
+  /** How many events the line stands for, when more than one. */
+  count?: number;
+  /** The oldest event's seq and time, when more than one. */
+  from?: number;
+  first?: string;
+  /** A forward page's oldest line continues the run the reader already has as its newest line
+   *  (the event just before it, at or below the asked `after`, is the same): add the two. */
+  joins?: boolean;
 }
 
 /** Spend in USD as the harness records it: its current session; "lifetime", every call recorded
@@ -45,6 +61,8 @@ export interface HarnessNotes {
   rules: { id: string; rule: string; why: string; at: string | null; dropped: boolean }[];
   plan: string | null;
   journal: string | null;
+  /** The goal the harness gave its current session (example: the session log's goal record). */
+  goal: { at: string; text: string } | null;
   scores: Record<string, unknown>[];
 }
 
@@ -130,12 +148,16 @@ export abstract class Adapter {
   abstract notes(): HarnessNotes;
   /** The model the harness says it runs, when its log says. */
   abstract model(): string | null;
+  /** The scorecard's newest sample, when the agent has a judge folder. */
+  newestSample(): Sample | undefined {
+    return undefined;
+  }
 }
 
 export interface PageQuery { q?: string; kinds?: LogKind[]; before?: number; after?: number; limit?: number }
 export interface Page {
-  /** Newest first. */
-  events: LogEvent[];
+  /** Newest first, repeats folded (`LogLine`). */
+  events: LogLine[];
   /** The cursor for the next older page, or null at the oldest kept event. */
   before: number | null;
   /** The cursor to ask `after` next time. With `after`, the page holds the EARLIEST matching events
@@ -150,7 +172,7 @@ export interface Page {
   epoch: number;
   /** Lines between the asked `after` and the oldest kept event were dropped to bound memory. */
   gap: boolean;
-  /** How many kept events match, and how many are kept; the oldest kept event's time. */
+  /** How many kept events match (each repeat counted), and how many are kept; the oldest kept event's time. */
   matched: number;
   kept: number;
   since: string | null;
@@ -162,12 +184,25 @@ export const parseKinds = (s: string | null): LogKind[] | undefined => {
   return set;
 };
 
+/** Two events a reader would see as one repeated line: the same kind and text. */
+export const same = (a: LogEvent, b: LogEvent) => a.kind === b.kind && a.text === b.text;
+
+/** The events `from..to` (indices, inclusive, oldest first) as one line. */
+function line(events: readonly LogEvent[], from: number, to: number): LogLine {
+  const newest = events[to]!;
+  if (from === to) return newest;
+  return { ...newest, count: to - from + 1, from: events[from]!.seq, first: events[from]!.at };
+}
+
 /**
- * One page of an agent's events matching `q` (case-insensitive) and `kinds`, newest first:
+ * One page of an agent's events matching `q` (case-insensitive) and `kinds`, newest first, each
+ * run of identical events written one after another folded into one line (`LogLine`); `limit`
+ * counts lines:
  * - by default the newest `limit`;
- * - with `before`, the newest older than it (paging back);
+ * - with `before`, the newest older than it (paging back: a line's cursor is its oldest event);
  * - with `after`, the EARLIEST newer than it (paging forward: `more` says whether to ask again
- *   from `after`, so nothing between two polls is ever skipped).
+ *   from `after`, so nothing between two polls is ever skipped; a run that grew since the last
+ *   poll comes back as its new events, marked `joins`).
  */
 export function page(events: readonly LogEvent[], query: PageQuery, state: { epoch?: number; trimmed?: number } = {}): Page {
   const needle = query.q?.trim().toLowerCase() ?? "";
@@ -180,36 +215,53 @@ export function page(events: readonly LogEvent[], query: PageQuery, state: { epo
   const base = { latest, epoch: state.epoch ?? 0, matched, kept: events.length, since: events[0]?.at ?? null };
   if (query.after !== undefined) {
     const after = query.after;
-    const out: LogEvent[] = [];
+    const out: LogLine[] = [];
     let more = false;
-    for (const e of events) {
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i]!;
       if (e.seq <= after || !match(e)) continue;
-      if (out.length < limit) out.push(e);
-      else { more = true; break; }
+      if (out.length === limit) { more = true; break; }
+      let end = i;
+      while (end + 1 < events.length && same(events[end + 1]!, e)) end++;
+      const l = line(events, i, end);
+      // The reader's newest line ended at the event just before: this run continues it.
+      if (out.length === 0 && i > 0 && same(events[i - 1]!, e) && events[i - 1]!.seq <= after) out.push({ ...l, joins: true });
+      else out.push(l);
+      i = end;
     }
     return { ...base, events: out.reverse(), before: null, after: more ? out[0]!.seq : Math.max(after, latest), more, gap: after < (state.trimmed ?? 0) };
   }
-  const out: LogEvent[] = [];
+  const out: LogLine[] = [];
   let older = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]!;
     if (!match(e) || (query.before !== undefined && e.seq >= query.before)) continue;
-    if (out.length < limit) out.push(e);
-    else { older = true; break; }
+    if (out.length === limit) { older = true; break; }
+    let start = i;
+    while (start > 0 && same(events[start - 1]!, e)) start--;
+    out.push(line(events, start, i));
+    i = start;
   }
-  return { ...base, events: out, before: older ? out.at(-1)!.seq : null, after: latest, more: false, gap: false };
+  const oldest = out.at(-1);
+  return { ...base, events: out, before: older ? (oldest!.from ?? oldest!.seq) : null, after: latest, more: false, gap: false };
 }
 
 /** A notable event for the feed across agents: what the planner said, deaths, levels, quests. */
 export const notable = (e: LogEvent) => e.kind === "planner" || e.kind === "death" || e.kind === "level" || e.kind === "quest";
 
-/** The newest notable events across agents; deaths in the last half hour first. */
-export function feed(all: (readonly LogEvent[])[], limit = 30, now = Date.now()): LogEvent[] {
-  const picked: LogEvent[] = [];
+/** The newest notable events across agents, repeats folded as in `page`; deaths in the last half
+ *  hour first. */
+export function feed(all: (readonly LogEvent[])[], limit = 30, now = Date.now()): LogLine[] {
+  const picked: LogLine[] = [];
   for (const events of all) {
     let n = 0;
     for (let i = events.length - 1; i >= 0 && n < limit; i--) {
-      if (notable(events[i]!)) { picked.push(events[i]!); n++; }
+      if (!notable(events[i]!)) continue;
+      let start = i;
+      while (start > 0 && same(events[start - 1]!, events[i]!)) start--;
+      picked.push(line(events, start, i));
+      n++;
+      i = start;
     }
   }
   const recentDeath = (e: LogEvent) => e.kind === "death" && now - Date.parse(e.at) < 30 * 60_000;
