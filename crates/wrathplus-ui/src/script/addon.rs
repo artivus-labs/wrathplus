@@ -633,7 +633,9 @@ fn run_files(lua: &Lua, name: &str, read: &Reader, files: &[String], toc: &mut S
                 &bytes,
                 &crate::script::addon_chunk_name(name, file),
             ) {
-                log_error(lua, &format!("{name}/{file}: {e}"));
+                let msg = format!("LoadAddOn: {name}/{file}: {e}");
+                super::stdlib::record_load_raise(lua, &msg, &e);
+                lua.app_data_mut::<Model>().expect("model").errors.push(msg);
             }
             continue;
         }
