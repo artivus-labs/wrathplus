@@ -189,6 +189,12 @@ pub fn logs_dir() -> Option<PathBuf> {
     home().map(|h| h.join("Logs"))
 }
 
+/// `wrathplus-config/cache/maps/`: the world map art `wrathplus maps export` makes from the install
+/// for the agent console (`wrathplus_formats::world_map_area::art`): never shipped or shared.
+pub fn map_cache_dir() -> Option<PathBuf> {
+    home().map(|h| h.join("cache").join("maps"))
+}
+
 /// `wrathplus-config/shots.txt`: the framing instrument's camera poses (`/shot`, dev builds).
 pub fn shots_path() -> Option<PathBuf> {
     home().map(|h| h.join("shots.txt"))

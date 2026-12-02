@@ -136,7 +136,8 @@ Each flag skips only its own pre-world step; with none, the login screen shows.
 --fill-only puts the account and password in the login boxes and waits for the Login press.
 --agent-port opens the agent control port on 127.0.0.1 (token in WOW_AGENT_TOKEN).
 --agent-contract turns off the port's assists that know more than the client (wrathbench).
-The password is never an argument: name an environment variable or pipe it on stdin.";
+The password is never an argument: name an environment variable or pipe it on stdin.
+wrathplus maps export [--out <dir>] exports the world map art into a local cache and exits.";
 
 /// Fold `args` (without the program name) and the environment into a plan. `env` reads a
 /// variable; `stdin_line` reads one line of standard input, asked only for `--password-stdin`.

@@ -59,6 +59,7 @@ pub use wrathplus_app_world::experience_ao;
 pub use wrathplus_app_world::fishing_line;
 pub use wrathplus_app_world::footprints;
 mod game_plugins;
+mod maps;
 pub use wrathplus_app_core::glue_strings;
 pub use wrathplus_app_core::launch_plan;
 pub use wrathplus_app_core::local_state;
@@ -262,7 +263,12 @@ type Extension<'a> = Box<dyn FnOnce(&mut App) + 'a>;
 
 /// The one body behind [`run`] and [`run_with`], not generic, so a launcher compiles none of it.
 fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
-    // First: `run_mode`'s pre-plugin answers below read the capture harness through it.
+    // `wrathplus maps …` is a tool on the install, not a launch: it runs and exits (`maps`).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("maps") {
+        return maps::run(build, &args[1..]);
+    }
+    // First:`run_mode`'s pre-plugin answers below read the capture harness through it.
     dev::install_run_mode_seam();
     // The command line, before anything reads the plan; a refused one prints why and exits.
     if let Err(why) = launch_plan::install_from_process() {
