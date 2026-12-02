@@ -186,3 +186,167 @@ fn the_spirit_healer_out_of_sight_from_the_corpse_is_run_back_to() {
         calls(&script)
     );
 }
+
+/// Moves arrive at once: the ghost stands where it was sent, the walk over.
+const ARRIVE: &str = "AgentMoveTo = function(x, y) \
+     calls[#calls + 1] = string.format('move %d,%d', x, y) me = { x = x, y = y, z = 0 } walking = false end";
+
+/// The moves made, as `(x, y)`.
+fn moves(script: &UiScript) -> Vec<(f64, f64)> {
+    calls(script)
+        .split(' ')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[0] == "move")
+        .map(|w| {
+            let (x, y) = w[1].split_once(',').unwrap();
+            (x.parse().unwrap(), y.parse().unwrap())
+        })
+        .collect()
+}
+
+fn from_corpse((x, y): (f64, f64)) -> f64 {
+    (x - 100.0).hypot(y)
+}
+
+#[test]
+fn a_tuning_past_reach_stands_up_within_reach_and_stays_put() {
+    // The playtest (Fizzwick, 2026-12-02): `clear` 120 put the spot 120 yards out, past reach, so
+    // each tick picked it again and the ghost ran between it and the corpse for 45 minutes.
+    let mut script = revive("past-reach");
+    script
+        .run(&format!(
+            "dead, ghost = false, true {ARRIVE} me = {{ x = 99, y = 0, z = 0 }} \
+             Revive.reach, Revive.clear, Revive.safe, Revive.spirit_after = 38, 120, 90, 600 \
+             hostiles = {{ \
+               {{ name = 'Skeletal Mage', reaction = 'hostile', x = 110, y = 0, kind = 'unit' }}, \
+               {{ name = 'Skeletal Warrior', reaction = 'hostile', x = 100, y = 15, kind = 'unit' }} }}"
+        ))
+        .unwrap();
+    ticks(&mut script, 40);
+    let moves = moves(&script);
+    assert_eq!(moves.len(), 1, "one spot, kept: {}", calls(&script));
+    assert!(from_corpse(moves[0]) <= 36.0, "{moves:?}");
+    // Away from both: west and south of the corpse.
+    assert!(moves[0].0 < 100.0 && moves[0].1 < 0.0, "{moves:?}");
+    let state = state(&script);
+    assert!(
+        state.starts_with("ghost at the corpse, waiting for Skeletal Mage to move off")
+            && state.contains("reach 38 read as 36")
+            && state.contains("clear 120 read as 45")
+            && state.contains("safe 90 read as 45"),
+        "{state}"
+    );
+}
+
+#[test]
+fn hostiles_on_one_side_send_the_ghost_to_the_other_within_reach() {
+    let mut script = revive("other-side");
+    script
+        .run(&format!(
+            "dead, ghost = false, true {ARRIVE} me = {{ x = 99, y = 0, z = 0 }} \
+             hostiles = {{ \
+               {{ name = 'Mangy Wolf', reaction = 'hostile', x = 108, y = 6, kind = 'unit' }}, \
+               {{ name = 'Mangy Wolf', reaction = 'hostile', x = 108, y = -6, kind = 'unit' }} }}"
+        ))
+        .unwrap();
+    ticks(&mut script, 3);
+    let moves = moves(&script);
+    assert_eq!(moves.len(), 1, "{}", calls(&script));
+    assert!(
+        moves[0].0 < 75.0 && moves[0].1.abs() < 1.0 && from_corpse(moves[0]) <= 32.0,
+        "{moves:?}"
+    );
+    assert!(calls(&script).ends_with("reclaim"), "{}", calls(&script));
+}
+
+#[test]
+fn a_healer_never_seen_in_this_client_is_found_at_the_graveyards_near_the_corpse() {
+    // The client restarted mid-run: the healer seen at release is forgotten. The graveyards come
+    // from the client's WorldSafeLocs; the nearest has no healer, the next one has.
+    let mut script = revive("restart");
+    script
+        .run(
+            "dead, ghost = false, true healer = nil \
+             spirit = { guid = '0xF1300018BB000001', name = 'Spirit Healer', x = -300, y = 0, z = 0 } \
+             AgentFindNpc = function() if math.abs(me.x - spirit.x) < 60 then return spirit end end \
+             AgentGraveyards = function(x, y, n) \
+               calls[#calls + 1] = string.format('graveyards near %d,%d', x, y) \
+               return { { name = 'Raven Hill', x = -150, y = 0, z = 0 }, \
+                        { name = 'Darkshire', x = -300, y = 0, z = 0 } } end \
+             me = { x = 99, y = 0, z = 0 } Revive.spirit_after = 2",
+        )
+        .unwrap();
+    wolf_at(&script, 101);
+    ticks(&mut script, 5);
+    assert_eq!(
+        calls(&script),
+        "move 70,0 graveyards near 100,0 move -150,0"
+    );
+    assert_eq!(
+        state(&script),
+        "ghost, running to the graveyard Raven Hill for its spirit healer (the corpse stayed unsafe)"
+    );
+    // At Raven Hill, no healer in sight: on to Darkshire, and there, ask it.
+    script
+        .run("me = { x = -148, y = 0, z = 0 } walking = false")
+        .unwrap();
+    ticks(&mut script, 1);
+    assert!(
+        calls(&script).ends_with("move -300,0"),
+        "{}",
+        calls(&script)
+    );
+    script
+        .run("me = { x = -290, y = 0, z = 0 } walking = false")
+        .unwrap();
+    ticks(&mut script, 1);
+    assert!(
+        calls(&script).ends_with("interact 0xF1300018BB000001"),
+        "{}",
+        calls(&script)
+    );
+    script.fire_event("CONFIRM_XP_LOSS", vec![]);
+    assert!(
+        calls(&script).ends_with("accept xp loss"),
+        "{}",
+        calls(&script)
+    );
+}
+
+#[test]
+fn a_ghost_kept_from_its_corpse_says_so_once_per_interval() {
+    let mut script = revive("stuck");
+    script
+        .run(
+            "dead, ghost = false, true me = { x = 99, y = 0, z = 0 } \
+             Revive.stuck_every, Revive.spirit_after = 2.9, 600 \
+             AgentSignal = function(name, minutes, state, about, known) \
+               calls[#calls + 1] = string.format('signal %s %d [%s] [%s] %s', name, minutes, state, about, tostring(known)) end",
+        )
+        .unwrap();
+    wolf_at(&script, 101);
+    let signals = |script: &UiScript| -> Vec<String> {
+        script
+            .eval::<String>("local out = {} for _, c in ipairs(calls) do if c:find('^signal') then out[#out + 1] = c end end return table.concat(out, '|')")
+            .unwrap()
+            .split('|')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    ticks(&mut script, 5);
+    assert!(signals(&script).is_empty(), "{:?}", signals(&script));
+    ticks(&mut script, 1);
+    assert_eq!(
+        signals(&script),
+        [
+            "signal GHOST_STUCK 0 [ghost at the corpse, waiting for Mangy Wolf to move off] \
+          [Mangy Wolf 1 yd from the corpse] false"
+        ]
+    );
+    ticks(&mut script, 4);
+    assert_eq!(signals(&script).len(), 1, "{:?}", signals(&script));
+    ticks(&mut script, 1);
+    assert_eq!(signals(&script).len(), 2, "{:?}", signals(&script));
+}

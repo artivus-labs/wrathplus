@@ -34,6 +34,8 @@ export const WAKE_EVENTS = [
   "AGENT_GOAL_BLOCKED",
   "AGENT_GOAL_DONE",
   "AGENT_HOLD_EXPIRED",
+  // Revive's: a ghost kept from its corpse, every few minutes.
+  "AGENT_GHOST_STUCK",
   // What the character passes (wp.notice): notable, but batched (notice.ts), never one wake each.
   "AGENT_NOTICED",
   // Counted for the check-ins' evidence, never waking the planner by themselves:
@@ -55,7 +57,14 @@ const URGENT = new Set([
   "TRADE_SHOW",
   "DUEL_REQUESTED",
 ]);
-const NOTABLE = new Set(["PLAYER_LEVEL_UP", "AGENT_GOAL_BLOCKED", "AGENT_GOAL_DONE", "AGENT_HOLD_EXPIRED", "AGENT_NOTICED"]);
+const NOTABLE = new Set([
+  "PLAYER_LEVEL_UP",
+  "AGENT_GOAL_BLOCKED",
+  "AGENT_GOAL_DONE",
+  "AGENT_HOLD_EXPIRED",
+  "AGENT_NOTICED",
+  "AGENT_GHOST_STUCK",
+]);
 const NEARBY = new Set(["CHAT_MSG_SAY", "CHAT_MSG_YELL", "CHAT_MSG_EMOTE", "CHAT_MSG_TEXT_EMOTE"]);
 
 const str = (v: unknown): string => (v === undefined || v === null ? "" : String(v));
@@ -119,6 +128,8 @@ export function describe(e: GameEvent): string {
       return `Your hold "${str(a[0])}" ran out after ${str(a[1])} s: hold again or Goals.release().`;
     case "AGENT_NOTICED":
       return `Noticed ${str(a[0])} ${str(a[1])}${a[3] === null || a[3] === undefined ? "" : ` ${Math.round(Number(a[3]))} yd`}${a[6] ? ` (${str(a[6])})` : ""}.`;
+    case "AGENT_GHOST_STUCK":
+      return `Still a ghost after ${str(a[0])} min: ${clip(str(a[1]), 300)}. Hostiles: ${clip(str(a[2]), 200)}. Spirit healer ${a[3] ? "seen" : "not seen in this client"}. Revive tunings: reach, clear, safe, spirit_after.`;
     case "AGENT_ACTION_FAILED":
       return `Goal action ${str(a[1])} (goal ${str(a[0])}) failed: ${clip(str(a[2]), 200)}`;
     case "AGENT_COMBAT_DONE":
