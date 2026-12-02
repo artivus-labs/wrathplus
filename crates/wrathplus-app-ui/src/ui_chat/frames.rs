@@ -38,7 +38,31 @@ pub(crate) fn route(
     }) {
         windows.logs.record(kind.is_combat_log(), &line);
     }
+    notice_request(script, event);
     script.fire_event(event_name(kind), event.script_args());
+}
+
+/// The dialog a channel notice raises before its line (`0x50e120`; stock `UIParent.lua:530-543`):
+/// WRONG_PASSWORD fires `CHANNEL_PASSWORD_REQUEST` (`0x50e3aa`) and INVITE
+/// `CHANNEL_INVITE_REQUEST` with the inviter (`0x50e7fb`), each naming the channel as the wire does.
+fn notice_request(script: &mut wrathplus_ui::script::UiScript, event: &ChatEvent) {
+    use wrathplus_protocol::types::channel_notice as n;
+    use wrathplus_ui::script::ScriptValue::Str;
+    let wire = if event.channel_base.is_empty() {
+        &event.channel
+    } else {
+        &event.channel_base
+    };
+    match event.notice_byte() {
+        Some(n::WRONG_PASSWORD) => {
+            script.fire_event("CHANNEL_PASSWORD_REQUEST", vec![Str(wire.clone())]);
+        }
+        Some(n::INVITE) => script.fire_event(
+            "CHANNEL_INVITE_REQUEST",
+            vec![Str(wire.clone()), Str(event.sender.clone())],
+        ),
+        _ => {}
+    }
 }
 
 /// The 3.3.5 `ChatFrame_MessageEventHandler`'s composition, for the log line; `None` for a notice

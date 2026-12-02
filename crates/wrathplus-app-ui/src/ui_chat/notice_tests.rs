@@ -220,6 +220,15 @@ fn owner_change_and_kick_notices_print() {
 fn an_invite_to_a_channel_we_are_not_in_still_prints() {
     let _data = wrathplus_formats::wow_data_or_skip!();
     let mut f = Feed::new();
+    // The popups' events, each before its line (`0x50e7fb`, `0x50e3aa`), with the wire name.
+    f.script()
+        .run(
+            "ASKED = {} local p = CreateFrame('Frame') \
+             p:RegisterEvent('CHANNEL_INVITE_REQUEST') p:RegisterEvent('CHANNEL_PASSWORD_REQUEST') \
+             p:SetScript('OnEvent', function(_, e, a, b) \
+             ASKED[#ASKED + 1] = strjoin('|', e, a, tostring(b), LastAdded or '') end)",
+        )
+        .unwrap();
     f.name(ANN, "Ann");
     let before = f.lines();
     f.push(n::INVITE, "Otherchan", ChannelNoticeTail::Actor(ANN));
@@ -233,6 +242,16 @@ fn an_invite_to_a_channel_we_are_not_in_still_prints() {
     assert_eq!(
         f.last_added(),
         "Ann has invited you to join the channel 'Otherchan'."
+    );
+    f.push(n::WRONG_PASSWORD, "Mychan", ChannelNoticeTail::Empty);
+    f.drain();
+    f.drain();
+    assert_eq!(
+        f.script()
+            .eval::<String>("return table.concat(ASKED, ';')")
+            .unwrap(),
+        "CHANNEL_INVITE_REQUEST|Otherchan|Ann|;CHANNEL_PASSWORD_REQUEST|Mychan|nil|\
+         Ann has invited you to join the channel 'Otherchan'."
     );
 }
 
