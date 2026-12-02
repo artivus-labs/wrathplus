@@ -97,6 +97,12 @@ fn every_shape_c_colour_position_takes_nil_as_zero_and_never_raises() {
             .unwrap(),
         ("".to_string(), "".to_string())
     );
+    // An empty path fails the load and changes no flags (`0x48d67e`).
+    s.run(r#"FS:SetFont("Fonts\FRIZQT__.TTF", 12, "OUTLINE") FS:SetFont("", 12)"#)
+        .unwrap();
+    assert!(s
+        .eval::<bool>("return select(3, FS:GetFont()) == 'OUTLINE'")
+        .unwrap());
     // Other type-gated optionals: `HighlightText` (`0x976080`), `Click` (`0x978295`) and the
     // animation names (`0x49e387`, `0x4a7e5c`).
     s.run(

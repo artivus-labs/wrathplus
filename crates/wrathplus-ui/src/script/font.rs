@@ -257,11 +257,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 edit(lua, &this, |fo| {
                     if ok {
                         fo.font = Some(path);
+                        // Flags that fail `lua_isstring` are none (`0x4a3ab9`); the Lua spelling
+                        // (`OUTLINE`, `THICKOUTLINE`), not the XML attribute's (`NORMAL`, `THICK`).
+                        fo.outline = flags.map_or_else(Outline::default, |f| Outline::flags(&f));
                     }
                     fo.height = Some(height);
-                    // Flags that fail `lua_isstring` are none (`0x4a3ab9`); the Lua spelling
-                    // (`OUTLINE`, `THICKOUTLINE`), not the XML attribute's (`NORMAL`, `THICK`).
-                    fo.outline = flags.map_or_else(Outline::default, |f| Outline::flags(&f));
                 })?;
                 Ok(if ok { Value::Number(1.0) } else { Value::Nil })
             },

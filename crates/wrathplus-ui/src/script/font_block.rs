@@ -153,15 +153,15 @@ pub(super) fn install(
                 if ok {
                     d.font_path = Some(path);
                     d.font_explicit.face = true;
+                    // Flags that fail `lua_isstring` are none (`0x48d686`, `0x4a3ab9`), so a load
+                    // without them drops the outline; a failed one keeps it (`0x48d681`). The Lua
+                    // spelling, a case-insensitive substring scan: `THICKOUTLINE` sets both.
+                    d.outline = optional_string(lua, &flags)
+                        .map_or_else(Outline::default, |f| Outline::flags(&f));
+                    d.font_explicit.outline = true;
                 }
                 d.font_height = Some(height);
                 d.font_explicit.height = true;
-                // Flags that fail `lua_isstring` are none (`0x48d686`, `0x4a3ab9`), so a call
-                // without them drops the outline. The Lua spelling (`OUTLINE`, `THICKOUTLINE`), a
-                // case-insensitive substring scan, so `THICKOUTLINE` sets both.
-                d.outline = optional_string(lua, &flags)
-                    .map_or_else(Outline::default, |f| Outline::flags(&f));
-                d.font_explicit.outline = true;
                 let after = (d.font_path.clone(), d.font_height, d.outline);
                 model.touch_measure(rh);
                 drop(model);
