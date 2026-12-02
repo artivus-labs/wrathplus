@@ -7,6 +7,8 @@ use super::Model;
 use mlua::{Function, Lua, MultiValue, ObjectLike, Table, Value};
 #[path = "animation/lifecycle.rs"]
 mod lifecycle;
+#[path = "animation/path.rs"]
+mod path;
 pub(crate) mod transforms;
 const GROUPS: &str = "__wrathplus_animation_groups";
 /// Registry key of the per-kind metatables, each built on its kind's first object.
@@ -96,10 +98,17 @@ fn kind_meta(lua: &Lua, kind: &'static str) -> mlua::Result<Table> {
     }
     let m = lua.create_table()?;
     base_methods(lua, &m)?;
-    if kind == "AnimationGroup" {
-        group_methods(lua, &m)?;
-    } else {
-        animation_methods(lua, &m, kind)?;
+    match kind {
+        // The base four and its own five (`0x4a4da0`), no scripts and no playback.
+        "ControlPoint" => path::control_point_methods(lua, &m)?,
+        "AnimationGroup" => {
+            script_methods(lua, &m)?;
+            group_methods(lua, &m)?;
+        }
+        _ => {
+            script_methods(lua, &m)?;
+            animation_methods(lua, &m, kind)?;
+        }
     }
     let meta = lua.create_table()?;
     meta.raw_set("__index", m)?;
@@ -107,7 +116,7 @@ fn kind_meta(lua: &Lua, kind: &'static str) -> mlua::Result<Table> {
     Ok(meta)
 }
 
-/// The base four (`0xac1b68`) and the script trio both AnimationGroup and Animation list.
+/// The base four (`0xac1b68`) every kind lists.
 fn base_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "GetParent",
@@ -124,9 +133,16 @@ fn base_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "IsObjectType",
         lua.create_function(|_, (t, k): (Table, String)| {
-            Ok(k == t.raw_get::<String>("_kind")? || k == "Animation")
+            // A control point is no Animation (its IsA `0x498770`).
+            let kind = t.raw_get::<String>("_kind")?;
+            Ok(k == kind || (k == "Animation" && kind != "ControlPoint"))
         })?,
     )?;
+    Ok(())
+}
+
+/// The script trio both AnimationGroup and Animation list.
+fn script_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetScript",
         lua.create_function(|_, (t, k, f): (Table, String, Option<Function>)| {
@@ -322,10 +338,16 @@ fn install_controls(lua: &Lua, t: &Table, group: bool) -> mlua::Result<()> {
     Ok(())
 }
 /// `CreateAnimation`'s type (`0x4a7e00`), matched with `_strnicmp` (`0x76e780`); an unknown, nil or
-/// empty one makes the base Animation, no error. Gaps: `Path` with its control points, and arg 4,
-/// the inherits template.
+/// empty one makes the base Animation, no error. Gap: arg 4, the inherits template.
 fn animation_kind(kind: &Value) -> &'static str {
-    const KINDS: [&str; 5] = ["Animation", "Translation", "Rotation", "Scale", "Alpha"];
+    const KINDS: [&str; 6] = [
+        "Animation",
+        "Translation",
+        "Rotation",
+        "Scale",
+        "Path",
+        "Alpha",
+    ];
     let Value::String(s) = kind else {
         return "Animation";
     };
@@ -390,6 +412,9 @@ fn animation_methods(lua: &Lua, t: &Table, kind: &str) -> mlua::Result<()> {
         })?,
     )?;
     transforms::methods(lua, t, kind)?;
+    if kind == "Path" {
+        path::path_methods(lua, t)?;
+    }
     install_controls(lua, t, false)
 }
 fn animation(
@@ -407,6 +432,9 @@ fn animation(
     }
     t.raw_set("_smoothing", "NONE")?;
     transforms::init(&t, kind)?;
+    if kind == "Path" {
+        path::init(lua, &t)?;
+    }
     let children: Table = parent.raw_get("_animations")?;
     children.raw_set(children.raw_len() + 1, t.clone())?;
     Ok(t)
