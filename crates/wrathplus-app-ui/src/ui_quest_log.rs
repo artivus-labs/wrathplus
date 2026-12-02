@@ -2015,6 +2015,7 @@ mod tests {
         );
     }
 
+    mod abandon;
     mod progress;
 
     /// A quest link asks the template once; when it lands, the waiting tooltip fills with its
