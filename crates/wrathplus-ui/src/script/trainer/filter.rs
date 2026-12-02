@@ -93,15 +93,17 @@ pub(super) fn register(lua: &Lua, g: &mlua::Table) -> mlua::Result<()> {
                         Some(&kind),
                         "Bad service type in SetTrainerServiceTypeFilter",
                     )?;
-                if on.is_nil() {
+                // on/off and exclusive pass `lua_isnumber`, truncated (`0x595f5d`, `0x595fba`).
+                let Some(on) = binding_abi::optional_number(lua, Some(&on)) else {
                     return Err(mlua::Error::runtime(
                         "Missing on/off parameter in SetTrainerServiceTypeFilter",
                     ));
-                }
+                };
+                let exclusive = binding_abi::optional_number(lua, Some(&exclusive));
                 let old = mask(&model);
-                let new = if !super::super::action::truthy_nonzero(&on) {
+                let new = if binding_abi::ftol(on) == 0 {
                     old & !bit
-                } else if super::super::action::truthy_nonzero(&exclusive) {
+                } else if exclusive.is_some_and(|n| binding_abi::ftol(n) != 0) {
                     bit
                 } else {
                     old | bit
@@ -150,6 +152,15 @@ mod tests {
         );
         assert!(s.run("GetTrainerServiceTypeFilter('bogus')").is_err());
         assert!(s.run("SetTrainerServiceTypeFilter('used')").is_err());
+        // on/off and exclusive pass `lua_isnumber` and truncate (`0x595f5d`, `0x595fba`).
+        assert!(s.run("SetTrainerServiceTypeFilter('used', true)").is_err());
+        s.run("SetTrainerServiceTypeFilter('used', '0.5') SetTrainerServiceTypeFilter('available', 1, true)")
+            .unwrap();
+        assert_eq!(
+            mask(&s).as_deref(),
+            Some("3"),
+            "\"0.5\" clears, `true` is not exclusive"
+        );
         assert!(s.run("SetTrainerServiceTypeFilter()").is_err());
     }
 }

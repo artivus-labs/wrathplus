@@ -229,6 +229,14 @@ fn pickup_inventory_item_refuses_ammo_but_takes_a_bag_slot() {
         (held.bag, held.slot, held.item_id),
         (EQUIPMENT_BAG, 20, 4496)
     );
+    // Build 12340's slot reader `0x5e7c00` never raises: another type is slot 0, the head, and a
+    // slot outside its ranges answers nothing (`0x5ea704`), as does a bag verb below the bags.
+    s.run("ClearCursor() PickupInventoryItem(true)").unwrap();
+    assert_eq!(s.cursor_item().map(|c| c.slot), Some(1));
+    s.run("ClearCursor() UseInventoryItem(99) PickupBagFromSlot({})")
+        .unwrap();
+    assert_eq!(s.arity("IsInventoryItemLocked(200)").unwrap(), 0);
+    assert_eq!(s.arity("PutItemInBag(nil)").unwrap(), 0);
 }
 
 #[test]

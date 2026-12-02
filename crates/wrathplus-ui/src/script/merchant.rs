@@ -9,7 +9,7 @@
 
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::number_arg;
+use super::binding_abi::{ftol, number_arg, optional_number};
 use super::container::UiCursorMode;
 use super::cursor::CursorPayload;
 use super::Model;
@@ -268,9 +268,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "BuyMerchantItem",
-        lua.create_function(|lua, (index, quantity): (u32, Option<u32>)| {
+        lua.create_function(|lua, (index, quantity): (u32, Option<Value>)| {
+            // A count that fails `lua_isnumber` is 1; any other clamps to 1..=255 (`0x585531`).
+            let n = optional_number(lua, quantity.as_ref()).map_or(1, |n| ftol(n).clamp(1, 255));
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            model.merchant_buys.push((index, quantity.unwrap_or(1)));
+            model.merchant_buys.push((index, n as u32));
             Ok(())
         })?,
     )?;
@@ -725,7 +727,8 @@ mod tests {
         s.set_merchant(Some(stock()));
         s.run("BuyMerchantItem(1)").unwrap(); // default quantity 1
         s.run("BuyMerchantItem(2, 5)").unwrap();
-        assert_eq!(s.take_merchant_buys(), vec![(1, 1), (2, 5)]);
+        s.run("BuyMerchantItem(1, {})").unwrap(); // a non-number count is 1
+        assert_eq!(s.take_merchant_buys(), vec![(1, 1), (2, 5), (1, 1)]);
         assert!(s.take_merchant_buys().is_empty(), "drained");
     }
 
