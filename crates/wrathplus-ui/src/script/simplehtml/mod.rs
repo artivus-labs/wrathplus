@@ -16,8 +16,8 @@
 //! between blocks. Deviation: a block of width 0, in a frame sized by anchors, gets its text's
 //! natural width where the reference keeps 0, because every width-less FontString here does.
 //!
-//! The method table (`0x87ba80`) has 19 entries, all installed; the first sixteen take an optional
-//! leading element name (`0x795d80`). Build 5875 has no `GetText`.
+//! The method table (12340 `0xb2d150`) has 23 entries, all installed but `Set/GetIndentedWordWrap`;
+//! the font methods take an optional leading element name (`0x9748f0`). There is no `GetText`.
 
 use std::collections::HashMap;
 
@@ -76,6 +76,8 @@ pub(crate) struct SimpleHtmlState {
     pub(crate) hyperlink_format: String,
     /// The content list (`+0x340`): every region the last `SetText` built, freed by the next.
     pub(crate) blocks: Vec<RegionHandle>,
+    /// `+0x2f4`, ctor 1 (`0x96c911`): whether `0x96d500` builds the links' hit buttons.
+    pub(crate) hyperlinks_enabled: bool,
 }
 
 impl Default for SimpleHtmlState {
@@ -84,6 +86,7 @@ impl Default for SimpleHtmlState {
             fonts: Default::default(),
             hyperlink_format: parse::DEFAULT_HYPERLINK_FORMAT.to_string(),
             blocks: Vec::new(),
+            hyperlinks_enabled: true,
         }
     }
 }
@@ -749,6 +752,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .get(&h)
                 .map(|s| s.hyperlink_format.clone())
                 .unwrap_or_else(|| parse::DEFAULT_HYPERLINK_FORMAT.to_string()))
+        })?,
+    )?;
+    // SetHyperlinksEnabled([enable]) (`0x9751e0`): the flag coercion `0x815500` with default 1, so
+    // no argument enables and nil disables; GetHyperlinksEnabled() (`0x975240`) answers 1 or nil.
+    // Labelled: the flag gates nothing yet, as no SimpleHTML link is hit-tested here.
+    m.set(
+        "SetHyperlinksEnabled",
+        lua.create_function(|lua, (this, rest): (Table, mlua::Variadic<Value>)| {
+            let on = super::binding_abi::bool_or_default(rest.first(), true);
+            let h = html_handle(lua, &this)?;
+            let mut model = lua.app_data_mut::<Model>().expect("model");
+            model.simple_html.entry(h).or_default().hyperlinks_enabled = on;
+            Ok(())
+        })?,
+    )?;
+    m.set(
+        "GetHyperlinksEnabled",
+        lua.create_function(|lua, this: Table| {
+            let h = html_handle(lua, &this)?;
+            let model = lua.app_data_ref::<Model>().expect("model");
+            let on = model.simple_html.get(&h).map(|s| s.hyperlinks_enabled);
+            Ok(super::binding_abi::flag(on.unwrap_or(true)))
         })?,
     )?;
 
