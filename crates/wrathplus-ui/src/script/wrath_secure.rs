@@ -323,8 +323,10 @@ mod tests {
         )
         .unwrap();
         s.fire_event("BAG_UPDATE", vec![]);
-        s.fire_event("UNREGISTERED_EVENT", vec![]);
-        let count = r#"return select(2, GetEventCPUUsage("UNREGISTERED_EVENT"))"#;
+        // A real 12340 event no frame here registered: the census of fired names
+        // (`every_event_we_fire_is_an_event_the_reference_has`) reads this call too.
+        s.fire_event("PLAYER_MONEY", vec![]);
+        let count = r#"return select(2, GetEventCPUUsage("PLAYER_MONEY"))"#;
         assert_eq!(s.eval::<i64>(count).unwrap(), 1);
         s.run("ResetCPUUsage()").unwrap();
         assert_eq!(
