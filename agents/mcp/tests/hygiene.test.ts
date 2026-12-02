@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { builtInFacts, overrideLines, overridesInFolder, overridesInSource } from "../src/hygiene.ts";
+import { builtInFacts, code, overrideLines, overridesInFolder, overridesInSource } from "../src/hygiene.ts";
 import { scratch } from "./fixtures.ts";
 
 const H = 3_600_000;
@@ -33,6 +33,47 @@ describe("what a module overrides", () => {
   test("a built-in overridden or turned off; tuning its fields is not", () => {
     const source = "Survive.fits = function() return true end\nRevive.on = false\nCombat.safe = 3\nSurvive.flee_below = 0.2\nGoals.on = true\n";
     expect(overridesInSource(source, "mob.picky")).toEqual(["overrides Survive.fits", "turns Revive off"]);
+  });
+
+  test("a built-in's function declared as a function (dotted or with a colon); local and own-table functions are not", () => {
+    const source = [
+      "function Survive.fits() return false end",
+      "function Goals.pick(goal) return goal end",
+      "function Quests:skip() end",
+      "local function fits() return true end",
+      "function M.fits() end",
+      "function MySurvive.fits() end",
+      "local Survive2 = {}",
+      "function Survive2.fits() end",
+    ].join("\n");
+    expect(overridesInSource(source, "mob.picky")).toEqual(["overrides Survive.fits", "overrides Goals.pick", "overrides Quests.skip"]);
+    // The assignment form and the declaration are the same override, listed once.
+    expect(overridesInSource("Survive.fits = function() end\nfunction Survive.fits() end", "m")).toEqual(["overrides Survive.fits"]);
+  });
+
+  test("strings and comments are lexed as Lua: code in a string is not read, a -- in a string hides nothing", () => {
+    // Code quoted in a long-bracket string is not an override.
+    expect(overridesInSource("local help = [[AcceptQuest = function() end]]", "m")).toEqual([]);
+    expect(overridesInSource("local help = [==[Survive.fits = function() end ]] still]==]", "m")).toEqual([]);
+    expect(overridesInSource('local s = "AcceptQuest = function() end"', "m")).toEqual([]);
+    // A -- inside a string starts no comment: the real override after it is found.
+    expect(overridesInSource('local label = "-- quests"; AcceptQuest = function() end', "m")).toEqual(["replaces global AcceptQuest"]);
+    expect(overridesInSource("local label = '-- quests'; Revive.on = false", "m")).toEqual(["turns Revive off"]);
+    // An escaped quote does not end the string early.
+    expect(overridesInSource('local s = "say \\"hi\\" -- AcceptQuest = function() end"; Survive.fits = function() end', "m")).toEqual([
+      "overrides Survive.fits",
+    ]);
+    // Long-bracket comments, at any level, hide what they hold and nothing after them.
+    expect(overridesInSource("--[[ AcceptQuest = function() end ]] Revive.on = false", "m")).toEqual(["turns Revive off"]);
+    expect(overridesInSource("--[==[ x ]] AcceptQuest = function() end ]==]\nfunction Survive.fits() end", "m")).toEqual(["overrides Survive.fits"]);
+    // String arguments the patterns need are kept, in either quote.
+    expect(overridesInSource("_G['AbandonQuest'] = nil\nhooksecurefunc('CompleteQuest', f)\nGoals.fact('needs_repair', f)", "m", new Set(["needs_repair"]))).toEqual([
+      "replaces global AbandonQuest",
+      "hooks stock CompleteQuest",
+      "replaces built-in fact needs_repair",
+    ]);
+    // Newlines inside comments and strings are kept, so line-anchored patterns still see line starts.
+    expect(code("--[[a\nb]]\nx = [[c\nd]]").split("\n")).toHaveLength(4);
   });
 
   test("a built-in fact replaced; a fact of its own is not", () => {

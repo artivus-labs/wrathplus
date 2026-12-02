@@ -373,6 +373,14 @@ describe("the Pareto rule", () => {
     expect(safer.reasons).toContain("no objective improved beyond its tolerance");
   });
 
+  test("a judge.json that tunes deaths/h without saying report_only leaves it report-only; false says so", () => {
+    const dir = scratch();
+    writeFileSync(join(dir, "judge.json"), JSON.stringify({ objectives: { deaths_per_hour: { abs: 2 } } }));
+    expect(loadConfig(dir).objectives.deaths_per_hour).toEqual({ better: "lower", abs: 2, rel: 0, report_only: true });
+    writeFileSync(join(dir, "judge.json"), JSON.stringify({ objectives: { deaths_per_hour: { abs: 2, report_only: false } } }));
+    expect(loadConfig(dir).objectives.deaths_per_hour.report_only).toBe(false);
+  });
+
   test("xp/h and quests/h lead the objectives", () => {
     expect(Object.keys(DEFAULT_CONFIG.objectives).slice(0, 2)).toEqual(["xp_per_hour", "quests_per_hour"]);
   });

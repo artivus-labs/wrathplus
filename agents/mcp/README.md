@@ -161,11 +161,17 @@ from zero (`min_t`); otherwise the champion is put back. With fewer valid pairs 
 objective, both means, the mean difference, its share of the champion, the tolerance, `n`, `sd`,
 `t` and `d` (Cohen's d of the pair differences).
 
-xp/h and quests/h are the primary progress objectives and lead the list. Deaths/h is
-`report_only`: computed, kept in the ledger and named in the reasons ("regressed (reported, not
-deciding)"), but it neither promotes nor vetoes. A death already costs every rate the time it
-takes, so a veto on deaths/h counted it twice and turned away bolder modules that level faster.
-(`"deaths_per_hour": { "report_only": false }` in `judge.json` makes it decide again.)
+The deciding objectives are xp/h, quests/h, gold/h, exploration/h, skill-ups/h, idle share and the
+needs gap: any of them improving can promote, and any of them regressing vetoes. xp/h and
+quests/h are listed first, which is presentation order only: the rule above weighs every deciding
+objective alike. Deaths/h is `report_only`: computed, kept in the ledger and named in the reasons
+("regressed (reported, not deciding)"), but it neither promotes nor vetoes. A death already costs
+every rate the time it takes, so a veto on deaths/h counted it twice and turned away bolder
+modules that level faster.
+
+`report_only` defaults to `true` for deaths/h even under a `judge.json` that customises its
+`abs`, `rel` or `better` and says nothing of `report_only` (overrides are laid over the default
+field by field). To keep the old veto, say so: `"deaths_per_hour": { "report_only": false }`.
 
 A window is void when the client restarts, the UI reloads, the samples stop for long, another
 character plays or a stock function is replaced: what can't be measured. A void pair is replaced

@@ -155,9 +155,9 @@ Changes to a module you rely on should go through **`propose_file(path, content,
 mobs at a time: more xp/h"). A deterministic judge, outside your reach, then runs
 the current version (the champion) and the candidate in alternating windows of play (12 minutes
 each, three pairs by default, ABBA order) and scores each window on the scorecard's objectives:
-xp/h and quests/h first, then gold/h, exploration/h, profession skill-ups/h, idle share and the
-needs gap. The candidate is kept only if it improves at least one objective and regresses none beyond
-its tolerance; otherwise the champion is put back. Deaths/h is reported but does not decide: a
+xp/h, quests/h, gold/h, exploration/h, profession skill-ups/h, idle share and the needs gap.
+The candidate is kept only if it improves at least one of these and regresses none beyond its
+tolerance; otherwise the champion is put back. Deaths/h is reported but does not decide: a
 death already costs every rate the time it takes (dying, the corpse run), so a bolder module that
 dies a little more and levels faster wins. `judge_ledger` shows every trial and its verdict.
 

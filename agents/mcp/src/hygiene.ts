@@ -5,10 +5,11 @@
 // them with how long each has stood and asks whether each still earns its keep. Perception only:
 // nothing here edits, disables or judges a module.
 //
-// What counts, in a module's code (comments are skipped):
+// What counts, in a module's code (lexed as Lua: comments skipped, string contents not read as code):
 // - a stock function replaced: `AcceptQuest = function`, `function AcceptQuest(`,
 //   `_G["AcceptQuest"] = ...`, `hooksecurefunc("AcceptQuest", ...)` (CamelCase globals);
-// - a built-in's function replaced (`Survive.fits = function`) or the built-in turned off
+// - a built-in's function replaced (`Survive.fits = function`, `function Survive.fits()`) or the
+//   built-in turned off
 //   (`Revive.on = false`);
 // - a built-in fact replaced: `Goals.fact("needs_repair", ...)` for a fact the built-ins define;
 // - a blacklist-like table (`blacklist = {`, `banned_titles = {`...) or a module named like one.
@@ -50,21 +51,80 @@ const BUILT = BUILT_INS.join("|");
 const CAMEL = "[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*";
 const STOCK = new RegExp(`(?:^|[^.\\w])(?<!\\blocal\\s+)(?:_G\\.)?(${CAMEL})\\s*=\\s*function\\b`, "gm");
 const STOCK_DEF = new RegExp(`(?<!\\blocal\\s+)\\bfunction\\s+(${CAMEL})\\s*\\(`, "g");
-const STOCK_G = /_G\[\s*["']([A-Z]\w*)["']\s*\]\s*=/g;
-const HOOK = /\bhooksecurefunc\(\s*["'](\w+)["']/g;
+// String arguments are matched as `code` leaves them: always double-quoted.
+const STOCK_G = /_G\[\s*"([A-Z]\w*)"\s*\]\s*=/g;
+const HOOK = /\bhooksecurefunc\(\s*"(\w+)"/g;
 const BUILT_FN = new RegExp(`(?:^|[^.\\w])(${BUILT})\\.(\\w+)\\s*=\\s*function\\b`, "g");
+const BUILT_DEF = new RegExp(`\\bfunction\\s+(${BUILT})[.:](\\w+)\\s*\\(`, "g");
 const BUILT_OFF = new RegExp(`(?:^|[^.\\w])(${BUILT})\\.on\\s*=\\s*false\\b`, "g");
-const FACT = /\bGoals\.fact\(\s*["']([a-z_]+)["']/g;
+const FACT = /\bGoals\.fact\(\s*"([a-z_]+)"/g;
 const BLACKLIST_WORDS = "blacklist|blocklist|denylist|banned|noaccept|no_accept|nogo";
 const BLACKLIST = new RegExp(`(?:^|[^.\\w])(?:\\w+\\.)?(\\w*(?:${BLACKLIST_WORDS})\\w*)\\s*=\\s*\\{`, "gi");
 const BLACKLIST_NAME = new RegExp(`(?:^|\\.)\\w*(?:${BLACKLIST_WORDS}|exclude)\\w*$`, "i");
 
-/** A module's code without its comments (`--` to the end of the line; block comments too). */
-function code(source: string): string {
-  return source.replace(/--\[(=*)\[[\s\S]*?\]\1\]/g, "").replace(/--.*$/gm, "");
+const LONG_OPEN = /\[(=*)\[/y;
+
+/** Where a long bracket opened at `at` (`[[`, `[==[`) ends, past its close, and where its
+ *  contents start and end; undefined when `at` opens none. Unclosed: to the end. */
+function longBracket(source: string, at: number): { from: number; to: number; end: number } | undefined {
+  LONG_OPEN.lastIndex = at;
+  const open = LONG_OPEN.exec(source);
+  if (!open) return undefined;
+  const from = at + open[0].length;
+  const close = source.indexOf(`]${open[1]}]`, from);
+  return close < 0 ? { from, to: source.length, end: source.length } : { from, to: close, end: close + open[0].length };
 }
 
-/** What a module overrides or keeps out, in a few words each, deduplicated, in source order. */
+/** A string literal as the patterns see it: an identifier's text is kept, as `"Name"` (the
+ *  arguments of `_G["X"]`, `hooksecurefunc("X")`, `Goals.fact("x")`); anything else is `""`,
+ *  so code quoted in a string is not read as code. */
+const literal = (text: string): string => (/^\w+$/.test(text) ? `"${text}"` : '""');
+
+/**
+ * A module's code as the patterns read it, lexed as Lua: comments (`--` lines, `--[[ ]]` and
+ * `--[==[ ]==]` blocks) dropped, keeping their newlines; string literals (quoted, with escapes,
+ * and long brackets) reduced by `literal`.
+ */
+export function code(source: string): string {
+  let out = "";
+  let i = 0;
+  const newlines = (text: string) => text.replace(/[^\n]/g, "");
+  while (i < source.length) {
+    const c = source[i]!;
+    if (c === "-" && source[i + 1] === "-") {
+      const block = longBracket(source, i + 2);
+      if (block) {
+        out += ` ${newlines(source.slice(i, block.end))}`;
+        i = block.end;
+      } else {
+        const eol = source.indexOf("\n", i);
+        i = eol < 0 ? source.length : eol;
+      }
+    } else if (c === '"' || c === "'") {
+      let j = i + 1;
+      let text = "";
+      while (j < source.length && source[j] !== c && source[j] !== "\n") {
+        if (source[j] === "\\") {
+          text += source.slice(j, j + 2);
+          j += 2;
+        } else text += source[j++];
+      }
+      out += literal(text) + newlines(text);
+      i = j + 1;
+    } else if (c === "[" && longBracket(source, i)) {
+      const s = longBracket(source, i)!;
+      const text = source.slice(s.from, s.to);
+      out += literal(text) + newlines(text);
+      i = s.end;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/** What a module overrides or keeps out, in a few words each, deduplicated, grouped by kind. */
 export function overridesInSource(source: string, module: string, facts: Set<string> = new Set()): string[] {
   const text = code(source);
   const out = new Set<string>();
@@ -80,6 +140,7 @@ export function overridesInSource(source: string, module: string, facts: Set<str
   all(STOCK_G, (m) => `replaces global ${m[1]}`);
   all(HOOK, (m) => `hooks stock ${m[1]}`);
   all(BUILT_FN, (m) => `overrides ${m[1]}.${m[2]}`);
+  all(BUILT_DEF, (m) => `overrides ${m[1]}.${m[2]}`);
   all(BUILT_OFF, (m) => `turns ${m[1]} off`);
   all(FACT, (m) => (facts.has(m[1]!) ? `replaces built-in fact ${m[1]}` : undefined));
   all(BLACKLIST, (m) => `keeps a blacklist (${m[1]})`);

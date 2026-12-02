@@ -63,7 +63,9 @@ export const DEFAULT_CONFIG: JudgeConfig = {
   min_t: 1,
   void_on_death: false,
   deaths_min_count: 2,
-  // xp/h and quests/h first: the progress that matters most. Deaths/h is report-only (see top).
+  // Listed xp/h and quests/h first (presentation order only: every deciding objective can promote
+  // and veto alike). Deaths/h is report-only (see top), also under a judge.json that overrides its
+  // other fields without saying report_only.
   objectives: {
     xp_per_hour: { better: "higher", abs: 0, rel: 0.1 },
     quests_per_hour: { better: "higher", abs: 1, rel: 0.15 },
