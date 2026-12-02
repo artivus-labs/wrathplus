@@ -2,6 +2,7 @@
 // stream for these names only; everything else (combat, loot, walks) is the Lua controller's
 // business, which the planner reads itself with the `read_events` tool when it wants to.
 
+import { OVERRIDES_HEAD } from "../../mcp/src/hygiene.ts";
 import type { Review } from "./rules.ts";
 
 export interface GameEvent {
@@ -306,9 +307,12 @@ export function wakeMessage(
     ? `\n\nEvidence since the last check-in:\n${evidence.length ? evidence.map((l) => `- ${l}`).join("\n") : "- (nothing failed, and no fights ended)"}`
     : "";
   const rules = reviewed && review.rules.length ? `\n\n${RULES_HEAD}\n${review.rules.map((l) => `- ${l}`).join("\n")}${review.note ? `\n${review.note}` : ""}` : "";
+  const overrides = reviewed && review.overrides?.length ? `\n\n${OVERRIDES_HEAD}\n${review.overrides.map((l) => `- ${l}`).join("\n")}` : "";
+  const questLog = reviewed && review.questLog ? `\n\n${review.questLog}` : "";
   const decision = reviewed && review.decision ? `\n\n${review.decision}` : "";
-  const pass = reason === "reflect" && (rules || decision) ? "\n\nGive the reflector the rules and any stall above in its task." : "";
-  return `[launcher ${new Date().toISOString()}] ${head[reason]}\n${status}${body}${seen}${rules}${decision}${pass}`;
+  const pass =
+    reason === "reflect" && (rules || overrides || decision) ? "\n\nGive the reflector the rules, the overrides and any stall above in its task." : "";
+  return `[launcher ${new Date().toISOString()}] ${head[reason]}\n${status}${body}${seen}${rules}${overrides}${questLog}${decision}${pass}`;
 }
 
 export const RULES_HEAD = "Rules you set yourself, and what has happened since each was set:";

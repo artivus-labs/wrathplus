@@ -44,7 +44,7 @@ test("OMP: usage.jsonl replaced with the same records spends nothing more; trunc
   writeFileSync(usage, "");
   a.poll();
   expect(numbers(a).spend).toMatchObject({ session: 0, lifetime: 0, today: 0 });
-  replace(usage, `${JSON.stringify({ ts: iso(now - HOUR), kind: "assistant", session: "s1", cost: 2 })}\n`);
+  replace(usage, `${JSON.stringify({ ts: iso(now - 2 * HOUR + 4), kind: "assistant", session: "s1", cost: 2 })}\n`);
   a.poll();
   expect(numbers(a)).toEqual(before);
   rmSync(usage);

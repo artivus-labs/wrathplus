@@ -9,6 +9,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AgentClient } from "../../mcp/src/client.ts";
+import { overrideLines, overridesInFolder } from "../../mcp/src/hygiene.ts";
 import { openTrials, parseLedger } from "../../mcp/src/judge.ts";
 import { judgeFolder, latestSamplesFile, readSamples } from "../../mcp/src/rules.ts";
 import { digestLines, flushNotices, NOTICED, NoticeBatch, passedLua } from "./notice.ts";
@@ -207,13 +208,16 @@ class Player {
   }
 
   /** The rules (module headers, notes/rules.md) with their cost since each was set, from the
-   *  scorecard's samples, and the decision a stall asks for. */
+   *  scorecard's samples, the modules that override built-ins or wrap stock functions, and the
+   *  decision a stall asks for. */
   async review(): Promise<Review> {
     try {
       const folder = await this.modulesFolder();
       const dir = this.s.judgeDir ?? (folder ? judgeFolder(folder) : undefined);
       const path = dir ? latestSamplesFile(dir) : undefined;
-      return this.reviewer.review(path ? readSamples(path) : [], readRules(folder, this.s.workDir), Date.now(), await this.seen(dir));
+      const seen = await this.seen(dir);
+      if (folder) seen.overrides = overrideLines(overridesInFolder(folder), Date.now());
+      return this.reviewer.review(path ? readSamples(path) : [], readRules(folder, this.s.workDir), Date.now(), seen);
     } catch (error) {
       this.log(`review: ${(error as Error).message}`);
       return { rules: [] };
