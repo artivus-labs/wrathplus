@@ -11,7 +11,7 @@
 
 import { existsSync, mkdirSync, readdirSync, renameSync, statfsSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { boundaryOf, ConstantRate, partsOf } from "./mjpeg.ts";
+import { boundaryOf, ConstantRate, type Part, partsOf } from "./mjpeg.ts";
 
 export const DEFAULT_MAX_SECONDS = 600;
 const MIN_FREE_BYTES = 1024 ** 3;
@@ -111,6 +111,8 @@ export interface RecordResult {
   /** Frames the client sent. */
   received: number;
   seconds: number;
+  /** Where the frames came from: the client's `/stream`, or polled screenshots (an older client). */
+  source: "stream" | "screenshots" | null;
   error?: string;
 }
 
@@ -127,6 +129,56 @@ export interface Recording {
   done: Promise<RecordResult>;
 }
 
+/** A client's frames: its `/stream`, else (a client built before it) screenshots polled three at a
+ *  time, about 9 a second, each new capture once. `said` hears which. */
+async function* framesOf(source: Source, asked: { fps: number; scale: number; quality: number }, signal: AbortSignal, said: (from: "stream" | "screenshots") => void): AsyncGenerator<Part> {
+  const headers = { Authorization: `Bearer ${source.token}` };
+  const query = new URLSearchParams({ fps: String(asked.fps), scale: String(asked.scale), quality: String(asked.quality) });
+  const response = await fetch(`${source.url}/stream?${query}`, { headers, signal });
+  const boundary = boundaryOf(response.headers.get("Content-Type"));
+  if (response.ok && boundary && response.body) {
+    said("stream");
+    yield* partsOf(response.body, boundary);
+    return;
+  }
+  await response.body?.cancel();
+  if (response.status !== 404 && response.status !== 501) throw new Error(`the client answered ${response.status}`);
+  said("screenshots");
+  const waiting: Part[] = [];
+  let wake: (() => void) | null = null;
+  let failure: Error | null = null;
+  const worker = async () => {
+    while (!signal.aborted && !failure) {
+      try {
+        const r = await fetch(`${source.url}/screenshot?format=jpeg&quality=${asked.quality}&scale=${asked.scale}`, { headers, signal });
+        if (!r.ok) throw new Error(`the client has no frame stream and answered ${r.status} to a screenshot`);
+        const meta = JSON.parse(r.headers.get("X-Agent-Frame") ?? "null") as Part["meta"];
+        waiting.push({ jpeg: new Uint8Array(await r.arrayBuffer()), meta });
+      } catch (e) {
+        if (!signal.aborted) failure = e instanceof Error ? e : new Error(String(e));
+      }
+      wake?.();
+    }
+  };
+  // Not awaited: the workers end with the recording's abort.
+  for (let i = 0; i < 3; i++) void worker();
+  let last = -Infinity;
+  while (!signal.aborted) {
+    const part = waiting.shift();
+    if (!part) {
+      if (failure) throw failure;
+      await new Promise<void>((resolve) => { wake = resolve; signal.addEventListener("abort", () => resolve(), { once: true }); });
+      wake = null;
+      continue;
+    }
+    // Askers in flight together share one capture: each is kept once.
+    const time = part.meta?.time ?? -Infinity;
+    if (time <= last) continue;
+    last = time;
+    yield part;
+  }
+}
+
 /** Record `source` into `file` for `options.seconds`, or until stopped or the stream ends. */
 export function startRecording(source: Source, file: string, options: RecordOptions): Recording {
   const fps = Math.min(60, Math.max(1, options.fps ?? 30));
@@ -138,6 +190,7 @@ export function startRecording(source: Source, file: string, options: RecordOpti
   let killed = false;
   const rate = new ConstantRate(fps);
   let received = 0;
+  let from: RecordResult["source"] = null;
 
   const spawn = () => {
     mkdirSync(join(file, ".."), { recursive: true });
@@ -152,17 +205,9 @@ export function startRecording(source: Source, file: string, options: RecordOpti
   const run = async (): Promise<RecordResult> => {
     let error: string | undefined;
     try {
-      const query = new URLSearchParams({ fps: String(fps), scale: String(options.scale ?? 1), quality: String(options.quality ?? 80) });
-      const response = await fetch(`${source.url}/stream?${query}`, { headers: { Authorization: `Bearer ${source.token}` }, signal: abort.signal });
-      const boundary = boundaryOf(response.headers.get("Content-Type"));
-      if (!response.ok || !boundary || !response.body) {
-        await response.body?.cancel();
-        throw new Error(response.status === 404 || response.status === 501
-          ? "this client has no frame stream (a headless client built with GET /stream is needed)"
-          : `the client answered ${response.status}`);
-      }
       let previous: Uint8Array | null = null;
-      for await (const { jpeg, meta } of partsOf(response.body, boundary)) {
+      const asked = { fps, scale: options.scale ?? 1, quality: options.quality ?? 80 };
+      for await (const { jpeg, meta } of framesOf(source, asked, abort.signal, (s) => { from = s; })) {
         received++;
         const { fill, take } = rate.place(typeof meta?.time === "number" ? meta.time : performance.now() / 1000);
         if (!take) continue;
@@ -181,22 +226,22 @@ export function startRecording(source: Source, file: string, options: RecordOpti
       abort.abort();
     }
     const frames = Math.min(rate.written, maxFrames);
-    if (!ffmpeg) return { file: null, frames: 0, received, seconds: 0, error: error ?? "the client sent no frame" };
+    if (!ffmpeg) return { file: null, frames: 0, received, seconds: 0, source: from, error: error ?? "the client sent no frame" };
     if (killed) {
       ffmpeg.kill();
       await ffmpeg.exited;
       if (existsSync(part)) unlinkSync(part);
-      return { file: null, frames, received, seconds: frames / fps, error: "stopped and discarded" };
+      return { file: null, frames, received, seconds: frames / fps, source: from, error: "stopped and discarded" };
     }
     await (ffmpeg.stdin as import("bun").FileSink).end();
     const code = await ffmpeg.exited;
     if (code !== 0 || !existsSync(part)) {
       const why = (await new Response(ffmpeg.stderr as ReadableStream).text()).trim().split("\n").slice(-3).join(" ");
       if (existsSync(part)) unlinkSync(part);
-      return { file: null, frames, received, seconds: frames / fps, error: `ffmpeg failed (${code}): ${why}` };
+      return { file: null, frames, received, seconds: frames / fps, source: from, error: `ffmpeg failed (${code}): ${why}` };
     }
     renameSync(part, file);
-    return { file, frames, received, seconds: frames / fps, ...(error ? { error } : {}) };
+    return { file, frames, received, seconds: frames / fps, source: from, ...(error ? { error } : {}) };
   };
 
   const done = run();

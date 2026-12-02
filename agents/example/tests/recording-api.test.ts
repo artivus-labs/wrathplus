@@ -11,6 +11,8 @@ import { serveDashboard } from "../src/dashboard.ts";
 // that keeps what it is fed, so the routes and their guards are seen without encoding video.
 const TOKEN = "fake-token-for-the-test";
 const OLD_TOKEN = "fake-token-of-an-old-client";
+const BARE_TOKEN = "fake-token-of-a-client-with-no-frames";
+let shot = 0;
 const enc = new TextEncoder();
 const frame = (n: number) => {
   const jpeg = new Uint8Array([0xff, 0xd8, n, 0xff, 0xd9]);
@@ -23,7 +25,13 @@ const client = Bun.serve({
   hostname: "127.0.0.1",
   fetch(request) {
     const url = new URL(request.url);
-    if (request.headers.get("Authorization") === `Bearer ${OLD_TOKEN}`) return new Response("not found", { status: 404 });
+    if (request.headers.get("Authorization") === `Bearer ${BARE_TOKEN}`) return new Response("not found", { status: 404 });
+    // An old client: screenshots, no stream; two askers at once may share a capture.
+    if (request.headers.get("Authorization") === `Bearer ${OLD_TOKEN}`) {
+      if (url.pathname !== "/screenshot") return new Response("not found", { status: 404 });
+      const n = Math.floor(++shot / 2);
+      return new Response(new Uint8Array([0xff, 0xd8, n, 0xff, 0xd9]), { headers: { "Content-Type": "image/jpeg", "X-Agent-Frame": JSON.stringify({ frame: n, time: n / 10 }) } });
+    }
     if (request.headers.get("Authorization") !== `Bearer ${TOKEN}`) return new Response("no", { status: 401 });
     if (url.pathname === "/status") return Response.json({ state: "InWorld", in_world: true, player: null });
     if (url.pathname !== "/stream") return new Response("not found", { status: 404 });
@@ -52,7 +60,10 @@ mkdirSync(join(home, "agents", "AGENTOLD"), { recursive: true });
 writeFileSync(join(home, "agents", "agents.json"), JSON.stringify([
   { name: "Rec", account: "AGENTREC", port: client.port },
   { name: "Old", account: "AGENTOLD", port: client.port },
+  { name: "Bare", account: "AGENTBARE", port: client.port },
 ]));
+mkdirSync(join(home, "agents", "AGENTBARE"), { recursive: true });
+writeFileSync(join(home, "agents", "AGENTBARE", "token"), BARE_TOKEN);
 writeFileSync(join(home, "agents", "AGENTREC", "token"), TOKEN);
 writeFileSync(join(home, "agents", "AGENTOLD", "token"), OLD_TOKEN);
 const fakeFfmpeg = join(home, "fake-ffmpeg");
@@ -144,12 +155,17 @@ test("a clip is recorded, stopped, listed, served by range and deleted", async (
   expect((await send("DELETE", `/api/agents/AGENTREC/recordings/${result.clip}`)).status).toBe(404);
 });
 
-test("a recording of an old client fails and says so", async () => {
-  expect((await send("POST", "/api/agents/AGENTOLD/record", { seconds: 2 })).status).toBe(201);
+test("an old client is recorded from its screenshots, each capture once; a client with neither fails and says so", async () => {
+  const old = await (await import("../../console/server/recordings.ts")).startRecording(
+    { url: `http://127.0.0.1:${client.port}`, token: OLD_TOKEN }, join(home, "old.mp4"), { seconds: 1, ffmpeg: fakeFfmpeg }).done;
+  expect(old).toMatchObject({ file: join(home, "old.mp4"), source: "screenshots", frames: 30 });
+  // Frames 0.1 s apart fill three slots each of a 30 fps clip: no capture twice in a row more than that.
+  expect(old.received).toBeLessThanOrEqual(11);
+  expect((await send("POST", "/api/agents/AGENTBARE/record", { seconds: 2 })).status).toBe(201);
   let last: Record<string, any> = {};
   for (let i = 0; i < 50 && !last.last; i++) {
     await Bun.sleep(20);
-    last = await recordings("AGENTOLD");
+    last = await recordings("AGENTBARE");
   }
   expect(last.active).toBeNull();
   expect(last.last).toMatchObject({ file: null });
