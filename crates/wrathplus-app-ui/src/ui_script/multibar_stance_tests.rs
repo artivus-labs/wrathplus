@@ -848,8 +848,8 @@ fn a_held_payload_ghosts_the_empty_wells_it_opens() {
     assert_eq!(occupied, vec![0.5], "the occupied ring ghosts too");
 
     // Filling a ghosted well runs `ActionButton_UpdateUsable` (ActionButton.lua:269-283), whose
-    // three-argument `SetVertexColor(1, 1, 1)` sets alpha 1.0 in this engine; the reference keeps
-    // the region's alpha (`0x79abd0`), which would leave this ring dim.
+    // three-argument `SetVertexColor(1, 1, 1)` keeps the region's alpha (`0x48c218`), so this ring
+    // stays dim until the grid hides.
     s.set_action(
         2,
         Some(ActionSlot {
@@ -864,9 +864,9 @@ fn a_held_payload_ghosts_the_empty_wells_it_opens() {
     s.resolve();
     assert_eq!(
         ring_alphas(&s, quickslot2),
-        vec![0.5, 1.0],
-        "the well that got an action is opaque again (its Update ran UpdateUsable); the other \
-         occupied ring keeps its ghost, payload still held"
+        vec![0.5, 0.5],
+        "the well that got an action keeps its ghost through UpdateUsable's three-argument \
+         colour, as does the other occupied ring, payload still held"
     );
 
     s.fire_event("ACTIONBAR_HIDEGRID", vec![]);
@@ -875,12 +875,10 @@ fn a_held_payload_ghosts_the_empty_wells_it_opens() {
     let after = ring_alphas(&s, quickslot2);
     assert_eq!(
         after,
-        vec![0.5, 1.0],
+        vec![0.5, 0.5],
         "HideGrid touches no colour: a ring the grid ghosted stays dim past the payload — the \
          reference's own rule (ours used to clear it here)"
     );
-    // The ghosted ring's next `ActionButton_UpdateUsable` is not asserted: this engine resets its
-    // alpha to 1.0, the reference keeps 0.5 (`0x79abd0`).
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
 
