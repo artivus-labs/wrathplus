@@ -99,6 +99,8 @@ impl super::UiScript {
             }
             let held = held ^ mask;
             self.model_mut().modifiers = (held & 0b11 != 0, held & 0b1100 != 0, held & 0x30 != 0);
+            // Publish the side before walking keyboard callbacks, just like the pair above.
+            self.lua.app_data_mut::<Sides>().expect("sides app_data").0 = held;
             let press = held & mask != 0;
             let claimed = announce
                 && press
@@ -272,6 +274,31 @@ mod tests {
         assert_eq!(seen(&s), "");
         s.set_modifier_sides(alt);
         assert_eq!(seen(&s), "LALT1nil");
+    }
+
+    #[test]
+    fn keyboard_callbacks_read_the_new_side_before_claiming_the_press() {
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            "SEEN = {} local f = CreateFrame('Frame') f:EnableKeyboard(true) \
+            f:SetScript('OnKeyDown', function(_, key) \
+            SEEN[#SEEN+1] = key .. ':' .. tostring(IsRightShiftKeyDown()) .. ':' .. \
+            tostring(IsShiftKeyDown()) .. ':' .. tostring(IsLeftShiftKeyDown()) end)",
+        )
+        .unwrap();
+        s.set_modifier_sides(ModifierKeys {
+            right_shift: true,
+            ..Default::default()
+        });
+        s.set_modifier_sides(ModifierKeys {
+            right_shift: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            s.eval::<String>("return table.concat(SEEN, ',')").unwrap(),
+            "RSHIFT:1:1:nil",
+            "the claiming OnKeyDown sees both stores, and repeats are dropped"
+        );
     }
 
     #[test]

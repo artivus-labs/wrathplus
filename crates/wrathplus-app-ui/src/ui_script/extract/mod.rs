@@ -433,6 +433,7 @@ pub(super) fn tick_script(
     mut last_seam: Local<f32>,
     // The `scale_factor` measures were last answered under; 0 until the first frame.
     mut last_dpi: Local<f32>,
+    mut last_window_size: Local<Option<(f32, f32)>>,
     ui_scale: Res<super::UiScaleCvar>,
     mut ui_cost: ResMut<super::UiFrameCost>,
     mut pass: ResMut<super::UiPassState>,
@@ -495,7 +496,8 @@ pub(super) fn tick_script(
         let _span = bevy::log::info_span!("ui_script: tick").entered();
         let resized = script.set_screen_size(w / s, if h > 0.0 { h / s } else { 768.0 });
         // A resize re-runs what the interface computed from the old screen size.
-        if resized {
+        let window_resized = last_window_size.replace((w, h)) != Some((w, h));
+        if resized || window_resized {
             super::manifest::on_screen_resized(&mut script);
         }
         script.tick(time.delta_secs());
@@ -1762,6 +1764,54 @@ mod clip_plumb_tests {
         // Both halves of the pass: the quads are the paint half's.
         app.add_systems(Update, (tick_script, paint_script).chain());
         app
+    }
+
+    #[test]
+    fn proportional_window_resize_notifies_chat_even_when_ui_dimensions_are_unchanged() {
+        let mut app = app_with_scrolled_marker();
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "RESIZES = 0 local f = CreateFrame('Frame') \
+             f:RegisterEvent('UPDATE_FLOATING_CHAT_WINDOWS') \
+             f:SetScript('OnEvent', function() RESIZES = RESIZES + 1 end)",
+            )
+            .unwrap();
+        app.update();
+        let count = |app: &App| {
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<i64>("return RESIZES")
+                .unwrap()
+        };
+        let initial = count(&app);
+        app.update();
+        assert_eq!(count(&app), initial);
+        let entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .get_mut::<Window>(entity)
+            .unwrap()
+            .resolution
+            .set(2048.0, 1536.0);
+        app.update();
+        assert_eq!(count(&app), initial + 1);
+        assert_eq!(
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<(f32, f32)>("return GetScreenWidth(), GetScreenHeight()")
+                .unwrap(),
+            (1024.0, 768.0)
+        );
+        app.update();
+        assert_eq!(
+            count(&app),
+            initial + 1,
+            "no duplicate on an unchanged frame"
+        );
     }
 
     #[test]
