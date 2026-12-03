@@ -153,7 +153,9 @@ impl Plugin for UiUnitPlugin {
                 // raises for the same port.
                 fire_leaving_world_on_worldport,
                 // Synchronous health handlers need the resolver's own/group feign exemptions.
-                feed_units.after(crate::app_core::schedule::AuraEvents),
+                feed_units
+                    .after(crate::app_core::schedule::AuraEvents)
+                    .in_set(WorldEntry),
                 // After the aura feed, whose resolver inputs it measures.
                 feed_unit_reach.after(crate::app_core::schedule::AuraEvents),
                 // After the same feed, whose guids it covers.
@@ -1118,6 +1120,10 @@ pub(crate) fn fire_transitions(
     }
 }
 
+/// Snapshot publication and the authoritative world-entry events.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WorldEntry;
+
 pub(crate) fn feed_units(
     script: Option<NonSendMut<UiScript>>,
     tables: SnapshotTables,
@@ -1457,6 +1463,9 @@ pub(crate) fn feed_units(
         if !memo.entered_world {
             gate.audit("feed_units", "the PLAYER_ENTERING_WORLD arm");
             script.fire_event("PLAYER_ENTERING_WORLD", vec![]);
+            // Build 12340 `0x5283a2`: the argument-less threat pair belongs to world entry.
+            script.fire_event("UNIT_THREAT_SITUATION_UPDATE", vec![]);
+            script.fire_event("UNIT_THREAT_LIST_UPDATE", vec![]);
             memo.entered_world = true;
         }
     } else if memo.entered_world {

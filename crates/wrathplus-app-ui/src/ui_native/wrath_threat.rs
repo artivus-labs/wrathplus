@@ -12,7 +12,12 @@ pub(crate) fn register(app: &mut App) {
     // Packet handlers run in WorldStage::Net; publish before this frame's Lua tick.
     app.init_resource::<WarningMoves>()
         .add_observer(on_cvar)
-        .add_systems(Update, feed.in_set(crate::app_core::schedule::UiFeed));
+        .add_systems(
+            Update,
+            feed.in_set(crate::app_core::schedule::UnitFeed)
+                .after(crate::app_core::schedule::AuraEvents)
+                .before(crate::ui_unit::WorldEntry),
+        );
 }
 
 /// `threatWarning`'s accepted moves: its change callback (`0x51d990`) runs `0x519df0`.
@@ -68,9 +73,9 @@ fn feed(
     let Some(mut script) = script else { return };
     let lists = group.map_or(0, |g| g.lists_applied);
     let seen = seen.get(&script);
-    // `0x519df0`'s argument-less pair: at world entry (`0x5283a2`), on `threatWarning`
-    // (`0x51d99d`) and per group list (`0x6d8db2`); per unit off the table's moves.
-    let (mut events, mut pairs) = (Vec::new(), 1);
+    // World entry owns its pair in `feed_units`; VM discovery is not world entry.
+    // `0x519df0` also runs on `threatWarning` and per group list (`0x6d8db2`).
+    let (mut events, mut pairs) = (Vec::new(), 0);
     if let Some((was, l, m)) = seen.as_mut() {
         // A count that ran backwards is a new session's, all of whose lists are new.
         pairs = lists.checked_sub(*l).unwrap_or(lists) + moves.0.wrapping_sub(*m);
@@ -80,6 +85,7 @@ fn feed(
         }
         (*l, *m) = (lists, moves.0);
     } else {
+        events = threat_events(&ThreatTable::default(), &state.0);
         *seen = Some((state.0.clone(), lists, moves.0));
     }
     let mut table = state.0.clone();
@@ -112,6 +118,11 @@ fn feed(
         script.fire_event("UNIT_THREAT_SITUATION_UPDATE", vec![]);
         script.fire_event("UNIT_THREAT_LIST_UPDATE", vec![]);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn feed_type() -> std::any::TypeId {
+    crate::ui_unit::aura_readers::system_type(feed)
 }
 
 #[cfg(test)]
@@ -153,12 +164,7 @@ mod tests {
                 3
             );
         }
-        let mut script = UiScript::new().unwrap();
-        script.set_unit_guids(&UnitGuids {
-            player: 1,
-            target: 2,
-            ..Default::default()
-        });
+        let script = UiScript::new().unwrap();
         script
             .run(
                 r#"LOG = {}
@@ -175,19 +181,36 @@ mod tests {
             .init_resource::<crate::net::GuidIndex>()
             .init_resource::<crate::app_core::group::GroupState>()
             .init_resource::<Frame>()
-            .configure_sets(Update, (WorldStage::Net, UiFeed, UiInput).chain());
+            .configure_sets(Update, (WorldStage::Net, UiFeed, UiInput).chain())
+            .configure_sets(Update, crate::app_core::schedule::UnitFeed.in_set(UiFeed));
         crate::net::wrath_threat::register(&mut app);
         register(&mut app);
-        app.add_systems(Update, packet.in_set(WorldStage::Net))
-            .add_systems(Update, tick.in_set(UiInput));
+        // Publish tokens in the authoritative phase, on the packet frame, not fixture setup.
+        fn tokens(mut script: NonSendMut<UiScript>, frame: Res<Frame>) {
+            if frame.0 == 2 {
+                script.set_unit_guids(&UnitGuids {
+                    player: 1,
+                    target: 2,
+                    ..Default::default()
+                });
+            }
+        }
+        app.add_systems(
+            Update,
+            tokens
+                .in_set(crate::app_core::schedule::AuraEvents)
+                .in_set(crate::app_core::schedule::UnitFeed),
+        )
+        .add_systems(Update, packet.in_set(WorldStage::Net))
+        .add_systems(Update, tick.in_set(UiInput));
         let log = |app: &mut App| {
             app.update();
             let s = app.world().non_send_resource::<UiScript>();
             let log = s.eval::<String>("local l = table.concat(LOG, ' ') LOG = {} return l");
             log.unwrap()
         };
-        // World entry's pair; the packet's unit then mob; a still frame; the cvar; a group list.
-        assert_eq!(log(&mut app), "SITU:nil LIST:nil");
+        // VM discovery is silent; the packet's unit then mob; a still frame; cvar; group list.
+        assert_eq!(log(&mut app), "");
         assert_eq!(log(&mut app), "SITU:player LIST:target");
         assert_eq!(log(&mut app), "");
         app.world_mut().trigger(crate::cvars::CvarChanged {

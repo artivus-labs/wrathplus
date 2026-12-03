@@ -29,6 +29,8 @@ fn startup_app() -> App {
     app.insert_resource(NetCommands(tx));
     crate::test_guids::with_aura_feed(&mut app, || {});
     app.add_plugins((UiUnitPlugin, crate::ui_pet_doll::UiPetDollPlugin));
+    crate::net::wrath_threat::register(&mut app);
+    crate::ui_native::wrath_threat::register(&mut app);
     let player = app
         .world_mut()
         .spawn((
@@ -78,6 +80,7 @@ fn startup_stat_and_health_feeds_are_declared_after_aura_events_without_a_cycle(
                 system_type(crate::ui_pet_doll::feed_pet_doll),
             ),
             ("feed_units", system_type(feed_units)),
+            ("threat", crate::ui_native::wrath_threat::feed_type()),
         ] {
             let matching: Vec<_> = systems
                 .iter()
@@ -240,6 +243,111 @@ fn first_health_callback_sees_group_feign_exemption_on_login_and_a_replacement_v
                 .unwrap(),
             1,
             "an unchanged snapshot emits no corrective health event"
+        );
+    }
+}
+
+#[test]
+fn threat_world_entry_pair_waits_for_the_player_and_rearms_after_exit() {
+    let mut app = startup_app();
+    new_vm(&mut app);
+    let player = app.world().resource::<GuidIndex>().0[&ME];
+    let store = app
+        .world_mut()
+        .entity_mut(player)
+        .take::<ObjectStore>()
+        .unwrap();
+    app.world()
+        .non_send_resource::<UiScript>()
+        .run(
+            r#"
+        LOG = {}
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("PLAYER_ENTERING_WORLD")
+        f:RegisterEvent("UNIT_THREAT_SITUATION_UPDATE")
+        f:RegisterEvent("UNIT_THREAT_LIST_UPDATE")
+        f:SetScript("OnEvent", function(_, e, unit)
+            if unit == nil then LOG[#LOG+1] = e end
+        end)
+    "#,
+        )
+        .unwrap();
+    let log = |app: &mut App| {
+        app.update();
+        app.world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("local s = table.concat(LOG, ' ') LOG = {} return s")
+            .unwrap()
+    };
+    assert_eq!(
+        log(&mut app),
+        "",
+        "VM discovery without a player is not entry"
+    );
+    app.world_mut().entity_mut(player).insert(store);
+    let entry = "PLAYER_ENTERING_WORLD UNIT_THREAT_SITUATION_UPDATE UNIT_THREAT_LIST_UPDATE";
+    assert_eq!(log(&mut app), entry);
+    assert_eq!(log(&mut app), "");
+    let store = app
+        .world_mut()
+        .entity_mut(player)
+        .take::<ObjectStore>()
+        .unwrap();
+    assert_eq!(log(&mut app), "");
+    app.world_mut().entity_mut(player).insert(store);
+    assert_eq!(log(&mut app), entry, "same VM, new world entry");
+}
+
+#[test]
+fn threat_callback_resolves_the_new_target_from_the_production_aura_feed() {
+    let mut app = startup_app();
+    new_vm(&mut app);
+    app.update(); // empty table and no target
+    app.world()
+        .non_send_resource::<UiScript>()
+        .run(
+            r#"
+        HITS = 0
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("UNIT_THREAT_LIST_UPDATE")
+        f:SetScript("OnEvent", function(_, _, unit)
+            if unit == "target" then HITS = HITS + 1 end
+        end)
+    "#,
+        )
+        .unwrap();
+    let target = app
+        .world_mut()
+        .spawn((
+            Guid(MEMBER),
+            ObjectStore(ObjectFields::default().into_created(ObjectType::Unit)),
+        ))
+        .id();
+    app.world_mut()
+        .resource_mut::<GuidIndex>()
+        .0
+        .insert(MEMBER, target);
+    *app.world_mut().resource_mut::<Selection>() = Selection {
+        guid: Some(MEMBER),
+        target: Some(target),
+        ..Default::default()
+    };
+    crate::net::handlers::dispatch(
+        app.world_mut(),
+        vec![wrathplus_protocol::SessionEvent::ThreatUpdate {
+            guid: MEMBER,
+            highest: Some(ME),
+            threats: vec![(ME, 100)],
+        }],
+    );
+    for _ in 0..2 {
+        app.update();
+        assert_eq!(
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<i64>("return HITS")
+                .unwrap(),
+            1
         );
     }
 }
