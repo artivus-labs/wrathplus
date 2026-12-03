@@ -19,12 +19,13 @@ const COST_KEYS: [&str; 7] = [
 /// lists its `SpellRuneCost.dbc` runes, Blood, Unholy, Frost, each nonzero one a
 /// `RUNE_COST_<RUNE>` term joined by a space; otherwise a `PowerDisplay.dbc` power fills
 /// `POWER_DISPLAY_COST` with its own string, and the rest the type's `<TYPE>_COST` key (types
-/// 0-6, anything else `HEALTH_COST`), the `_PER_TIME` form when it drains per second. A cost
+/// 0-6, anything else `HEALTH_COST`), the `_PER_TIME` form when `0x7ff100` drains. A cost
 /// under 1 with no drain prints nothing. `HAPPINESS_COST` has no enUS string, so that cell stays
 /// empty here; what the client prints for a missing key is unresolved.
 pub(super) fn cost_cell(
     d: &wrathplus_formats::SpellDisplay,
     resolved_cost: u32,
+    per_second: i32,
     catalog: &wrathplus_formats::SpellCatalog,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
@@ -44,7 +45,7 @@ pub(super) fn cost_cell(
     // The shared per-type divisor (`0x6e7130`), never a local `power_type == 1` test.
     let div = wrathplus_protocol::types::power_display_scale(d.power_type);
     let cost = i64::from(resolved_cost / div);
-    let per = i64::from(d.mana_per_second / div);
+    let per = i64::from(per_second as u32 / div);
     if cost < 1 && per <= 0 {
         return None;
     }

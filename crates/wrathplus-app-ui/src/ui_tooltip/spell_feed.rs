@@ -21,7 +21,8 @@ use crate::inventory::count_of;
 use crate::inventory::InventoryScope;
 use crate::items::Items;
 use crate::net::{NetCommands, Objects};
-use crate::spell::usable::{self, CostBasis};
+use crate::spell::resolve::{self, CostBasis};
+use crate::spell::usable;
 use crate::ui_trainer::TrainerTooltipSubjects;
 
 /// The unit a view's caster cells are computed against, the spell builder `0x52e610`'s fourth
@@ -170,31 +171,40 @@ pub(crate) fn build_view(
         unmodified_points: true,
         ..ctx
     };
-    // The cost cell (`0x52e8ad`): the resolved `power_cost`, named by power type (keys at
-    // `0x85416c`) and Health for a type outside 0..=4 (`0x52e8fc`: Bloodrage's -2), never a
-    // percentage. Rage shows wire ÷ 10, a per-second column adds `_PER_TIME`, and no cost at all
-    // leaves the cell empty. A pet with no unit costs -1 (`0x6e3233`), which shows as none.
-    let resolved_cost = match caster {
+    // The cost cell: `0x8012f0` and `0x7ff100` for the view's caster (`0x623bc7`, `0x623be4`),
+    // named by power type, never a percentage. A pet with no unit costs -1 (`0x801301`), which
+    // shows as none. The player's level term is its skill in the spell's line (`0x6dc330`), read
+    // only where the cost scales.
+    let mods = vctx.spell_mods;
+    let (resolved_cost, per_second) = match caster {
         ViewCaster::Player => vctx
             .store
-            .map_or(d.mana_cost, |s| usable::power_cost(d, s, vctx.spell_mods)),
-        ViewCaster::Pet(pet) => pet.map_or(0, |p| {
-            usable::power_cost_at(d, p, pet_level(Some(p)), vctx.spell_mods)
+            .map_or((d.mana_cost, d.mana_per_second as i32), |s| {
+                let level = resolve::cost_reads_level(d).then(|| d.skill_level(skill(d.id)));
+                let level = level.unwrap_or(0);
+                let per_second = resolve::per_second_cost(d, level, mods);
+                (resolve::power_cost_at(d, &s.0, level, mods), per_second)
+            }),
+        ViewCaster::Pet(pet) => pet.map_or((0, 0), |p| {
+            let level = pet_level(Some(p));
+            let per_second = resolve::per_second_cost(d, level, mods);
+            (resolve::power_cost_at(d, p, level, mods), per_second)
         }),
     };
-    // The player's cost reads its own level and percentage field; the pet's reads the pet's.
+    // The player's cost reads its percentage basis and its schools' cost modifiers; the pet's
+    // read the pet's.
     if matches!(caster, ViewCaster::Player) {
         let mut deps = deps.borrow_mut();
-        if usable::cost_reads_level(d) {
-            deps.unit(UnitField::Level);
-        }
-        match usable::cost_basis(d) {
+        match resolve::cost_basis(d) {
             CostBasis::None | CostBasis::Fixed(_) => {}
             CostBasis::BaseMana => deps.unit(UnitField::BaseMana),
             CostBasis::BaseHealth => deps.unit(UnitField::BaseHealth),
         }
+        if d.school_mask != 0 {
+            deps.unit(UnitField::CostMods);
+        }
     }
-    let cost = super::cost_cell::cost_cell(d, resolved_cost, &spells.catalog, vctx.get);
+    let cost = super::cost_cell::cost_cell(d, resolved_cost, per_second, &spells.catalog, vctx.get);
     // The range, cast and cooldown cells, 12340's (`super::cast_cells`). A melee row reads the
     // caster's and the auto-attack target's reaches; the pet views read the pet's own.
     let player_view = matches!(caster, ViewCaster::Player);
@@ -215,19 +225,18 @@ pub(crate) fn build_view(
         vctx.get,
     );
     let (cast_time, cooldown) = if super::cast_cells::has_cast_line(d) {
-        // The level term is `0x6e3130`'s; the player's is read only where the row scales by one.
-        if player_view
-            && spells
-                .cast_times
-                .get(d.casting_time_index)
-                .is_some_and(|row| row.reads_caster_level())
-        {
-            deps.borrow_mut().unit(UnitField::Level);
-        }
+        // The level term is `0x7ff070`'s: the player's skill in the spell's line (`0x6dc330`),
+        // read only where the row scales by one.
+        let scales = (spells.cast_times.get(d.casting_time_index))
+            .is_some_and(|row| row.reads_caster_level());
         let (level, haste_unit) = match caster {
             ViewCaster::Player => {
                 deps.borrow_mut().unit(UnitField::CastSpeed);
-                let level = vctx.store.and_then(|s| s.0.unit_level()).unwrap_or(0);
+                let level = if scales {
+                    d.skill_level(skill(d.id))
+                } else {
+                    0
+                };
                 (level, vctx.store.map(|s| &s.0))
             }
             ViewCaster::Pet(pet) => (pet_level(pet), pet),
@@ -246,8 +255,14 @@ pub(crate) fn build_view(
             .ranged
             .filter(|_| player_view)
             .map(|(delay, _)| (delay, ranged_time));
-        let mods = vctx.spell_mods;
-        let ms = super::cast_cells::cast_time_ms(d, spells, mods, level, haste_unit, player_ranged);
+        let ms = resolve::cast_time_ms(
+            d,
+            &spells.cast_times,
+            mods,
+            level,
+            haste_unit,
+            player_ranged,
+        );
         let cooldown_ms =
             super::cast_cells::cooldown_ms(d, mods, weapons.main_hand_delay, ranged_time);
         (
@@ -455,13 +470,15 @@ pub(super) fn reagent_state(
 }
 
 /// The pet unit's fields a pet view reads (`0x52e610` with the unit selector set): its level, the
-/// cost bases `0x612c50` reads, its form, and its and its melee target's reach and motion.
+/// cost bases and school cost modifiers `0x8012f0` reads, its form, and its and its melee target's
+/// reach and motion.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(super) struct PetInputs {
     guid: Option<u64>,
     level: u32,
     base_mana: u32,
     base_health: u32,
+    cost_mods: [u32; 14],
     form: u8,
     range_units: RangeSeen,
 }
@@ -483,6 +500,7 @@ impl PetInputs {
             level: p.unit_level().unwrap_or(0),
             base_mana: p.unit_base_mana().unwrap_or(0),
             base_health: p.unit_base_health().unwrap_or(0),
+            cost_mods: resolve::school_cost_fields(p),
             form: p.unit_shapeshift_form(),
             range_units,
         }

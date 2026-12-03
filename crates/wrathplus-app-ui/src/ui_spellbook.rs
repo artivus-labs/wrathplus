@@ -49,6 +49,14 @@ impl Plugin for UiSpellbookPlugin {
                 feed_spellbook
                     .in_set(UnitFeed)
                     .before(crate::ui_action::CooldownEvents),
+            )
+            // Before every unit feed, so a handler's GetSpellInfo reads this frame's caster.
+            .add_systems(
+                Update,
+                caster::feed_spell_caster
+                    .in_set(crate::app_core::schedule::UiFeed)
+                    .before(UnitFeed)
+                    .run_if(crate::app_core::ui_state::ingame_ui_up),
             );
     }
 }
@@ -74,6 +82,7 @@ fn load_skill_lines(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
     }
 }
 
+mod caster;
 mod catalog;
 pub(crate) use catalog::seed_spell_catalog;
 

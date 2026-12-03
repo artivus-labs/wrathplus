@@ -23,7 +23,8 @@ use crate::app_core::session::ObjectStore;
 use crate::app_core::state::Factions;
 use crate::items::Items;
 use crate::net::{NetCommands, Objects, Reputations};
-use crate::spell::{SpellModifiers, OP_COST};
+use crate::spell::resolve::power_cost;
+use crate::spell::SpellModifiers;
 use crate::target::{can_assist, can_attack};
 
 use crate::app_core::state::Spells;
@@ -462,79 +463,6 @@ pub fn spell_usable(
     (true, false)
 }
 
-/// The resolved power cost, `GetPowerCost 0x6e31b0`: `manaCost`, plus the signed
-/// `(level - baseLevel) * manaCostPerlevel` (only creature spells carry it), plus
-/// `ManaCostPercentage` of the reference's per-type basis (`0x612c50`): base health for health,
-/// base mana for mana, 1000 for rage, 100 for focus and energy, and 0 otherwise. Then
-/// `SPELLMOD_COST` through `0x6e6af0` (`6e32e3`), clamped at 0.
-/// The reference's per-school unit modifiers are not applied.
-///
-/// One cost for leg 12, the press-path gate and the tooltip, as `0x6e31b0` serves all six of its
-/// callers. The press-path gate refuses an unaffordable cast without sending anything
-/// (`0x609657`), so an unmodified cost refuses casts a talented character can afford.
-pub fn power_cost(d: &SpellDisplay, store: &ObjectStore, mods: &SpellModifiers) -> u32 {
-    // The level term reads `baseLevel` (`+0x70`), as `0x6e31b0` does, but the reference scales a
-    // caster value / 5 there (vmangos: the level / 5); only creature spells have a per-level cost.
-    power_cost_at(d, &store.0, store.0.unit_level().unwrap_or(0), mods)
-}
-
-/// [`power_cost`] against `unit`'s fields at the level term `level`, the value `0x6e31b0` reads
-/// through the caster's `[vtbl+0xa8]` over 5 (`6e3242`-`6e3254`). With the unit selector set, the
-/// tooltip's caster is the player's charm, else its summon (`6e31fe`-`6e3228`), whose own basis
-/// `0x612c50` is called (`6e327d`).
-pub fn power_cost_at(
-    d: &SpellDisplay,
-    unit: &wrathplus_protocol::ObjectFields,
-    level: u32,
-    mods: &SpellModifiers,
-) -> u32 {
-    let base = match cost_basis(d) {
-        CostBasis::None => 0,
-        CostBasis::BaseMana => unit.unit_base_mana().unwrap_or(0),
-        CostBasis::BaseHealth => unit.unit_base_health().unwrap_or(0),
-        CostBasis::Fixed(value) => value,
-    };
-    let level_delta = i64::from(level) - i64::from(d.base_level);
-    let cost = i64::from(d.mana_cost)
-        + level_delta * i64::from(d.mana_cost_per_level)
-        + i64::from(base) * i64::from(d.mana_cost_pct) / 100;
-    // The talent cut applies before the clamp at 0.
-    let cost = cost.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-    u32::try_from(mods.apply(d, OP_COST, cost)).unwrap_or(0)
-}
-
-/// What [`power_cost_at`] scales `d`'s percentage cost by: `0x612c50`, a jump table on the power
-/// type plus 2 (`612c53`-`612c5e`), on the caster's fields.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CostBasis {
-    /// No percentage, or a type the table sends to 0 (`612c97`): the cost reads no unit field.
-    None,
-    /// Mana: `UNIT_FIELD_BASE_MANA`, unit block `+0x270` (`612c65`-`612c6b`).
-    BaseMana,
-    /// Health (-2): `UNIT_FIELD_BASE_HEALTH`, unit block `+0x274` (`612c87`-`612c8d`).
-    BaseHealth,
-    /// A constant, not the pool: 1000 for rage (`612c7e`), 100 for focus and energy (`612c75`).
-    Fixed(u32),
-}
-
-pub fn cost_basis(d: &SpellDisplay) -> CostBasis {
-    if d.mana_cost_pct == 0 {
-        return CostBasis::None;
-    }
-    match d.power_type as i32 {
-        -2 => CostBasis::BaseHealth,
-        0 => CostBasis::BaseMana,
-        1 => CostBasis::Fixed(1000),
-        2 | 3 => CostBasis::Fixed(100),
-        _ => CostBasis::None,
-    }
-}
-
-/// Whether [`power_cost_at`]'s level term moves the cost: only a spell with a per-level cost.
-pub fn cost_reads_level(d: &SpellDisplay) -> bool {
-    d.mana_cost_per_level != 0
-}
-
 /// Whether the caster can afford `d`, for leg 12 (`0x6e3fba`) and the press-path gate
 /// (`0x60962c`): `UNIT_FIELD_POWER[type]`, or `UNIT_FIELD_HEALTH` for any negative PowerType
 /// (`0x609631`; Bloodrage's -2), against [`power_cost`].
@@ -551,6 +479,7 @@ pub(crate) fn can_afford(d: &SpellDisplay, store: &ObjectStore, mods: &SpellModi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spell::OP_COST;
     use wrathplus_protocol::types::Field;
     use wrathplus_protocol::ObjectFields;
 
@@ -868,6 +797,8 @@ mod tests {
             (3, 20),
             (4, 0),
             (5, 0),
+            (6, 200),
+            (7, 0),
         ];
         for (power_type, cost) in cases {
             let spell = SpellDisplay {
@@ -877,6 +808,52 @@ mod tests {
             };
             assert_eq!(power_cost(&spell, &store, &mods), cost, "type {power_type}");
         }
+        // Runes' basis is 1, which only a whole percentage shows.
+        let runes = SpellDisplay {
+            power_type: 5,
+            mana_cost_pct: 100,
+            ..Default::default()
+        };
+        assert_eq!(power_cost(&runes, &store, &mods), 1);
+        // The level term reads the level capped at MaxLevel (`0x71aa70`).
+        let levelled = SpellDisplay {
+            mana_cost: 10,
+            mana_cost_per_level: 2,
+            base_level: 10,
+            max_level: 20,
+            ..Default::default()
+        };
+        let level_60 = player(&[(at(Field::UnitLevel), 60)]);
+        assert_eq!(power_cost(&levelled, &level_60, &mods), 30);
+        // The schools' least flat modifier and least multiplier (fields 131.., 138..), absent ones
+        // 0: `(cost + flat) * (1 + mult)`, rounded to even.
+        let fire_frost = SpellDisplay {
+            mana_cost: 101,
+            school_mask: 0b0110,
+            ..Default::default()
+        };
+        assert_eq!(power_cost(&fire_frost, &store, &mods), 101);
+        let school = |flat: [i32; 2], mult: [f32; 2]| {
+            let (m, x) = (
+                at(Field::UnitPowerCostModifier),
+                at(Field::UnitPowerCostMultiplier),
+            );
+            player(&[
+                (m + 1, flat[0] as u32),
+                (m + 2, flat[1] as u32),
+                (x + 1, mult[0].to_bits()),
+                (x + 2, mult[1].to_bits()),
+                (m + 3, -50i32 as u32),
+            ])
+        };
+        assert_eq!(
+            power_cost(&fire_frost, &school([-11, 5], [0.0, 0.0]), &mods),
+            90
+        );
+        assert_eq!(
+            power_cost(&fire_frost, &school([0, 5], [-0.5, 0.25]), &mods),
+            50
+        );
     }
 
     /// A -30% cost cell turns an unaffordable 100-mana spell into an affordable 70 with 80 mana.
@@ -905,6 +882,27 @@ mod tests {
 
         mods.set(false, 5, OP_COST, -30);
         assert_eq!(power_cost(&d, &store, &mods), 70);
+        // The school's flat modifier comes first (`0x80146e`, then `0x8014ab`): (100 - 10) × 70%.
+        let flat = (at(Field::UnitPowerCostModifier), -10i32 as u32);
+        let modified = ObjectStore(ObjectFields::from_pairs(&[flat]));
+        let physical = SpellDisplay {
+            spell_family: 3,
+            spell_family_flags: 1 << 5,
+            mana_cost: 100,
+            school_mask: 1,
+            ..Default::default()
+        };
+        assert_eq!(power_cost(&physical, &modified, &mods), 63);
+        // The per-second cost takes the percentage alone (`0x7ff160`): 50 × 70%, the flat ignored.
+        mods.set(true, 5, OP_COST, -40);
+        let drain = SpellDisplay {
+            mana_per_second: 50,
+            mana_per_second_per_level: 1,
+            base_level: 10,
+            ..physical
+        };
+        let per_second = |level| crate::spell::resolve::per_second_cost(&drain, level, &mods);
+        assert_eq!((per_second(10), per_second(20)), (35, 42));
         assert!(
             can_afford(&d, &store, &mods),
             "the talent brings it inside the pool, so TryCast must send the cast"

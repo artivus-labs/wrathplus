@@ -93,6 +93,7 @@ const COL_MANA_COST: usize = 32;
 const COL_MANA_COST_PCT: usize = 156;
 const COL_MANA_COST_PER_LEVEL: usize = 33;
 const COL_MANA_PER_SECOND: usize = 34;
+const COL_MANA_PER_SECOND_PER_LEVEL: usize = 35;
 /// `rangeIndex` (`+0x90`), resolved by `GetMinMaxRange` (`0x7ff480`).
 const COL_RANGE_INDEX: usize = 36;
 /// `modalNextSpell` (`+0x98`): 52 of its 57 nonzero rows are hunter shots naming Auto Shot.
@@ -292,7 +293,8 @@ pub const SPELL_EFFECT_PROSPECTING: u32 = 127;
 /// `Spell.dbc` joined with `SpellIcon.dbc`, plus the learn-spell map: a trainer offers a learn
 /// wrapper, and [`Self::learned_spell`] follows it to the ability it teaches.
 pub struct SpellCatalog {
-    spells: HashMap<u32, SpellDisplay>,
+    /// Shared, so a resolver the UI keeps can read the rows ([`Self::displays`]).
+    spells: std::sync::Arc<HashMap<u32, SpellDisplay>>,
     learned_spell: HashMap<u32, u32>,
     /// Learn effects in slot order, for spells that have any.
     learn_effects: HashMap<u32, Vec<LearnEffect>>,
@@ -327,7 +329,7 @@ impl SpellCatalog {
             })
             .collect();
         Self {
-            spells,
+            spells: spells.into(),
             learned_spell,
             learn_effects,
             declared_language: HashMap::new(),
@@ -365,6 +367,11 @@ impl SpellCatalog {
 
     pub fn get(&self, id: u32) -> Option<&SpellDisplay> {
         self.spells.get(&id)
+    }
+
+    /// Every row by id, shared.
+    pub fn displays(&self) -> std::sync::Arc<HashMap<u32, SpellDisplay>> {
+        self.spells.clone()
     }
 
     /// The dispel class's name, for the aura tooltip and the debuff border's `debuffType`; `None`
@@ -611,6 +618,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 mana_cost_pct: u32_at(r, COL_MANA_COST_PCT).unwrap_or(0),
                 mana_cost_per_level: u32_at(r, COL_MANA_COST_PER_LEVEL).unwrap_or(0),
                 mana_per_second: u32_at(r, COL_MANA_PER_SECOND).unwrap_or(0),
+                mana_per_second_per_level: u32_at(r, COL_MANA_PER_SECOND_PER_LEVEL).unwrap_or(0),
                 rune_cost_id: u32_at(r, COL_RUNE_COST_ID).unwrap_or(0),
                 power_display_id: u32_at(r, COL_POWER_DISPLAY_ID).unwrap_or(0),
                 range_index: u32_at(r, COL_RANGE_INDEX).unwrap_or(0),
@@ -719,7 +727,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
         );
     }
     Ok(SpellCatalog {
-        spells,
+        spells: spells.into(),
         learned_spell,
         learn_effects,
         declared_language,
