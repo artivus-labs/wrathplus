@@ -186,7 +186,7 @@ fn install_frame_methods(lua: &Lua) -> mlua::Result<()> {
 fn install_trusted_secure_environment(lua: &Lua) -> mlua::Result<()> {
     let handler =
         lua.create_function(|lua, msg: Value| match super::stdlib::error_handler(lua) {
-            Some(h) => h.call::<()>(msg),
+            Some(h) => super::raise::call_handler(lua, &h, msg),
             None => Ok(()),
         })?;
     lua.load(

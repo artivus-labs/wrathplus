@@ -632,6 +632,7 @@ fn run_files(lua: &Lua, name: &str, read: &Reader, files: &[String], toc: &mut S
                 name,
                 &bytes,
                 &crate::script::addon_chunk_name(name, file),
+                true,
             ) {
                 let msg = format!("LoadAddOn: {name}/{file}: {e}");
                 super::stdlib::record_load_raise(lua, &msg, &e);
@@ -686,7 +687,7 @@ fn run_chunk(lua: &Lua, bytes: &[u8], name: &str) -> mlua::Result<()> {
         .strip_prefix("@Interface\\AddOns\\")
         .and_then(|rest| rest.split('\\').next());
     match addon_name {
-        Some(addon_name) => run_addon_chunk(lua, addon_name, bytes, name),
+        Some(addon_name) => run_addon_chunk(lua, addon_name, bytes, name, false),
         None => lua
             .load(crate::source::chunk(bytes))
             .set_name(name)
@@ -697,12 +698,13 @@ fn run_chunk(lua: &Lua, bytes: &[u8], name: &str) -> mlua::Result<()> {
 
 const REG_ADDON_PRIVATE_TABLES: &str = "__wrathplus_addon_private_tables";
 
-/// Execute an addon file with build 12340's chunk arguments, `(addon_name, private_table)`.
+/// Run an addon file with 12340's `(addon_name, private)` arguments, as [`super::raise::call`].
 pub(crate) fn run_addon_chunk(
     lua: &Lua,
     addon_name: &str,
     bytes: &[u8],
     name: &str,
+    at_raise: bool,
 ) -> mlua::Result<()> {
     let function = lua
         .load(crate::source::chunk(bytes))
@@ -725,7 +727,7 @@ pub(crate) fn run_addon_chunk(
             private
         }
     };
-    function.call((addon_name, private))
+    super::raise::call(lua, &function, (addon_name, private), at_raise)
 }
 
 /// Record a demand-load error as the startup walk does ([`super::UiScript::report_script_error`]):

@@ -2,7 +2,7 @@
 //!
 //! - [`sandbox`]: no filesystem, OS or native reach (`io`, `os`, `package`, `require`, `dofile`,
 //!   `loadfile`, `load`, `module` and `debug` removed), the reference's `debugstack` and
-//!   `debuglocals`, and a text-only `loadstring`.
+//!   `debuglocals` ([`locals`]), and a text-only `loadstring`.
 //! - [`install`]: the bare globals (string, table and math aliases, the `debug*` family, the
 //!   error-handler pair), `bit`, `time` and `date`, the clock and zone getters
 //!   ([`super::clock`], [`super::zone_text`]), and a `string.format` that accepts positional
@@ -14,17 +14,19 @@ use mlua::{Lua, Value, Variadic};
 
 #[path = "stdlib_guards.rs"]
 mod guards;
+#[path = "stdlib_locals.rs"]
+mod locals;
 #[path = "stdlib_strings.rs"]
 mod strings;
 #[path = "stdlib_time.rs"]
 mod time;
 
-pub(super) use guards::{install_wrath_budget_guards, record_load_raise};
+pub(super) use guards::{install_wrath_budget_guards, record_load_raise, stock_message};
 
 /// An mlua error's bare Lua message, as `loadstring` returns it: without the `syntax error: ` or
 /// `runtime error: ` word mlua's `Display` adds and the reference never does.
 pub(super) fn lua_message(e: &mlua::Error) -> String {
-    match e {
+    match super::raise::untagged(e) {
         mlua::Error::SyntaxError { message, .. } => message.clone(),
         mlua::Error::RuntimeError(m) => m.clone(),
         other => other.to_string(),
@@ -44,54 +46,7 @@ pub(super) fn sandbox(lua: &Lua) -> mlua::Result<()> {
         g.set(name, Value::Nil)?;
     }
 
-    {
-        g.set(
-            "debuglocals",
-            lua.create_function(|lua, level: Option<usize>| {
-                // Inspect primitive locals only; never call tostring/metamethods on addon objects.
-                let level = level.unwrap_or(1).min(MAX_DEBUGSTACK_LEVELS);
-                let mut lines = Vec::new();
-                unsafe {
-                    lua.exec_raw::<()>((), |state| {
-                        let mut ar = std::mem::zeroed();
-                        if mlua::ffi::lua_getstack(state, (level + 1) as i32, &mut ar) != 0 {
-                            for index in 1..=128 {
-                                let name = mlua::ffi::lua_getlocal(state, &ar, index);
-                                if name.is_null() {
-                                    break;
-                                }
-                                let name = std::ffi::CStr::from_ptr(name).to_string_lossy();
-                                let text = match mlua::ffi::lua_type(state, -1) {
-                                    mlua::ffi::LUA_TNIL => "nil".to_owned(),
-                                    mlua::ffi::LUA_TBOOLEAN => {
-                                        (mlua::ffi::lua_toboolean(state, -1) != 0).to_string()
-                                    }
-                                    mlua::ffi::LUA_TNUMBER => {
-                                        mlua::ffi::lua_tonumber(state, -1).to_string()
-                                    }
-                                    mlua::ffi::LUA_TSTRING => {
-                                        let mut len = 0;
-                                        let ptr = mlua::ffi::lua_tolstring(state, -1, &mut len);
-                                        String::from_utf8_lossy(std::slice::from_raw_parts(
-                                            ptr as *const u8,
-                                            len.min(1024),
-                                        ))
-                                        .into_owned()
-                                    }
-                                    _ => "<object>".to_owned(),
-                                };
-                                if !name.starts_with('(') {
-                                    lines.push(format!("{name} = {text}"));
-                                }
-                                mlua::ffi::lua_pop(state, 1);
-                            }
-                        }
-                    })?;
-                }
-                Ok(lines.join("\n"))
-            })?,
-        )?;
-    }
+    locals::install(lua)?;
 
     // debugstack([start [, count1 [, count2]]]): the reference's traceback, frames only, in Lua
     // 5.0's wording. There is no `stack traceback:` header and line 1 is the caller's frame:
@@ -467,31 +422,28 @@ fn traceback_frame(d: &mlua::Debug) -> String {
 /// Frames print while the level is `<= start + count1` (`0x703857`, `jbe`); then a failed
 /// `getstack(level + count2)` probe prints that level as an ordinary frame, else `"...\n"` and
 /// the last `count2` follow. So `count1 = 1` gives two frames on a two-deep stack, not one.
+/// Levels count as the reference's do ([`super::raise::reference_levels`]).
 fn traceback_frames(lua: &Lua, start: usize, count1: usize, count2: usize) -> String {
+    let levels = super::raise::reference_levels(lua);
+    let exists = |level: usize| level < levels.len();
     let mut out = String::new();
     let mut level = start;
     let mut first_part = true;
-    while lua.inspect_stack(level, |_| ()).is_some() {
+    while exists(level) {
         level = level.saturating_add(1);
         if level > start.saturating_add(count1) && first_part {
             first_part = false;
-            if lua
-                .inspect_stack(level.saturating_add(count2), |_| ())
-                .is_none()
-            {
+            if !exists(level.saturating_add(count2)) {
                 level = level.saturating_sub(1); // nothing to elide: print this level after all
             } else {
                 out.push_str("...\n");
-                while lua
-                    .inspect_stack(level.saturating_add(count2), |_| ())
-                    .is_some()
-                {
+                while exists(level.saturating_add(count2)) {
                     level = level.saturating_add(1);
                 }
             }
             continue;
         }
-        if let Some(f) = lua.inspect_stack(level.saturating_sub(1), traceback_frame) {
+        if let Some(f) = lua.inspect_stack(levels[level - 1], traceback_frame) {
             out.push_str(&f);
             out.push('\n');
         }

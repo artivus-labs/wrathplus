@@ -467,14 +467,15 @@ fn runscript_swallows_a_bad_argument_instead_of_raising() {
     );
 }
 
-/// A raise inside the snippet stays there: `0x704ae0` runs it under `lua_pcall` (`0x704b68`) with
-/// the registry's error handler (`0x704afe`), and calls that handler for a compile failure too
-/// (`0x704b42`).
+/// A raise inside the snippet stays there: `0x819210` runs it under `lua_pcall` with the registry's
+/// error handler as `errfunc` (`0x8192cd`), and hands that handler a compile failure too
+/// (`0x819277`).
 #[test]
 fn a_runscript_error_reaches_the_handler_and_not_the_caller() {
     let mut s = script();
     s.run(
-        "WrathPlusAfter = 0
+        "Heard = {} seterrorhandler(function(m) Heard[#Heard + 1] = m end)
+         WrathPlusAfter = 0
          RunScript('error(\"inner\")')
          RunScript('this is not lua')
          WrathPlusAfter = 1",
@@ -497,6 +498,23 @@ fn a_runscript_error_reaches_the_handler_and_not_the_caller() {
         errs[1].starts_with("[string \"this is not lua\"]:1:"),
         "a compile failure is reported under the same name, undecorated: {errs:?}"
     );
+    // The raise is heard at once; the compile failure after, from the drain (`0x819277`).
+    let heard = "return table.concat(Heard, ' | ')";
+    assert_eq!(
+        s.eval::<String>(heard).unwrap(),
+        "[string \"error(\"inner\")\"]:1: inner"
+    );
+    s.dispatch_script_errors_to_handler();
+    assert!(s
+        .eval::<String>(heard)
+        .unwrap()
+        .contains(" | [string \"this is not lua\"]:1:"));
+    // A file's raise is heard at the raise too (`0x818d6c`), and its report queues nothing more.
+    let e = s.run_chunk_named(b"error('file')", "@Interface\\AddOns\\P\\P.lua");
+    assert_eq!(s.eval::<i64>("return #Heard").unwrap(), 3);
+    s.report_load_raise("P/P.lua", &e.expect_err("raises"));
+    s.dispatch_script_errors_to_handler();
+    assert_eq!(s.eval::<i64>("return #Heard").unwrap(), 3);
 }
 
 /// Build 12340's debug family: six bind the `return 0` stub `0x8e5250` and answer nothing; the

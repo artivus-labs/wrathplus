@@ -58,11 +58,18 @@ fn message_shows_the_script_errors_dialog_carrying_its_text() {
 #[test]
 fn error_message_returns_its_argument_and_message_shows_the_dialog_itself() {
     wrathplus_formats::wow_data_or_skip!();
-    let s = basic_controls();
+    let mut s = basic_controls();
     assert_eq!(
         s.eval::<String>(r#"return _ERRORMESSAGE("boom")"#).unwrap(),
         "boom",
         "the ref returns `message` — a caller may chain on it"
+    );
+    // Called directly, not from `0x819730`, `debuglocals` answers nothing (`0x819a6d`), and the
+    // stock report's `format` refuses that nil (`Blizzard_DebugTools.lua:432`), as 12340's does.
+    let direct = s.take_errors();
+    assert!(
+        !direct.is_empty() && direct.iter().all(|e| e.contains("bad argument #6")),
+        "{direct:?}"
     );
 
     // 3.3.5's `message` fills `BasicScriptErrors` itself; only the handler `seterrorhandler`
@@ -99,8 +106,8 @@ fn error_message_is_the_installed_handler_and_the_host_channel_stays_sighted() {
             .unwrap(),
         "the reference's own default handler is installed"
     );
-    // An addon's pcall wrapper reports through `geterrorhandler()`.
-    s.run(r#"geterrorhandler()("reported")"#).unwrap();
+    // A raise reports through it, with its locals (a direct call has none: see above).
+    s.run(r#"RunScript('error("reported")')"#).unwrap();
     let report = |s: &UiScript| -> (bool, bool, String) {
         s.eval(
             r#"return IsAddOnLoaded("Blizzard_DebugTools") == 1, ScriptErrorsFrame:IsVisible() == 1,
@@ -123,6 +130,19 @@ fn error_message_is_the_installed_handler_and_the_host_channel_stays_sighted() {
     s.run("BrokenProbe = CreateFrame('Frame') BrokenProbe:RegisterEvent('ERROR_PROBE') BrokenProbe:SetScript('OnEvent', function() error('fault') end)")
         .unwrap();
     s.fire_event("ERROR_PROBE", vec![]);
+    // Filed at the raise, the stack from `DEBUGLOCALS_LEVEL = 4` on: the raiser, then the script.
+    let filed = "return #ScriptErrorsFrame.order, ScriptErrorsFrame.order[2]";
+    let (n, stack): (i64, String) = s.eval(filed).unwrap();
+    assert_eq!(n, 2, "filed before any drain");
+    assert!(
+        stack.starts_with("[C]: in function `error'\n[string \"(chunk)\"]:1: in function <"),
+        "{stack}"
+    );
+    // The same level's locals: `error`'s own C frame, its one stack slot unnamed (`0x819300`).
+    let locals = s
+        .eval::<String>("return ScriptErrorsFrame.locals[2]")
+        .unwrap();
+    assert_eq!(locals, "(*temporary) = \"fault\"\n");
     assert!(
         s.errors().iter().any(|e| e.contains("fault")),
         "engine-caught errors stay on the host channel: {:?}",
@@ -132,9 +152,13 @@ fn error_message_is_the_installed_handler_and_the_host_channel_stays_sighted() {
     s.tick(0.016);
     assert_eq!(
         // The frame's own table: `_ScriptErrorsFrame` is a file local (`Blizzard_DebugTools.lua:369`).
-        s.eval::<i64>("return #ScriptErrorsFrame.order").unwrap(),
-        2,
-        "and the dispatch files it beside the first report"
+        s.eval::<i64>(
+            "local n = 0 for i, m in ipairs(ScriptErrorsFrame.messages) do \
+             if m:find('fault', 1, true) then n = n + ScriptErrorsFrame.count[i] end end return n"
+        )
+        .unwrap(),
+        1,
+        "and neither the drain nor the next frame files it again"
     );
 }
 

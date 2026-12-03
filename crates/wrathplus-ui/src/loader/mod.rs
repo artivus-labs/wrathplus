@@ -399,7 +399,9 @@ impl Loader<'_> {
             .flatten()
             .filter(|name| !name.is_empty());
         if let Some(addon_name) = self.addon_owner.as_deref().or(inferred_owner) {
-            return crate::script::addon::run_addon_chunk(self.lua, addon_name, chunk, &name);
+            return crate::script::addon::run_addon_chunk(
+                self.lua, addon_name, chunk, &name, false,
+            );
         }
         self.run_named(chunk, &name)
     }
@@ -407,13 +409,10 @@ impl Loader<'_> {
     /// Run a chunk under a complete chunk name, for a producer whose name is not a path.
     fn run_named(&self, chunk: &[u8], name: &str) -> mlua::Result<()> {
         if let Some(addon_name) = self.addon_owner.as_deref() {
-            return crate::script::addon::run_addon_chunk(self.lua, addon_name, chunk, name);
+            return crate::script::addon::run_addon_chunk(self.lua, addon_name, chunk, name, false);
         }
-        self.lua
-            .load(chunk)
-            .set_name(name)
-            .set_mode(mlua::ChunkMode::Text)
-            .exec()
+        let chunk = self.lua.load(chunk).set_name(name);
+        chunk.set_mode(mlua::ChunkMode::Text).exec()
     }
 
     fn model(&self) -> mlua::AppDataRefMut<'_, crate::script::Model> {

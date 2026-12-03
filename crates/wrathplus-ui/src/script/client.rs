@@ -108,9 +108,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     //    `[string "…"]`, as `loadstring`'s default does.
     // 2. An argument that is neither a string nor a number, or is empty, is a silent no-op, never
     //    a raise (`0x48b98f`, `0x48b99f`, `0x48b9a1`); `lua_isstring` (`0x6f3510`) passes a number.
-    // 3. An error never reaches the caller: `0x704ae0` runs the chunk under `lua_pcall` with the
-    //    registered error handler (`0x704b68`), and a compile failure goes to the same handler
-    //    (`0x704b42`).
+    // 3. An error never reaches the caller: `0x819210` runs the chunk under `lua_pcall` with the
+    //    registered error handler as `errfunc` (`0x8192cd`), and hands a compile failure to the
+    //    same handler after (`0x819277`).
     // 4. It returns zero values on every path.
     g.set(
         "RunScript",
@@ -126,12 +126,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             }
             // The chunk name is the source bytes as given (1).
             let name = String::from_utf8_lossy(&raw).into_owned();
-            if let Err(e) = lua
+            let chunk = lua
                 .load(&*raw)
                 .set_name(name)
-                .set_mode(mlua::ChunkMode::Text)
-                .exec()
-            {
+                .set_mode(mlua::ChunkMode::Text);
+            let ran = chunk.into_function();
+            if let Err(e) = ran.and_then(|f| super::raise::protected_call(lua, &f, ())) {
                 lua.app_data_mut::<crate::script::Model>()
                     .expect("model")
                     .record_script_error_as(super::stdlib::lua_message(&e), &e);
