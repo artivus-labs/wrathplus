@@ -199,6 +199,21 @@ pub struct CursorMacro {
 /// take changes. Call it after `model.cursor` holds the new payload; an action hop keeps the grid
 /// up rather than hiding and reshowing it.
 pub(crate) fn queue_cursor_update(model: &mut Model) {
+    // 12340 locks/unlocks the source at each cursor mutation (0x5137d0/0x513800),
+    // even when a callback takes and releases it before the next host feed.
+    let held = match &model.cursor {
+        Some(CursorPayload::GuildBankItem(item)) => Some((item.tab, item.slot)),
+        _ => None,
+    };
+    if model.cursor_bank_held != held {
+        for _ in model.cursor_bank_held.into_iter().chain(held) {
+            model
+                .pending_events
+                .push(("GUILDBANK_ITEM_LOCK_CHANGED".into(), Vec::new()));
+        }
+        model.cursor_bank_held = held;
+    }
+
     model
         .pending_events
         .push(("CURSOR_UPDATE".to_string(), Vec::new()));

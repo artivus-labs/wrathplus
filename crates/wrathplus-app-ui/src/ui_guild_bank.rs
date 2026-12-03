@@ -312,7 +312,6 @@ pub(crate) fn feed_guild_bank(
     self_q: Query<&ObjectStore, With<SelfPlayer>>,
     commands: Res<NetCommands>,
     mut last: Local<crate::app_core::vm_memo::VmMemo<Option<WrathGuildBankView>>>,
-    mut last_held: Local<crate::app_core::vm_memo::VmMemo<Option<(u8, u8)>>>,
 ) {
     let Some(mut script) = script else {
         return;
@@ -349,18 +348,6 @@ pub(crate) fn feed_guild_bank(
         if let Some(command) = crate::ui_items::guild_bank_deposit(open.banker, tab, bag, slot) {
             let _ = commands.0.send(command);
         }
-    }
-    // A bank slot is locked while its item rides the cursor: the pickup's lock (`0x5137d0`) and
-    // the release's unlock (`0x513800`, `ClearCursor`'s `0x519406`) fire the event, once per edge;
-    // 12340's releases that unlock again after `ClearCursor` (`0x5a5612`, `0x5a74cc`) fire twice.
-    let held = match script.cursor_payload() {
-        Some(wrathplus_ui::script::CursorPayload::GuildBankItem(h)) => Some((h.tab, h.slot)),
-        _ => None,
-    };
-    let last_held = last_held.get(&script);
-    if *last_held != held {
-        *last_held = held;
-        script.fire_event("GUILDBANK_ITEM_LOCK_CHANGED", vec![]);
     }
     let level = self_q
         .iter()

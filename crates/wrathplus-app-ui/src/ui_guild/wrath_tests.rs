@@ -135,8 +135,19 @@ fn the_roster_reaches_the_shared_owner_and_keeps_its_bank_words_and_the_log_is_r
     assert_eq!(fired(&mut app, None), 1, "once per answer");
     dispatch(&mut app, &mut adapter, 0x3ff, &log);
     assert_eq!(fired(&mut app, None), 2, "every name cached: at once");
+    // A completed NEGATIVE reply has no display name, but must release the log callback.
+    app.world_mut()
+        .resource_mut::<NameCache>()
+        .insert_player(0x11, String::new(), None);
+    dispatch(&mut app, &mut adapter, 0x3ff, &log);
+    assert_eq!(
+        fired(&mut app, None),
+        3,
+        "negative answer completes the log"
+    );
+    assert_eq!(fired(&mut app, None), 3, "negative completion fires once");
     dispatch(&mut app, &mut adapter, 0x3ff, &[0]);
-    assert_eq!(fired(&mut app, None), 3, "an empty answer still fires");
+    assert_eq!(fired(&mut app, None), 4, "an empty answer still fires");
 
     crate::net::handlers::dispatch(
         app.world_mut(),

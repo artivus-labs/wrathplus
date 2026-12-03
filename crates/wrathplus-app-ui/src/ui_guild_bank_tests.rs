@@ -463,6 +463,9 @@ fn a_held_bank_item_fires_the_lock_on_pickup_and_release() {
         let s = app.world_mut().non_send_resource_mut::<UiScript>();
         s.run(lua).unwrap();
         app.update();
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .tick(0.0);
         let s = app.world().non_send_resource::<UiScript>();
         s.eval::<i64>("return n").unwrap()
     };
@@ -471,4 +474,12 @@ fn a_held_bank_item_fires_the_lock_on_pickup_and_release() {
     assert_eq!(after(&mut app, ""), 1, "held: no new edge");
     assert_eq!(after(&mut app, "ClearCursor()"), 2);
     assert_eq!(after(&mut app, "SplitGuildBankItem(1, 1, 2)"), 3);
+    assert_eq!(
+        after(
+            &mut app,
+            "ClearCursor() PickupGuildBankItem(1, 1) ClearCursor()"
+        ),
+        6
+    );
+    assert_eq!(after(&mut app, ""), 6);
 }

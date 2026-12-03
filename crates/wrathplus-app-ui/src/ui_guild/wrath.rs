@@ -131,10 +131,13 @@ fn feed_events(
     );
     // The answer's handler (`0x5ca6a0`) counts each player name it lacks (`0x5ca795`, `0x5ca7df`)
     // and fires once the last lands (`0x5ca460`), or at once when none was missing (`0x5ca857`).
-    let named =
-        guild.log.iter().zip(&rows).all(|(e, r)| {
-            r.player1.is_some() && (e.other.unwrap_or(0) == 0 || r.player2.is_some())
-        });
+    // Completion is independent of display-name availability: a negative reply is answered.
+    let named = guild.log.iter().all(|e| {
+        names.answered_player_name(e.player).is_some()
+            && e.other
+                .filter(|&g| g != 0)
+                .is_none_or(|g| names.answered_player_name(g).is_some())
+    });
     let (last, reset) = last.get_reset(&script);
     if reset || last.as_ref() != Some(&rows) {
         *last = Some(rows.clone());
