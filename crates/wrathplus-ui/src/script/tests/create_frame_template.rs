@@ -504,7 +504,7 @@ fn an_empty_scroll_child_is_reported() {
 /// after `LOADING` clears at `0x490421`), and `CreateFrame` reaches it through `0x812fa0`.
 #[test]
 fn a_visible_frame_fires_onshow_once_after_its_onload() {
-    let s = script();
+    let mut s = script();
     register(
         &s,
         r#"<Ui>
@@ -565,4 +565,24 @@ fn a_visible_frame_fires_onshow_once_after_its_onload() {
             "show:PostHost"
         ]
     );
+
+    // A post-load `OnShow` that raises rides the load report, as `OnLoad`'s error does: the error
+    // handler hears it once, from the host's report, not at the raise as well.
+    s.dispatch_script_errors_to_handler();
+    s.run("Heard = 0 seterrorhandler(function() Heard = Heard + 1 end)")
+        .unwrap();
+    let doc = crate::framexml::parse(
+        r#"<Ui><Frame name="PostRaiser"><Scripts>
+             <OnShow>error("post-load show")</OnShow>
+           </Scripts></Frame></Ui>"#,
+    )
+    .unwrap();
+    let report = crate::loader::load(&s, &doc, &|_| None);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(s.eval::<i64>("return Heard").unwrap(), 0);
+    for e in &report.errors {
+        s.report_script_error(e);
+    }
+    s.dispatch_script_errors_to_handler();
+    assert_eq!(s.eval::<i64>("return Heard").unwrap(), 1);
 }

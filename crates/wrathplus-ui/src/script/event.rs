@@ -199,7 +199,8 @@ fn fire_recorded(lua: &Lua, id: u32, script: &str, extra: Vec<Value>) {
 }
 
 /// The post-load's show (12340 `0x490563`-`0x49058b`): a frame visible after its `OnLoad` runs
-/// its `OnShow` slot alone, without the show notify's raise or focus.
+/// its `OnShow` slot alone, without the show notify's raise or focus. Its error rides the load
+/// report to the deferred dispatch, as `OnLoad`'s does, so the handler hears it once.
 pub(crate) fn fire_post_load_show(lua: &Lua, wrapper: &Table) -> mlua::Result<()> {
     let id = super::object::decode_id(wrapper)?;
     let visible = {
@@ -209,7 +210,7 @@ pub(crate) fn fire_post_load_show(lua: &Lua, wrapper: &Table) -> mlua::Result<()
             .is_some_and(|f| f.effective_visible)
     };
     if visible {
-        fire(lua, id, "OnShow", None, Vec::new())
+        fire_at(lua, id, "OnShow", None, Vec::new(), false)
     } else {
         Ok(())
     }
@@ -236,6 +237,18 @@ fn fire(
     event_name: Option<&str>,
     extra: Vec<Value>,
 ) -> mlua::Result<()> {
+    fire_at(lua, id, script, event_name, extra, true)
+}
+
+/// [`fire`], the error handler hearing a raise at once only when `at_raise`.
+fn fire_at(
+    lua: &Lua,
+    id: u32,
+    script: &str,
+    event_name: Option<&str>,
+    extra: Vec<Value>,
+    at_raise: bool,
+) -> mlua::Result<()> {
     let scripts: Table = lua.named_registry_value(REG_SCRIPTS)?;
     let func: Function = match scripts.get::<Value>(id)? {
         Value::Table(per) => match per.get::<Value>(script)? {
@@ -250,7 +263,7 @@ fn fire(
     // when the guard drops, unwinds included.
     let _fire =
         super::handler_prof::armed().then(|| super::handler_prof::Fire::open(lua, id, script));
-    invoke_with_arguments(lua, wrapper, &func, event_name, extra, true)
+    invoke_with_arguments(lua, wrapper, &func, event_name, extra, at_raise)
 }
 
 /// Invoke one engine handler with build 12340's ABI, for the loader's `OnLoad`: its error rides
