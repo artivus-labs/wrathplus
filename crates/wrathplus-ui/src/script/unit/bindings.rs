@@ -5,7 +5,7 @@
 
 use mlua::{Lua, Value};
 
-use super::super::binding_abi::flag;
+use super::super::binding_abi::{flag, optional_string, string_arg};
 use super::super::calls::ScriptCall;
 use super::super::Model;
 use super::{
@@ -75,8 +75,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     // Not `UnitExists`: an out-of-range party member exists through its roster entry, unseen.
     g.set(
         "UnitIsVisible",
-        lua.create_function(|lua, token: Option<String>| {
-            unit_predicate(lua, &token, |u| u.has_object)
+        lua.create_function(|lua, token: Value| {
+            unit_predicate(lua, &optional_string(lua, &token), |u| u.has_object)
         })?,
     )?;
 
@@ -195,8 +195,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     // dead unit is not one. No feed sets `corpse_object`, so this answers nil.
     g.set(
         "UnitIsCorpse",
-        lua.create_function(|lua, token: Option<String>| {
-            unit_predicate(lua, &token, |u| u.corpse_object)
+        lua.create_function(|lua, token: Value| {
+            unit_predicate(lua, &optional_string(lua, &token), |u| u.corpse_object)
         })?,
     )?;
 
@@ -386,8 +386,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "UnitIsPlayer",
-        lua.create_function(|lua, token: Option<String>| {
-            unit_predicate(lua, &token, |u| u.is_player)
+        lua.create_function(|lua, token: Value| {
+            unit_predicate(lua, &optional_string(lua, &token), |u| u.is_player)
         })?,
     )?;
     // UnitIsPlusMob(unit) (`0x516d40`): `UNIT_FIELD_FLAGS` bit 0x40, never the creature rank
@@ -689,8 +689,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     // resolves to no unit, never nil.
     g.set(
         "UnitClassification",
-        lua.create_function(|lua, token: Option<String>| {
-            let rank = with_unit(lua, &token, 0u32, |u| u.rank)?;
+        lua.create_function(|lua, token: Value| {
+            let rank = with_unit(lua, &optional_string(lua, &token), 0u32, |u| u.rank)?;
             Ok(classification_word(rank).to_string())
         })?,
     )?;
@@ -699,8 +699,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     // charmed unit answers 1 and its charmer nil. 1.12 has no `UnitIsPossessed`.
     g.set(
         "UnitIsCharmed",
-        lua.create_function(|lua, token: Option<String>| {
-            unit_predicate(lua, &token, |u| u.charmed)
+        lua.create_function(|lua, token: Value| {
+            unit_predicate(lua, &optional_string(lua, &token), |u| u.charmed)
         })?,
     )?;
 
@@ -786,8 +786,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     // is a no-op, as in the reference.
     g.set(
         "TargetUnit",
-        lua.create_function(|lua, token: Option<String>| {
-            if let Some(token) = token {
+        lua.create_function(|lua, token: Value| {
+            if let Some(token) = optional_string(lua, &token) {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 model
                     .script_calls
@@ -797,20 +797,20 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // AssistUnit(unit) (`0x489b80`): select the unit's `UNIT_FIELD_TARGET`. The shared tail
-    // (`0x489bb2`-`0x489c07`) returns silently on 0 and selects through `0x489a40`, which leaves
-    // the selection alone when nothing resolves; no `CanAssist` gate (`0x6066f0`), any unit, and a
-    // swing only with `assistAttack` set (default "0", `0x48fc50`). A token that resolves nothing
-    // is silent here, where the reference shows `0xb8` ERR_GENERIC_NO_TARGET (`0x489c0e`).
+    // AssistUnit(unit) (`0x525eb0`; a non-string or empty token is the target, `0x60abf0` flag 1):
+    // select the unit's `UNIT_FIELD_TARGET`. The shared tail (`0x489bb2`-`0x489c07`) returns
+    // silently on 0 and selects through `0x489a40`, which leaves the selection alone when nothing
+    // resolves; no `CanAssist` gate (`0x6066f0`), any unit, and a swing only with `assistAttack`
+    // set (default "0"). A token resolving nothing is silent here; the reference shows `0xb8`.
     g.set(
         "AssistUnit",
-        lua.create_function(|lua, token: Option<String>| {
-            if let Some(token) = token {
-                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-                model
-                    .script_calls
-                    .push(ScriptCall::Select(SelectionRequest::Assist(token)));
-            }
+        lua.create_function(|lua, token: Value| {
+            let token = optional_string(lua, &token).filter(|t| !t.is_empty());
+            let token = token.unwrap_or_else(|| "target".into());
+            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+            model
+                .script_calls
+                .push(ScriptCall::Select(SelectionRequest::Assist(token)));
             Ok(())
         })?,
     )?;
@@ -860,11 +860,11 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     // opening a trade with a player. Only the token is queued; the app runs every gate.
     g.set(
         "DropItemOnUnit",
-        lua.create_function(|lua, token: Option<String>| {
-            if let Some(token) = token {
-                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-                model.drop_item_on_unit.push(token);
-            }
+        lua.create_function(|lua, token: Value| {
+            // `lua_isstring` (`0x51bddd`), else `0x9ff834`.
+            let token = string_arg(lua, token, r#"Usage: DropItemOnUnit("unit")"#)?;
+            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+            model.drop_item_on_unit.push(token);
             Ok(())
         })?,
     )?;

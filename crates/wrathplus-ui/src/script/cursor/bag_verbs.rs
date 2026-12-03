@@ -177,6 +177,15 @@ pub(super) fn pickup_bag_from_slot(model: &mut Model, live: u32) {
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
+    // The live slot through the reader `0x5e7c00`, or `None` when it refuses or names a slot below
+    // the bags (`0x5ea7a9`, `0x5ea866`), which answers nothing.
+    fn bag_slot(lua: &Lua, v: Value) -> mlua::Result<Option<u32>> {
+        let slot0 = crate::script::binding_abi::inventory_slot0(lua, v)?;
+        let model = lua.app_data_ref::<Model>().expect("model app_data");
+        let ok = model.inventory_slot_reader_accepts(slot0) && slot0 >= 19;
+        Ok(ok.then(|| slot0 as u32 + 1))
+    }
+
     // The number 1 or nil, never a boolean: `0x6f3810` pushes Lua tag 3, a number.
     fn consumed(yes: bool) -> mlua::Result<MultiValue> {
         Ok(MultiValue::from_vec(vec![if yes {
@@ -188,7 +197,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "PutItemInBag",
-        lua.create_function(|lua, live: u32| {
+        lua.create_function(|lua, live: Value| {
+            let Some(live) = bag_slot(lua, live)? else {
+                return Ok(MultiValue::new());
+            };
             let yes = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 put_item_in_bag(&mut model, live)
@@ -208,7 +220,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "PickupBagFromSlot",
-        lua.create_function(|lua, live: u32| {
+        lua.create_function(|lua, live: Value| {
+            let Some(live) = bag_slot(lua, live)? else {
+                return Ok(());
+            };
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
             pickup_bag_from_slot(&mut model, live);
             Ok(())

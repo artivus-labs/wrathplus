@@ -276,9 +276,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "PickupInventoryItem",
-        lua.create_function(|lua, id: u32| {
+        lua.create_function(|lua, id: Value| {
+            let slot0 = inventory_slot0(lua, id)?;
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            Ok(pickup_inventory_item(&mut model, id))
+            // A slot the reader refuses does nothing (`0x5ea611`).
+            let ok = model.inventory_slot_reader_accepts(slot0);
+            Ok(ok && pickup_inventory_item(&mut model, slot0.wrapping_add(1) as u32))
         })?,
     )?;
     g.set(
@@ -313,13 +316,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "UseInventoryItem",
-        lua.create_function(|lua, (id, target): (u32, Option<Value>)| {
+        lua.create_function(|lua, (id, target): (Value, Option<Value>)| {
+            let slot0 = inventory_slot0(lua, id)?;
             let unit = crate::script::unit::token::token_text(lua, &target.unwrap_or(Value::Nil))
                 .filter(|t| !t.is_empty());
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            if unit.as_ref().is_some_and(|t| !model.resolve_token(t).ok) {
+            // The reader's refusal and slot -1 do nothing (`0x5ea656`, `0x5ea65c`).
+            let refused = !model.inventory_slot_reader_accepts(slot0) || slot0 == -1;
+            if refused || unit.as_ref().is_some_and(|t| !model.resolve_token(t).ok) {
                 return Ok(());
             }
+            let id = slot0.wrapping_add(1) as u32;
             let start = model.script_calls.len();
             use_inventory_item(&mut model, id);
             for call in &mut model.script_calls[start..] {
@@ -330,9 +337,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "IsInventoryItemLocked",
-        lua.create_function(|lua, id: u32| {
+        lua.create_function(|lua, id: Value| {
+            let slot0 = inventory_slot0(lua, id)?;
             let model = lua.app_data_ref::<Model>().expect("model app_data");
-            Ok(flag(is_inventory_item_locked(&model, id)))
+            // A slot the reader refuses answers nothing (`0x5ea704`).
+            if !model.inventory_slot_reader_accepts(slot0) {
+                return Ok(MultiValue::new());
+            }
+            let id = slot0.wrapping_add(1) as u32;
+            Ok(MultiValue::from_vec(vec![flag(is_inventory_item_locked(
+                &model, id,
+            ))]))
         })?,
     )?;
 

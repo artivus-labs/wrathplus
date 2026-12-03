@@ -32,12 +32,14 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetOwner",
         lua.create_function(
-            |lua, (this, owner, anchor, x, y): (Table, Value, Value, Option<f32>, Option<f32>)| {
+            |lua, (this, owner, anchor, x, y): (Table, Value, Value, Option<Value>, Option<Value>)| {
                 let h = frame_handle_of(lua, &this)?;
                 let owner_h = owner_frame(lua, &this, h, owner)?;
                 // The gate is `lua_isstring` (`0x6f3510`): a string or number is read, and any
                 // other type counts as absent rather than raising.
                 let anchor = optional_string(lua, &anchor);
+                // x and y that fail `lua_isnumber` are 0 (`0x61edc7`, `0x61ee00`).
+                let (x, y) = (offset(lua, x.as_ref()), offset(lua, y.as_ref()));
                 {
                     let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                     clear_content(&mut model, h);
@@ -239,10 +241,11 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     // SetPadding(w): extra auto-size width that survives a content clear (ItemRefTooltip's 16
-    // keeps its close button off the text, ItemRef.xml:40).
+    // keeps its close button off the text, ItemRef.xml:40); a bare `lua_tonumber` (`0x61d17f`).
     m.set(
         "SetPadding",
-        lua.create_function(|lua, (this, w): (Table, f32)| {
+        lua.create_function(|lua, (this, w): (Table, Option<Value>)| {
+            let w = crate::script::binding_abi::coerced_number(lua, w) as f32;
             with_tip(lua, &this, |t| t.padding = w.max(0.0))
         })?,
     )?;
@@ -338,6 +341,11 @@ fn owner_frame(
         return Err(refuse("%s:SetOwner(): Can't set owner to self"));
     }
     Ok(frame)
+}
+
+/// An `lua_isnumber`-gated tooltip offset, shared with `SetAnchorType`: anything else is absent.
+pub(in crate::script) fn offset(lua: &Lua, v: Option<&Value>) -> Option<f32> {
+    crate::script::binding_abi::optional_number(lua, v).map(|n| n as f32)
 }
 
 /// SetOwner's placement, shared with Wrath's `SetAnchorType`: the mode resolved from its name,

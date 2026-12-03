@@ -16,6 +16,7 @@
 
 use mlua::{Lua, Table, Value};
 
+use super::binding_abi::{optional_number, optional_string};
 use super::object::as_f32;
 use super::{FontShadow, Model, Outline};
 use crate::widget::RegionHandle;
@@ -134,7 +135,7 @@ pub(super) fn install(
     m.set(
         "SetFont",
         lua.create_function(
-            move |lua, (this, file, height, flags): (Table, Value, Value, Option<String>)| {
+            move |lua, (this, file, height, flags): (Table, Value, Value, Value)| {
                 let (path, height) = set_font_args(&file, &height, widget)?;
                 let rh = resolve(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
@@ -152,15 +153,15 @@ pub(super) fn install(
                 if ok {
                     d.font_path = Some(path);
                     d.font_explicit.face = true;
+                    // Flags that fail `lua_isstring` are none (`0x48d686`, `0x4a3ab9`), so a load
+                    // without them drops the outline; a failed one keeps it (`0x48d681`). The Lua
+                    // spelling, a case-insensitive substring scan: `THICKOUTLINE` sets both.
+                    d.outline = optional_string(lua, &flags)
+                        .map_or_else(Outline::default, |f| Outline::flags(&f));
+                    d.font_explicit.outline = true;
                 }
                 d.font_height = Some(height);
                 d.font_explicit.height = true;
-                if let Some(f) = flags {
-                    // The Lua spelling (`OUTLINE`, `THICKOUTLINE`), not the XML one, parsed like
-                    // `0x6f1a90`: a case-insensitive substring scan, so `THICKOUTLINE` sets both.
-                    d.outline = Outline::flags(&f);
-                    d.font_explicit.outline = true;
-                }
                 let after = (d.font_path.clone(), d.font_height, d.outline);
                 model.touch_measure(rh);
                 drop(model);
@@ -205,16 +206,17 @@ pub(super) fn install(
     m.set(
         "SetTextColor",
         lua.create_function(
-            move |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<f32>)| {
+            move |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<Value>)| {
                 let (r, g, b) = (
                     super::object::as_f32(&r),
                     super::object::as_f32(&g),
                     super::object::as_f32(&b),
                 );
+                let a = optional_number(lua, a.as_ref()).map_or(1.0, |a| a as f32);
                 let rh = resolve(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
                 let d = model.region_data.entry(rh).or_default();
-                d.vertex_color = Some([r, g, b, a.unwrap_or(1.0)]);
+                d.vertex_color = Some([r, g, b, a]);
                 // Clears the colour inherit bit (`0x79dbd0`): it survives a font-object repaint.
                 d.font_explicit.color = true;
                 Ok(())
@@ -244,19 +246,20 @@ pub(super) fn install(
         "SetShadowColor",
         lua.create_function(
             // r, g and b are a bare `lua_tonumber` (`0x79dd40`), as in `SetTextColor`.
-            move |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<f32>)| {
+            move |lua, (this, r, g, b, a): (Table, Value, Value, Value, Option<Value>)| {
                 let (r, g, b) = (
                     super::object::as_f32(&r),
                     super::object::as_f32(&g),
                     super::object::as_f32(&b),
                 );
+                let a = optional_number(lua, a.as_ref()).map_or(1.0, |a| a as f32);
                 let rh = resolve(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
                 let d = model.region_data.entry(rh).or_default();
                 let offset = d.font_shadow.map_or([0.0, 0.0], |s| s.offset);
                 d.font_shadow = Some(FontShadow {
                     offset,
-                    color: [r, g, b, a.unwrap_or(1.0)],
+                    color: [r, g, b, a],
                 });
                 d.font_explicit.shadow = true;
                 Ok(())

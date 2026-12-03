@@ -185,7 +185,9 @@ fn scalar(lua: &Lua, t: &Table, key: &'static str, suffix: &str) -> mlua::Result
 fn group_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "CreateAnimation",
-        lua.create_function(|lua, (t, kind, name): (Table, Value, Option<String>)| {
+        lua.create_function(|lua, (t, kind, name): (Table, Value, Value)| {
+            // The name passes `lua_isstring` or is none (`0x4a7e5c`).
+            let name = super::binding_abi::optional_string(lua, &name);
             animation(lua, t, animation_kind(&kind), name)
         })?,
     )?;
@@ -467,7 +469,10 @@ fn restore(lua: &Lua, g: &Table) -> mlua::Result<()> {
 pub(super) fn install(lua: &Lua, methods: &Table) -> mlua::Result<()> {
     methods.set(
         "CreateAnimationGroup",
-        lua.create_function(|lua, (t, name): (Table, Option<String>)| group(lua, t, name))?,
+        // The name passes `lua_isstring` or is none (`0x49e387`).
+        lua.create_function(|lua, (t, name): (Table, Value)| {
+            group(lua, t, super::binding_abi::optional_string(lua, &name))
+        })?,
     )?;
     // StopAnimating(): every animation group the region owns stops (labelled: native's binding is
     // unread; idle groups are left alone, so no stray OnStop fires).

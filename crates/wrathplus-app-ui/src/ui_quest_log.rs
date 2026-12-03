@@ -1897,7 +1897,8 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(eval(&app, "return select(2, GetQuestLogTitle(2))"), 10);
-        assert_eq!(eval(&app, "return GetQuestLogRewardMoney(2)"), 250);
+        run(&mut app, "SelectQuestLogEntry(2)"); // the money getter reads no row (`0x5e4939`)
+        assert_eq!(eval(&app, "return GetQuestLogRewardMoney()"), 250);
         // Folded, A moves after every visible row and stays selected there: numEntries drops
         // (`0x5e0b80`) and a collapse never writes the selection `[0xc23ad8]`.
         run(&mut app, "SelectQuestLogEntry(2); CollapseQuestHeader(1)");

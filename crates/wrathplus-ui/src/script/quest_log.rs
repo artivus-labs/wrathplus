@@ -15,7 +15,7 @@ use super::Model;
 
 mod quest_watch;
 mod timers;
-use super::binding_abi::{flag, number_arg};
+use super::binding_abi::{flag, number_arg, optional_number};
 use super::quest::QuestItemView;
 pub(crate) use quest_watch::{
     quest_done, quest_trivial, sweep as sweep_quest_watches, QuestWatches,
@@ -328,7 +328,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // (`QuestLogFrame.lua:616`).
     g.set(
         "GetNumQuestLeaderBoards",
-        lua.create_function(|lua, i: Option<u32>| {
+        lua.create_function(|lua, i: Option<Value>| {
+            let i = optional_number(lua, i.as_ref()).map(|n| n as u32); // chopped, `0x5e41fc`
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             let index = i.unwrap_or(model.quest_log_selection) as usize;
             Ok(index
@@ -364,23 +365,25 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // ── Detail counts + money ────────────────────────────────────────────────────────────────────
-    // An optional log row, else the selection: stock's tracker passes the row it draws
-    // (`GetQuestLogRequiredMoney(questIndex)`, `GetQuestLogCompletionText(questIndex)`,
-    // `WatchFrame.lua:802`, `:827`), the detail pane nothing. Labelled: inferred from those calls.
-    fn detail_at(model: &Model, row: Option<u32>) -> Option<&QuestLogDetail> {
-        let index = row.unwrap_or(model.quest_log_selection).checked_sub(1)?;
-        model.quest_log.entries.get(index as usize)?.detail.as_ref()
+    // A row passing `lua_isnumber`, chopped, else the selection. Only `GetQuestLogRequiredMoney`
+    // (`0x5df460`) and `GetQuestLogCompletionText` (`0x5e06d0`) read one, as stock's tracker passes
+    // it (`WatchFrame.lua:802`, `:827`); the reward getters read no argument (`0x5df150`).
+    fn detail_at<'m>(lua: &Lua, m: &'m Model, row: Option<Value>) -> Option<&'m QuestLogDetail> {
+        let row = optional_number(lua, row.as_ref()).map(|n| n as u32);
+        let index = row.unwrap_or(m.quest_log_selection).checked_sub(1)?;
+        m.quest_log.entries.get(index as usize)?.detail.as_ref()
     }
     fn install_detail_count(
         lua: &Lua,
         name: &str,
         pick: fn(&super::quest_log::QuestLogDetail) -> i64,
     ) -> mlua::Result<()> {
+        let reads = name == "GetQuestLogRequiredMoney";
         lua.globals().set(
             name,
-            lua.create_function(move |lua, row: Option<u32>| {
-                let model = lua.app_data_ref::<Model>().expect("model app_data");
-                Ok(detail_at(&model, row).map(pick).unwrap_or(0))
+            lua.create_function(move |lua, row: Option<Value>| {
+                let m = lua.app_data_ref::<Model>().expect("model app_data");
+                Ok(detail_at(lua, &m, row.filter(|_| reads)).map_or(0, pick))
             })?,
         )
     }
@@ -412,9 +415,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     ] {
         g.set(
             name,
-            lua.create_function(move |lua, row: Option<u32>| {
-                let model = lua.app_data_ref::<Model>().expect("model app_data");
-                Ok(detail_at(&model, row).and_then(|d| {
+            lua.create_function(move |lua, row: Option<Value>| {
+                let m = lua.app_data_ref::<Model>().expect("model app_data");
+                Ok(detail_at(lua, &m, row.filter(|_| !title)).and_then(|d| {
                     if title {
                         d.reward_title.clone()
                     } else {
@@ -1045,18 +1048,15 @@ mod tests {
                  return d == 'Speak with Marshal McBride.' and o == 'Report to Marshal McBride.'"
             )
             .unwrap());
-        assert_eq!(
-            s.eval::<i64>("return GetNumQuestLeaderBoards()").unwrap(),
-            1
-        );
-        assert_eq!(
-            s.eval::<i64>("return GetNumQuestLeaderBoards(1)").unwrap(),
-            1
-        );
-        assert_eq!(
-            s.eval::<i64>("return GetNumQuestLeaderBoards(2)").unwrap(),
-            1
-        );
+        // A row that fails `lua_isnumber` is the selection (`0x5e41dd`); the reward counts read
+        // no argument at all (`0x5df150`), so row 2's empty rewards are not asked.
+        assert!(s
+            .eval::<bool>(
+                "return GetNumQuestLeaderBoards() == 1 and GetNumQuestLeaderBoards(1) == 1 \
+                 and GetNumQuestLeaderBoards(2) == 1 and GetNumQuestLeaderBoards(true) == 1 \
+                 and GetNumQuestLogRewards(2) == 1 and GetQuestLogRequiredMoney({}) == 0"
+            )
+            .unwrap());
         assert!(s
             .eval::<bool>(
                 "local t, k, f = GetQuestLogLeaderBoard(1, 2)\n\

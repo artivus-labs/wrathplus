@@ -158,7 +158,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // Labelled: the host's combat-text feed still reads the player's events.
     g.set(
         "CombatTextSetActiveUnit",
-        lua.create_function(|lua, token: Option<String>| {
+        lua.create_function(|lua, token: mlua::Value| {
+            let token = super::binding_abi::optional_string(lua, &token);
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
             let guid = token
                 .as_deref()

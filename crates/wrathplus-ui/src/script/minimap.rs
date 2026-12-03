@@ -96,12 +96,23 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     m.set(
-        // The disc's mask art, write-only as in the reference. An absent or empty path restores
-        // the default circle rather than unmasking the map; what the reference's `0x4ee4a0` does
-        // with one is untraced.
+        // The disc's mask art, write-only as in the reference. The path must pass `lua_isstring`
+        // (`0x583891`, else `0xa1230c`); an empty one restores the default circle rather than
+        // unmasking the map, which is untraced in the reference.
         "SetMaskTexture",
-        lua.create_function(|lua, (this, path): (Table, Option<String>)| {
-            let path = path.filter(|p| !p.is_empty());
+        lua.create_function(|lua, (this, path): (Table, mlua::Value)| {
+            let Some(path) = super::binding_abi::optional_string(lua, &path) else {
+                let h = frame_handle_of(lua, &this)?;
+                let model = lua.app_data_ref::<Model>().expect("model app_data");
+                let name = model.arena.frame(h).and_then(|f| f.name.clone());
+                let name = name
+                    .as_deref()
+                    .unwrap_or(super::object::anchor_args::UNNAMED);
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {name}:SetMaskTexture(\"file\")"
+                )));
+            };
+            let path = Some(path).filter(|p| !p.is_empty());
             with_minimap(lua, &this, |m| m.mask_texture = path)
         })?,
     )?;

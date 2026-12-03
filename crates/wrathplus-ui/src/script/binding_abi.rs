@@ -89,6 +89,12 @@ pub(crate) fn coerced_number(lua: &Lua, v: Option<Value>) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// An `lua_isnumber`-gated optional (`0x84df20` then `lua_tonumber`): a number or numeric string
+/// is read, anything else, absent included, is `None` for the caller's default; never a raise.
+pub(crate) fn optional_number(lua: &Lua, v: Option<&Value>) -> Option<f64> {
+    v.and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
+}
+
 /// `lua_isnumber` (`0x84df20`) as a predicate: a number or a numeric string; absent is false.
 pub(crate) fn is_number(lua: &Lua, v: Option<&Value>) -> bool {
     v.is_some_and(|v| lua.coerce_number(v.clone()).ok().flatten().is_some())

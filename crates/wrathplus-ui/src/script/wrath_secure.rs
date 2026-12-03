@@ -41,7 +41,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // token's unit; else the pet book's casts through the pet. Unknown ids cast nothing.
     g.set(
         "CastSpellByID",
-        lua.create_function(|lua, (id, target): (Value, Option<String>)| {
+        lua.create_function(|lua, (id, target): (Value, Value)| {
+            // The target is a bare `lua_tolstring` (`0x53e0c2`): a non-string is none.
+            let target = super::binding_abi::optional_string(lua, &target);
             let Some(id) = number(&id).and_then(|n| u32::try_from(n as i64).ok()) else {
                 return Err(mlua::Error::runtime(
                     "Usage: CastSpellByID(spellID[, target])",

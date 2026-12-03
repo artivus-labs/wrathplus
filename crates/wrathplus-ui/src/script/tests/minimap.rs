@@ -251,12 +251,14 @@ fn set_mask_texture_is_state_and_empty_restores_the_default() {
         Some("Interface\\AddOns\\pfUI\\img\\minimap")
     );
 
-    // Empty and nil both restore the engine's circle, never "no mask".
+    // Empty restores the engine's circle, never "no mask"; nil fails `lua_isstring` (`0x583891`).
     s.run(r#"m:SetMaskTexture("")"#).unwrap();
     assert_eq!(s.minimap_mask_texture(), None);
-    s.run(r#"m:SetMaskTexture("Interface\\Foo") m:SetMaskTexture(nil)"#)
-        .unwrap();
-    assert_eq!(s.minimap_mask_texture(), None);
+    let err = s.run("m:SetMaskTexture(nil)").unwrap_err().to_string();
+    assert!(
+        err.contains(r#"Usage: TestMinimap:SetMaskTexture("file")"#),
+        "{err}"
+    );
 
     assert!(s.eval::<bool>("return m.GetMaskTexture == nil").unwrap());
 }

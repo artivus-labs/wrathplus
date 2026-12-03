@@ -12,6 +12,8 @@
 
 use mlua::{Lua, MultiValue, Table, Value};
 
+use crate::layout::Point;
+use crate::script::binding_abi::bool_or_default;
 use crate::script::Model;
 use crate::widget::FrameHandle;
 
@@ -44,12 +46,17 @@ pub(crate) struct FrameSizing {
 
 /// Populate `m`'s movable and resizable methods.
 pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
-    // SetMovable / IsMovable (`0x776420`/`0x7764d0`): a pure flag write, so clearing it mid-drag
-    // stops nothing. The argument is Lua truthiness, as the reference's `toboolean`.
+    // SetMovable / IsMovable (`0x4a0800`): a pure flag write, so clearing it mid-drag stops
+    // nothing. The flag setters read `0x815500` with default true (`0x4a0829`), not truthiness.
     m.set(
         "SetMovable",
-        lua.create_function(|lua, (this, flag): (Table, bool)| {
-            set_flag(lua, &this, Flag::Movable, flag)
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
+            set_flag(
+                lua,
+                &this,
+                Flag::Movable,
+                bool_or_default(args.front(), true),
+            )
         })?,
     )?;
     m.set(
@@ -59,8 +66,13 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // SetResizable / IsResizable (`0x776590`/`0x776640`): the same pure flag write.
     m.set(
         "SetResizable",
-        lua.create_function(|lua, (this, flag): (Table, bool)| {
-            set_flag(lua, &this, Flag::Resizable, flag)
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
+            set_flag(
+                lua,
+                &this,
+                Flag::Resizable,
+                bool_or_default(args.front(), true),
+            )
         })?,
     )?;
     m.set(
@@ -140,7 +152,8 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // nor resizable (`0x776adb`).
     m.set(
         "SetUserPlaced",
-        lua.create_function(|lua, (this, flag): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
+            let flag = bool_or_default(args.front(), true);
             let h = frame_handle_of(lua, &this)?;
             let mut model = lua.app_data_mut::<Model>().expect("model");
             let ok = model
@@ -172,12 +185,16 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             start_moving(&mut model, h)
         })?,
     )?;
-    // StartSizing(point) (`0x776830`; stock caller `FloatingChatFrame.lua:600`): a resize from the
+    // StartSizing(point) (`0x4a0b10`; stock caller `FloatingChatFrame.lua:600`): a resize from the
     // named grip, ended by `StopMovingOrSizing`. The reference's per-grip switch (`0x768710`)
-    // moves the named edges with the cursor and keeps the opposite ones.
+    // moves the named edges with the cursor and keeps the opposite ones. A point that fails
+    // `lua_isstring` or names none of the nine (`0x814ed0`) is BOTTOMRIGHT (`0x4a0b79`).
     m.set(
         "StartSizing",
-        lua.create_function(|lua, (this, point): (Table, Option<String>)| {
+        lua.create_function(|lua, (this, point): (Table, Value)| {
+            let point = crate::script::binding_abi::optional_string(lua, &point)
+                .and_then(|p| super::point_from_str(&p))
+                .unwrap_or(Point::BottomRight);
             let h = frame_handle_of(lua, &this)?;
             let mut model = lua.app_data_mut::<Model>().expect("model");
             if !model.arena.frame(h).is_some_and(|f| f.resizable) {
@@ -187,7 +204,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             if model.sizing.is_some() || model.moving.is_some() {
                 return Ok(());
             }
-            let p = point.unwrap_or_default().to_ascii_uppercase();
+            let p = super::point_name(point);
             let (left, right) = (p.contains("LEFT"), p.contains("RIGHT"));
             let (top, bottom) = (p.contains("TOP"), p.contains("BOTTOM"));
             // The raise and userPlaced belong to the drag entry `0x7652b0`, whatever the grip.
@@ -205,7 +222,6 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 });
                 return Ok(());
             }
-            // A name that is no point starts an inert drag: raised and userPlaced, moving nothing.
             model.sizing = Some(FrameSizing {
                 frame: h,
                 left,

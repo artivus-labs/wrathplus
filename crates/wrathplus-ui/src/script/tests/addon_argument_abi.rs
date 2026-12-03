@@ -88,6 +88,18 @@ fn a_bad_argument_type_raises_each_verbs_own_usage_string() {
             "CalendarGetDayEventSequenceInfo()",
             "Usage: CalendarGetDayEventSequenceInfo([-1.0.1], monthDay, index)",
         ),
+        // `0x9ff788`, `0xa02b08`, `0x9ff834`: these test `lua_isstring` on the unit.
+        (
+            "CheckInteractDistance(nil, 1)",
+            "Usage: CheckInteractDistance(\"unit\", distIndex)",
+        ),
+        ("CanInspect()", "Usage: CanInspect(unit [, showError])"),
+        ("DropItemOnUnit(true)", "Usage: DropItemOnUnit(\"unit\")"),
+        // `0xaa2220`: all four insets pass `lua_isnumber` or none is set (`0x97620c`).
+        (
+            "CreateFrame('EditBox'):SetTextInsets(1, 2, 3)",
+            "Usage: <unnamed>:SetTextInsets(l, r, t, b)",
+        ),
     ] {
         // A string, as `luaL_error` (`0x84f280`) raises, prefixed by `luaL_where(L, 1)`
         // (`0x84f210`): the Lua function on line 1 that called the verb.

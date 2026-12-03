@@ -107,7 +107,9 @@ impl UiScript {
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "GetReadyCheckStatus",
-        lua.create_function(|lua, unit: String| {
+        // A bare `lua_tolstring` (`0x574191`): a non-string names no unit.
+        lua.create_function(|lua, unit: mlua::Value| {
+            let unit = super::binding_abi::optional_string(lua, &unit).unwrap_or_default();
             let model = lua.app_data_ref::<Model>().expect("model");
             let guid = model
                 .unit_guid(&unit)

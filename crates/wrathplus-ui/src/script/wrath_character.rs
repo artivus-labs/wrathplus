@@ -5,6 +5,7 @@
 
 use mlua::{Lua, ObjectLike, Table, Value, Variadic};
 
+use super::binding_abi::{optional_number, optional_string};
 use super::item_stats::{item_usable, ItemTemplateView, PlayerReqState};
 use super::object::frame_handle_of;
 use super::tooltip::{tip_mut, REG_TOOLTIP_METHODS};
@@ -262,26 +263,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let tooltips: Table = lua.named_registry_value(REG_TOOLTIP_METHODS)?;
     tooltips.set(
         "AddTexture",
-        lua.create_function(
-            |lua, (this, file, rect): (Table, Option<String>, Variadic<Value>)| {
-                let rect = match rect.as_slice() {
-                    [] => [0.0, 1.0, 0.0, 1.0],
-                    [a, b, c, d, ..] => {
-                        let n = |v: &Value| match v {
-                            Value::Integer(i) => Some(*i as f32),
-                            Value::Number(f) => Some(*f as f32),
-                            _ => None,
-                        };
-                        match (n(a), n(b), n(c), n(d)) {
-                            (Some(a), Some(b), Some(c), Some(d)) => [a, b, c, d],
-                            _ => return Err(add_texture_usage()),
-                        }
-                    }
-                    _ => return Err(add_texture_usage()),
-                };
-                add_texture(lua, &this, file, rect)
-            },
-        )?,
+        lua.create_function(|lua, (this, file, rect): (Table, Value, Variadic<Value>)| {
+            // `0x61d810`: a file that fails `lua_isstring` is none; the rectangle is the
+            // default unless arg 3 passes `lua_isnumber`, and then all four must.
+            let n = |i: usize| optional_number(lua, rect.get(i)).map(|n| n as f32);
+            let rect = match (n(0), n(1), n(2), n(3)) {
+                (None, ..) => [0.0, 1.0, 0.0, 1.0],
+                (Some(a), Some(b), Some(c), Some(d)) => [a, b, c, d],
+                _ => return Err(add_texture_usage()),
+            };
+            add_texture(lua, &this, optional_string(lua, &file), rect)
+        })?,
     )?;
     Ok(())
 }

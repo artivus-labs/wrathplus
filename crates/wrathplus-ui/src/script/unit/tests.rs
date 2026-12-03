@@ -284,19 +284,19 @@ fn target_unit_queues_the_token_for_the_app_to_resolve() {
     assert!(s.take_selection_requests().is_empty());
 }
 
-/// A nil `AssistUnit` argument is dropped like `TargetUnit`'s.
+/// A nil `AssistUnit` argument is the target (`0x520190` reads NULL as `0xbd07b0`).
 #[test]
 fn the_selection_queue_carries_all_three_verbs_in_call_order() {
     use crate::script::SelectionRequest;
     let mut s = UiScript::new().unwrap();
     s.eval::<()>(r#"TargetUnit("party1")"#).unwrap();
-    s.eval::<()>(r#"AssistUnit("target")"#).unwrap();
-    s.eval::<()>(r#"AssistUnit(nil)"#).unwrap();
+    s.run(r#"AssistUnit("target") AssistUnit(nil)"#).unwrap();
     s.eval::<()>("TargetLastEnemy()").unwrap();
     assert_eq!(
         s.take_selection_requests(),
         vec![
             SelectionRequest::Unit("party1".into()),
+            SelectionRequest::Assist("target".into()),
             SelectionRequest::Assist("target".into()),
             SelectionRequest::LastEnemy,
         ]

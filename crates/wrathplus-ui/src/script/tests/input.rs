@@ -295,7 +295,7 @@ fn the_mouse_wheel_flag_round_trips_and_the_scrolling_kinds_are_born_enabled() {
     assert!(!s
         .eval::<bool>("return Plain:IsMouseWheelEnabled()")
         .unwrap());
-    // Lua truthiness, like every other flag binding: `EnableMouseWheel(1)` is on.
+    // `0x815500`, like every other flag setter: `EnableMouseWheel(1)` is on.
     s.run("Plain:EnableMouseWheel(1)").unwrap();
     assert!(s
         .eval::<bool>("return Plain:IsMouseWheelEnabled()")

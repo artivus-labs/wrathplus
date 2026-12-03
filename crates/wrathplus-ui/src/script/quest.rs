@@ -5,7 +5,7 @@
 
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::flag;
+use super::binding_abi::{flag, ftol, optional_number};
 use super::Model;
 
 /// Which questgiver panel a [`QuestState`] is for, set from the wire packet.
@@ -532,16 +532,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetQuestReward(choice): stock passes the 1-based row (`QuestFrame.lua:100`), and the wire
-    // takes it less one, floored at 0, as in the reference (`0x501d80`); vmangos indexes
-    // `RewChoiceItemId` with it.
+    // GetQuestReward(choice) (`0x58d620`): the 1-based row (`QuestFrame.lua:100`), or none when it
+    // fails `lua_isnumber`; the wire takes it less one, floored at 0 (`RewChoiceItemId`'s index).
     g.set(
         "GetQuestReward",
-        lua.create_function(|lua, choice: Option<u32>| {
+        lua.create_function(|lua, choice: Option<Value>| {
+            let choice = optional_number(lua, choice.as_ref()).map_or(0, ftol).max(1) - 1;
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            model.quest_actions.push(super::QuestAction::Reward(
-                choice.unwrap_or(0).saturating_sub(1),
-            ));
+            let reward = super::QuestAction::Reward(choice as u32);
+            model.quest_actions.push(reward);
             Ok(())
         })?,
     )?;
@@ -844,13 +843,14 @@ mod tests {
 
         s.run("CompleteQuest()").unwrap(); // progress -> reward
         s.run("GetQuestReward(2)").unwrap(); // row 2 (1-based) → wire choice 1 (0-based)
-        s.run("GetQuestReward()").unwrap(); // no-choice quest -> 0
+        s.run("GetQuestReward() GetQuestReward(true)").unwrap(); // none → 0
         s.run("DeclineQuest()").unwrap();
         assert_eq!(
             s.take_quest_actions(),
             vec![
                 QuestAction::Continue,
                 QuestAction::Reward(1),
+                QuestAction::Reward(0),
                 QuestAction::Reward(0),
                 QuestAction::Decline,
             ]

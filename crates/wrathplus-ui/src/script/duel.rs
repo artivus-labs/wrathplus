@@ -63,9 +63,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "StartDuel",
-        lua.create_function(|lua, name: String| {
+        lua.create_function(|lua, name: mlua::Value| {
+            // A bare `lua_tolstring` (`0x5cf97b`); a non-string or empty one resolves to the
+            // target (`0x520190` → `0x60abf0` flag 1).
+            let name = super::binding_abi::optional_string(lua, &name).filter(|n| !n.is_empty());
+            let request = name.map_or_else(
+                || DuelRequest::StartByUnit("target".into()),
+                DuelRequest::StartByName,
+            );
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            model.duel_requests.push(DuelRequest::StartByName(name));
+            model.duel_requests.push(request);
             Ok(())
         })?,
     )?;

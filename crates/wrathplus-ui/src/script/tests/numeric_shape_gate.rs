@@ -1,6 +1,6 @@
 //! Shape C: a numeric position the reference reads with a bare `lua_tonumber` (`0x6f3620`) and no
-//! `lua_isnumber` gate, so nil, a table or a string is 0.0 and the call completes. Shape B, not
-//! tested here, is a pre-staged default, such as every colour setter's alpha (1.0 at `0x778220`).
+//! `lua_isnumber` gate, so nil, a table or a string is 0.0 and the call completes. Shape B is a
+//! pre-staged default a wrong-typed argument keeps, such as every colour setter's alpha.
 
 use super::common::script;
 
@@ -66,4 +66,51 @@ fn every_shape_c_colour_position_takes_nil_as_zero_and_never_raises() {
     // `FontString:SetTextColor 0x79d9c0`.
     s.run("FS:SetTextColor(nil, nil, nil)")
         .expect("FontString:SetTextColor is shape C on r/g/b");
+
+    // Build 12340's colour reader `0x960420` gates alpha on `lua_isnumber`: a non-number is 1.0,
+    // except the Texture and FontString `SetVertexColor` (`0x48c218`), which keep the old alpha.
+    // `SetFont`'s flags pass `lua_isstring` or are none (`0x48d686`, `0x4a3ab9`).
+    s.run(
+        r#"
+        FO = CreateFont("ShapeFont")
+        T:SetVertexColor(1, 1, 1, 0.5) T:SetVertexColor(1, 0, 0, true)
+        FS:SetTextColor(1, 1, 1, 0.5) FS:SetTextColor(1, 1, 1, "x")
+        FO:SetTextColor(1, 1, 1, 0.5) FO:SetTextColor(1, 1, 1)
+        FS:SetShadowColor(0, 0, 0, {}) FO:SetShadowColor(0, 0, 0, false)
+        SB:SetStatusBarColor(1, 1, 1, true)
+        FS:SetFont("Fonts\\FRIZQT__.TTF", 12, "OUTLINE") FS:SetFont("Fonts\\FRIZQT__.TTF", 12, true)
+        FO:SetFont("Fonts\\FRIZQT__.TTF", 12, "OUTLINE") FO:SetFont("Fonts\\FRIZQT__.TTF", 12, 5)
+        "#,
+    )
+    .expect("a non-number alpha or non-string flags is a default, not a raise");
+    assert_eq!(
+        s.eval::<Vec<f32>>(
+            "return { select(4, T:GetVertexColor()), select(4, FS:GetTextColor()), \
+             select(4, FO:GetTextColor()), select(4, FS:GetShadowColor()), \
+             select(4, SB:GetStatusBarColor()) }"
+        )
+        .unwrap(),
+        vec![0.5, 1.0, 1.0, 1.0, 1.0]
+    );
+    assert_eq!(
+        s.eval::<(String, String)>("return select(3, FS:GetFont()), select(3, FO:GetFont())")
+            .unwrap(),
+        ("".to_string(), "".to_string())
+    );
+    // An empty path fails the load and changes no flags (`0x48d67e`).
+    s.run(r#"FS:SetFont("Fonts\FRIZQT__.TTF", 12, "OUTLINE") FS:SetFont("", 12)"#)
+        .unwrap();
+    assert!(s
+        .eval::<bool>("return select(3, FS:GetFont()) == 'OUTLINE'")
+        .unwrap());
+    // Other type-gated optionals: `HighlightText` (`0x976080`), `Click` (`0x978295`) and the
+    // animation names (`0x49e387`, `0x4a7e5c`).
+    s.run(
+        r#"
+        E = CreateFrame("EditBox", "E") E:HighlightText(true, "x")
+        B = CreateFrame("Button", "B") B:Click(false)
+        G = F:CreateAnimationGroup(true) G:CreateAnimation("Alpha", {})
+        "#,
+    )
+    .expect("a wrong-typed optional is the default, not a raise");
 }
