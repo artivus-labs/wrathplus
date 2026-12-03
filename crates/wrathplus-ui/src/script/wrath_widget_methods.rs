@@ -112,6 +112,19 @@ fn union_bounds(model: &Model, h: FrameHandle, acc: &mut Rect) {
     }
 }
 
+/// `IsProtected` (`0x49cad0`): protected (`0x489bb0`), then explicitly protected (`+0x60 &
+/// 0x10000`), each 1 or nil. Labelled: the first is the explicit bit too, without `0x489bb0`'s
+/// implicit half (a parent of a protected child, `0x491350`, or an object a protected one is
+/// anchored to, `0x489b50`). Only the Frame loader reads `protected`, so a region answers nil.
+fn is_protected(lua: &Lua, this: Table) -> mlua::Result<(Option<i64>, Option<i64>)> {
+    let id = decode_id(&this)?;
+    let model = lua.app_data_ref::<Model>().expect("model");
+    let on = (model.id_to_frame.get(&id))
+        .and_then(|&h| model.arena.frame(h))
+        .is_some_and(|f| f.protected);
+    Ok((one(on), one(on)))
+}
+
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let table = |key: &str| lua.named_registry_value::<Table>(key);
     let (frames, textures, strings, title) = (
@@ -127,6 +140,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // `0x49d6f0`, `0x49d7a0`, `0x49e350`, `0x49e260`, `0x49e070`).
     let mouse_over = lua.create_function(is_mouse_over)?;
     frames.set("IsMouseOver", mouse_over.clone())?;
+    frames.set("IsProtected", lua.create_function(is_protected)?)?;
     for leaf in [&textures, &strings, &title] {
         for name in ["IsProtected", "CanChangeProtectedState"] {
             leaf.set(name, frames.get::<Value>(name)?)?;

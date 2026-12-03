@@ -440,7 +440,9 @@ pub use quest::{
     QuestState,
 };
 pub use quest_log::{QuestLogDetail, QuestLogEntryView, QuestLogObjectiveView, QuestLogState};
-pub(crate) use region::{apply_font_parts, implicit_creation_anchor_lua};
+pub(crate) use region::{
+    apply_font_parts, destroy_released, implicit_creation_anchor_lua, release_button_slot,
+};
 pub use reputation::{FactionEntry, ReputationSend, ReputationState};
 pub use session::SessionRequest;
 pub use shapeshift::ShapeshiftFormView;
@@ -1486,9 +1488,10 @@ impl UiScript {
         std::mem::take(&mut self.model_mut().warnings)
     }
 
-    /// Report a script error the host caught outside the VM's dispatch (an addon file that failed
-    /// to compile or raised at file scope): it joins the handler-dispatch queue and the retained
-    /// log, not `errors`, since the caller has already logged it.
+    /// Report a script error the host caught outside the VM's dispatch (a FrameXML document's load
+    /// error; a `.lua` file's goes through [`Self::report_load_raise`]): it joins the
+    /// handler-dispatch queue and the retained log, not `errors`, since the caller has already
+    /// logged it. Labelled: the handler gets this host text, not the raise's own string.
     pub fn report_script_error(&self, msg: &str) {
         // A Load row, not an Error one: to the player a file scope that raised and a missing file
         // are the same fact, the addon is not running.

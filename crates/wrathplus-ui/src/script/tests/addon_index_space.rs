@@ -231,6 +231,9 @@ fn disable_all_writes_rows_for_the_visible_addons_only() {
 fn a_plain_addon_loads_in_game_and_a_failed_dependency_unloads_it() {
     let mut s = UiScript::new().unwrap();
     s.set_addon_chain_reader(Box::new(|path| {
+        if path.ends_with("Raiser.lua") {
+            return Some(b"\nerror('demand boom')".to_vec());
+        }
         path.ends_with(".lua")
             .then(|| b"Ran = strjoin(',', tostringall(IsAddOnLoaded('Plain')))".to_vec())
     }));
@@ -246,7 +249,12 @@ fn a_plain_addon_loads_in_game_and_a_failed_dependency_unloads_it() {
     let mut lost = chain("Lost", &[]);
     lost.chain = false; // no AddOns folder registered: its files cannot be read
     s.register_addons(
-        vec![chain("Plain", &[]), chain("Needy", &["Lost"]), lost],
+        vec![
+            chain("Plain", &[]),
+            chain("Needy", &["Lost"]),
+            lost,
+            chain("Raiser", &[]),
+        ],
         None,
         None,
         None,
@@ -282,5 +290,15 @@ fn a_plain_addon_loads_in_game_and_a_failed_dependency_unloads_it() {
         s.eval::<(Option<i64>, Option<i64>)>("return IsAddOnLoaded('Needy')")
             .unwrap(),
         (None, None)
+    );
+    // A file-scope raise reaches the handler as the raise's own string (`0x818d6c`).
+    s.run("caught = {} seterrorhandler(function(m) caught[#caught + 1] = m end)")
+        .unwrap();
+    s.run("LoadAddOn('Raiser')").unwrap();
+    s.dispatch_script_errors_to_handler();
+    assert_eq!(
+        s.eval::<String>("return table.concat(caught, '|')")
+            .unwrap(),
+        "Interface\\AddOns\\Raiser\\Raiser.lua:2: demand boom"
     );
 }

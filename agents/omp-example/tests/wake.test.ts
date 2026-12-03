@@ -46,6 +46,13 @@ describe("describe", () => {
     );
     expect(line(ev("AGENT_HOLD_EXPIRED", "resting", 300))).toBe('Your hold "resting" ran out after 300 s: hold again or Goals.release().');
   });
+  test("a ghost kept from its corpse is notable, with how long and why", () => {
+    const stuck = ev("AGENT_GHOST_STUCK", 10, "ghost at the corpse, waiting for Skeletal Mage to move off", "Skeletal Mage 4 yd from the corpse", false);
+    expect(classify(stuck)).toBe("notable");
+    expect(line(stuck)).toBe(
+      "Still a ghost after 10 min: ghost at the corpse, waiting for Skeletal Mage to move off. Hostiles: Skeletal Mage 4 yd from the corpse. Spirit healer not seen in this client. Revive tunings: reach, clear, safe, spirit_after.",
+    );
+  });
   test("chat lines are clipped", () => {
     expect(line(ev("CHAT_MSG_WHISPER", "x".repeat(1000), "Bob")).length).toBeLessThan(330);
   });
@@ -79,6 +86,12 @@ describe("messages", () => {
     expect(s).toContain("(in combat)");
     expect(statusLine({ in_world: false, state: "CharSelect", player: null })).toContain("CharSelect");
     expect(statusLine(undefined)).toContain("not in the world");
+  });
+  test("a check-in names broken gear under the status line; an event wake does not", () => {
+    const gear = "Gear: 7 items broken (0 durability), 2 under 20%; you have 4g 76s.";
+    expect(wakeMessage("checkin", [], "Fizzwick, level 23 Mage.", 20, [], { rules: [], gear })).toContain(`Fizzwick, level 23 Mage.\n${gear}`);
+    expect(wakeMessage("reflect", [], "s", 20, [], { rules: [], gear })).toContain(gear);
+    expect(wakeMessage("events", ["x"], "s", 20, [], { rules: [], gear })).not.toContain("Gear:");
   });
   test("a wake message carries its reason, status and events", () => {
     const m = wakeMessage("events", ["Bob whispers: hi"], "Sixer, level 3 Mage.");

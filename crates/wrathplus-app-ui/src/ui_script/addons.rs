@@ -139,9 +139,9 @@ impl Addon {
                 if let Err(error) =
                     script.run_addon_chunk_named(&self.name, &bytes, &self.chunk_name(file, &path))
                 {
-                    let error = format!("{}/{file}: {error}", self.name);
-                    script.report_script_error(&error);
-                    failures.push(error);
+                    let host = format!("{}/{file}: {error}", self.name);
+                    script.report_load_raise(&host, &error);
+                    failures.push(host);
                 }
                 continue;
             }
@@ -217,11 +217,11 @@ impl Addon {
                 match script.run_chunk_named(&bytes, &self.chunk_name(file, &path)) {
                     Ok(()) => info!("ui_script: {}/{file} ran", self.name),
                     Err(e) => {
-                        let e = format!("{}/{file}: {e}", self.name);
-                        error!("ui_script: {e}");
+                        let host = format!("{}/{file}: {e}", self.name);
+                        error!("ui_script: {host}");
                         // A script error: it reaches the player through the Lua error handler.
-                        script.report_script_error(&e);
-                        failures.push(e);
+                        script.report_load_raise(&host, &e);
+                        failures.push(host);
                     }
                 }
                 continue;

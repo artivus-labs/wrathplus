@@ -27,6 +27,9 @@
 --           upgrade and greeds on the rest; "greed" always greeds; "pass" passes; false leaves the
 --           roll to the agent (START_LOOT_ROLL, RollOnLoot). A bind-on-pickup roll it made is
 --           confirmed.
+--   Wear:   Upkeep.durability() is the worn gear's state anywhere: { broken, low, worst } (items
+--           at 0, items under 20%, the lowest few with slot names). GetRepairAllCost() is no
+--           test of wear: it answers only at an open merchant that repairs, and is 0 elsewhere.
 --
 -- `Upkeep.log` keeps the last few things it did ("equipped Outfitter Belt", ...).
 
@@ -482,6 +485,35 @@ local function buy_food(spent)
   local budget = buy("Food", start)
   if UnitPowerType and UnitPowerType("player") == 0 then budget = buy("Drink", budget) end
   return start - budget
+end
+
+-- Gear slots that wear, by inventory slot, as the character pane names them.
+local WORN_SLOTS = {
+  [1] = "Head", [3] = "Shoulder", [5] = "Chest", [6] = "Waist", [7] = "Legs", [8] = "Feet",
+  [9] = "Wrist", [10] = "Hands", [16] = "Main Hand", [17] = "Off Hand", [18] = "Ranged",
+}
+
+-- Worn gear's durability, read anywhere (GetInventoryItemDurability; GetRepairAllCost only answers
+-- at an open merchant that repairs, 0 elsewhere): { broken = items at 0, low = items above 0 but
+-- under `below` of their maximum (default 0.2), worst = the lowest `few` (default 3) under it,
+-- lowest share first, as { slot, name, cur, max } }.
+function U.durability(below, few)
+  below, few = below or 0.2, few or 3
+  local out, hurt = { broken = 0, low = 0, worst = {} }, {}
+  if not GetInventoryItemDurability then return out end
+  for slot = 1, 18 do
+    local cur, max = GetInventoryItemDurability(slot)
+    if cur and max and max > 0 and cur / max < below then
+      if cur <= 0 then out.broken = out.broken + 1 else out.low = out.low + 1 end
+      hurt[#hurt + 1] = { slot = slot, name = WORN_SLOTS[slot] or ("slot " .. slot), cur = cur, max = max }
+    end
+  end
+  table.sort(hurt, function(a, b)
+    if a.cur / a.max ~= b.cur / b.max then return a.cur / a.max < b.cur / b.max end
+    return a.slot < b.slot
+  end)
+  for i = 1, math.min(few, #hurt) do out.worst[i] = hurt[i] end
+  return out
 end
 
 -- The nearest trainer of our own class: a class trainer whose title names it ("Warrior Trainer").

@@ -82,6 +82,8 @@ export interface Review {
   rules: string[];
   /** The modules that override built-ins, wrap stock functions or keep blacklists, with their age. */
   overrides?: string[];
+  /** Worn gear's wear when anything is broken or under 20% (agents/mcp/src/gear.ts). */
+  gear?: string;
   /** At a stall with an empty quest log: says so plainly. */
   questLog?: string;
   /** Under the rules at a stall: a rule whose cost counts only from its record. */

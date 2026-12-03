@@ -115,9 +115,18 @@ The built-ins, each documented in its own source (`read_lua_doc("Goals.push")`,
 - **`Taxi`** (flight paths): `Taxi.known()` lists the ones you know (`AgentTaxiNodes()` all of
   them); `Move.travel(x, y)` is `Move.to` that flies a long trip when that saves time; the goal
   action `learn_flight_path` talks to a flight master whose `AgentNearby` `taxi` is `"unknown"`.
+- **`Hunt`** (where to fight): with no safe pull in sight, the goal action `go_hunt` walks to the
+  nearest hunting spot for your level (`Hunt.spots()`: the realm's when it names them, else where
+  fitting mobs were seen) and fights there; `Hunt.on = false` or a hold stops it, `Hunt.filter`
+  leaves spots out. A run of "no safe pull in sight" reaches you once, as `AGENT_GOAL_BLOCKED`
+  naming the spots and the zones that fit, not at every retry.
 - A walk you start by hand already holds the goal runner until it ends. Its arrival can be a
   reflex in your own Lua (watch `AgentWalk().status`, then `Goals.release()` or the next step) or
   a wake-up when it needs judgement (`Agent.ask`): which is yours to choose.
+- **`Revive`** stands up within reach of the corpse (it reads `reach` at most 36 and `clear`,
+  `safe` at most 45, saying so in `Revive.state`), falls back to the spirit healer after
+  `spirit_after` seconds (found from the graveyards, `AgentGraveyards()`, when not seen), and
+  `AGENT_GHOST_STUCK` wakes you every `stuck_every` seconds (300) you stay a ghost.
 
 Each built-in exposes its thresholds and switches as fields (`Combat.safe`, `Survive` bands,
 `Upkeep.sell`, `Revive.release_after`...): tune them as named numbers rather than replacing a

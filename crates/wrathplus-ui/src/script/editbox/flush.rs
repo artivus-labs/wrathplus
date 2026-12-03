@@ -1,33 +1,33 @@
-//! The box's own per-frame update (`0x77a790`, vtable `0x81c910` slot `+0x38`), which the tick's
-//! walk runs in the box's place, and its flush (`0x77d3e0`), which drains the dirty word.
+//! The box's own per-frame update (`0x967670`, vtable `0xa9fd20` slot `+0x78`), which the tick's
+//! walk (`0x495320` → `0x494a10`) runs in the box's place, and its flush (`0x967020`), which
+//! drains the dirty word. A hidden box leaves the walk (`0x491830`), so it is never flushed.
 
 use mlua::{Lua, Value};
 
 use super::{event, fire_script, frame_id_of, relayout, with_eb, Model, CARET_WIDTH};
 use crate::widget::{EditBoxState, FrameHandle};
 
-/// The box's update after its Lua `OnUpdate` (`0x77a79a`): the flush (`0x77a7a1`), then the caret
-/// blink (`0x77a7a6`). The walk runs it for every shown box, with an `OnUpdate` or without.
+/// The box's update after its Lua `OnUpdate` (`0x96767d`): the flush (`0x967684`), then the caret
+/// blink (`0x967689`). The walk runs it for every shown box, with an `OnUpdate` or without.
 pub(in crate::script) fn update(lua: &Lua, h: FrameHandle, dt: f32) {
     flush(lua, h);
     blink(lua, h, dt);
 }
 
-/// The flush `0x77d3e0`. It samples bit 0 at entry (`0x77d3f2`); on bit 0 the relayout runs
-/// (`0x77d447`) and the bit clears (`0x77d44c`); on bit 2 the caret leg runs (`0x77d475`), with
-/// the blink and `OnCursorChanged`, and only then does the bit clear (`0x77d47a`); last,
-/// `OnTextChanged` fires if bit 0 was set at entry (`0x77d481`–`0x77d498`). So a handler's edit
-/// raises bits for the next flush, a frame later, and never loops inside one: an `OnTextChanged`
-/// that sets its own text fires once more, next frame, and a caret moved by `OnCursorChanged` is
-/// cleared with the bit.
-/// Besides the walk, the box's `OnKeyDown` (`0x77b1e2`) and `OnMouseDown` (`0x77b819`) run it
-/// before the key or click acts.
+/// The flush `0x967020`. It samples bit 0 at entry (`0x96702a`); each raised bit then clears
+/// before its leg runs: bit 0 the relayout (`0x967089`), bit 2 the caret leg (`0x9670bd`), with
+/// the blink and `OnCursorChanged`; last, `OnTextChanged` fires if bit 0 was set at entry
+/// (`0x9670c2`–`0x9670c8`). So a handler's edit raises bits for the next flush, a frame later,
+/// and never loops inside one: an `OnTextChanged` that sets its own text fires once more, next
+/// frame. Ours clears bit 2 after the caret leg, so a caret moved by `OnCursorChanged` is
+/// cleared with it; 12340 clears it first (`0x9670b7`).
+/// Besides the walk, the box's key-down (`0x967760`, at `0x9677e6`) and mouse-down (`0x967cd0`,
+/// at `0x967cf1`) run it before the key or click acts.
 ///
 /// Deviation: the flush's promotion of bit 2 to bit 0 when the caret has left the display window
-/// (`0x77d3f5`–`0x77d436`), with its IME legs (`0x77d417`–`0x77d431`), and the IME writer's
-/// `or 6` (`0x77acde`, in `0x77ac60`) are not modelled: the promotion only relayouts, which
-/// re-windows a single-line box whose window WrathPlus keeps host-side, and fires nothing, since
-/// bit 0 is sampled before it; WrathPlus has no IME composition.
+/// (`0x96702f`–`0x96706e`) is not modelled: the promotion only relayouts, which re-windows a
+/// single-line box whose window WrathPlus keeps host-side, and fires nothing, since bit 0 is
+/// sampled before it.
 ///
 /// The reference measures the caret inside the leg (`0x77da80` → `0x772ae0`), so `OnCursorChanged`
 /// always precedes the text change's `OnTextChanged`, and stock `ScrollingEdit_OnTextChanged`

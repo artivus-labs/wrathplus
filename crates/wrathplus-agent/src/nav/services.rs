@@ -6,7 +6,8 @@
 //! Lua: `AgentServices([kinds [, radius]])` (kinds: a list or comma string of
 //! [`services::KINDS`]: vendor, repair, trainer, flightmaster, innkeeper, banker,
 //! questgiver-hub, trainer_cooking, trainer_first_aid, trainer_profession, auctioneer, mailbox,
-//! portal; none for all; radius in yards, none for the realm's) → `{pending = true}` while the realm is
+//! portal, hunt; none for every kind but hunt; radius in yards, none for the realm's) →
+//! `{pending = true}` while the realm is
 //! asked; `AGENT_SERVICES_READY` (`true, count` or `false, why`) fires when it answers, and the
 //! next call for the same kinds returns the places,
 //! `{ { kind, entry, name, x, y, z, map, zone, distance, members, profession, event,
@@ -37,6 +38,14 @@
 //! centre (or `Move.to`); the client sends `CMSG_AREATRIGGER` on entering the volume, once per
 //! entry, and the realm teleports you when you meet its requirement (a loading screen, then
 //! another map). Leaving the volume re-arms it.
+//!
+//! A `hunt` place is a hunting spot for the character's level, as the realm counts it when asked:
+//! a cluster of standing spawns of normal (not elite, rare or boss) creatures that are no critter,
+//! offer no service, belong to neither side and are not friendly to the character, whose levels
+//! reach into its level - 2 to + 1. `x, y, z` is the spawn nearest the cluster's middle, `members`
+//! how many mobs, `entry` the most common creature, `name` their names (most common first),
+//! `level` and `level_max` their levels. Ask for it by name (`AgentServices({ "hunt" })`, which
+//! `wp.hunt` does): a realm without it refuses the whole question. `go_hunt` walks to one.
 //!
 //! Several questions of different kinds may be out at once (`wp.services`' town and
 //! `wp.notice`'s portals), each answered and kept for its own kinds.
@@ -235,6 +244,10 @@ fn place_table(
     t.set("house", p.house.as_deref())?;
     if let Some(portal) = &p.portal {
         portal_fields(lua, &t, portal, zones)?;
+    }
+    if let Some((low, high)) = p.level {
+        t.set("level", low)?;
+        t.set("level_max", high)?;
     }
     Ok(t)
 }

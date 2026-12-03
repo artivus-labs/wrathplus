@@ -122,6 +122,7 @@ fn every_catalog_loader_reads_the_installed_tables() {
         crate::talents::load_talent_catalog,
         crate::taxi::load_taxi_path_nodes,
         crate::taxi_nodes::load_taxi_nodes,
+        crate::taxi_nodes::load_world_safe_locs,
         crate::taxi_path::load_taxi_paths,
         crate::text_filter_lists::load_chat_profanity,
         crate::text_filter_lists::load_spam_messages,

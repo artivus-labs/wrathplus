@@ -78,7 +78,8 @@ fn install_compat(lua: &Lua) -> mlua::Result<()> {
         .exec()
 }
 
-/// Wrath-era methods every frame kind shares: `HookScript` and the "not protected" queries.
+/// Wrath-era methods every frame kind shares: `HookScript` and the protection queries that never
+/// refuse (`IsProtected`, the reference's label, is `wrath_widget_methods`).
 fn install_frame_methods(lua: &Lua) -> mlua::Result<()> {
     let methods: mlua::Table = lua.named_registry_value(super::REG_FRAME_METHODS)?;
     let table = |name: &str| lua.named_registry_value::<mlua::Table>(name);
@@ -140,7 +141,6 @@ fn install_frame_methods(lua: &Lua) -> mlua::Result<()> {
                     self:SetScript(kind, hook)
                 end
             end
-            function methods.IsProtected() return nil, nil end
             function methods.IsForbidden() return nil end
             function methods.CanChangeAttribute() return 1 end
             function methods.CanChangeProtectedState() return 1 end
@@ -169,9 +169,10 @@ fn install_frame_methods(lua: &Lua) -> mlua::Result<()> {
     ))
 }
 
-/// AzerothBench runs every UI chunk as trusted: there is no taint, nothing is protected from
-/// addon code, and secure templates build as ordinary frames. Agents are meant to be able to
-/// automate the interface, so Blizzard's anti-automation layer is deliberately not reproduced.
+/// AzerothBench runs every UI chunk as trusted: there is no taint and no combat lockdown, so a
+/// protected frame (the reference's `protected="true"` label, which `IsProtected` reports) refuses
+/// nothing to addon code. Agents are meant to be able to automate the interface, so Blizzard's
+/// anti-automation layer is deliberately not reproduced.
 /// These are the language-level entry points stock FrameXML expects of that layer.
 ///
 /// The error half of `securecall` (`0x816f30`) and `hooksecurefunc` (`0x817170`) is not taint:

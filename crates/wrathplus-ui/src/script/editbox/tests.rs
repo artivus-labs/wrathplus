@@ -221,8 +221,8 @@ fn click_focuses_regardless_of_autofocus_and_transition_order_is_lost_then_gaine
 // ── text buffer + editing + OnTextChanged/OnTextSet ─────────────────────────────────────────
 
 /// An edit only raises the box's `textChanged` bit; `OnTextChanged` fires once, at the flush its
-/// update runs after its `OnUpdate` (`0x77d3e0`), so edits between two flushes coalesce. (A typed
-/// key flushes the box before it acts, `0x77b1e2`, so keys fire per key.)
+/// update runs after its `OnUpdate` (`0x967020`), so edits between two flushes coalesce. (A typed
+/// key flushes the box before it acts, `0x9677e6`, so keys fire per key.)
 #[test]
 fn edits_between_two_flushes_coalesce_into_one_ontextchanged() {
     let mut s = script();
@@ -1192,7 +1192,7 @@ fn scroll_window_keeps_the_cursor_visible() {
     assert_eq!(ui.caret_x, 0.0);
 }
 
-/// The caret blink (`0x77a790`): a 0.5 s half-period, reset to shown by every edit.
+/// The caret blink (`0x967670`): a 0.5 s half-period, reset to shown by every edit.
 #[test]
 fn caret_blinks_on_tick_and_resets_on_edit() {
     let mut s = script();

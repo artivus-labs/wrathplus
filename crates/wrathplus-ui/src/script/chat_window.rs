@@ -89,7 +89,8 @@ pub fn message_group_index(name: &str) -> Option<usize> {
 /// A window's saved geometry, record `+0xe8..+0xfc`: the anchor `0x814ed0` names, x and y as
 /// screen ratios, width and height, and the `+0xf4` flag that `SetChatWindowSavedPosition` and
 /// either cache line set (`0x4fc97c`, `0x50907d`, `0x509104`); the cache writes both lines only
-/// under it (`0x4fd870`). The default is the static zeros (`0x9c9360`).
+/// under it (`0x4fd870`). The default is the per-record init's (`0x501800`): unsaved, BOTTOMLEFT,
+/// 430 by 120, which `FloatingChatFrameTemplate` also declares.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ChatWindowGeometry {
     pub saved: bool,
@@ -101,13 +102,13 @@ pub struct ChatWindowGeometry {
 }
 
 impl ChatWindowGeometry {
-    const ZERO: Self = Self {
+    const DEFAULT: Self = Self {
         saved: false,
-        point: Point::TopLeft,
+        point: Point::BottomLeft,
         x: 0.0,
         y: 0.0,
-        width: 0.0,
-        height: 0.0,
+        width: 430.0,
+        height: 120.0,
     };
 
     /// The anchor's name, as `0x814f20` turns the enum back.
@@ -174,7 +175,7 @@ impl ChatWindowLook {
         messages: Vec::new(),
         channels: Vec::new(),
         uninteractable: false,
-        geometry: ChatWindowGeometry::ZERO,
+        geometry: ChatWindowGeometry::DEFAULT,
     };
 
     /// Window `index`'s (0-based) stock record, what ResetChatWindows (`0x501f00`) leaves and a

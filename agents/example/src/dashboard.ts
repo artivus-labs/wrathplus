@@ -1,7 +1,8 @@
 // The agent console's server (`bun run agent dashboard`, http://127.0.0.1:17900): the Solid app
 // built in agents/console, and the API it reads. One server for every agent: it reads the shared
 // registry (`manager.ts`), asks each client's control port for `/status` and proxies its
-// `/screenshot` stream, so a control-port token never reaches the browser. Agents are the
+// `/stream` and `/screenshot` frames (agents/console/server/video.ts), so a control-port token
+// never reaches the browser; it also records clips (`recordings.ts`). Agents are the
 // launcher's (the registry) and attached clients (`agent-config.ts`); changes go through
 // `console-api.ts`, which needs the console token this server writes into the page.
 
@@ -15,6 +16,8 @@ import { mutate } from "./console-api.ts";
 import { HarnessLogs, type HarnessView } from "../../console/server/harness.ts";
 import { type ExportCommand, MapCache, type Runner } from "../../console/server/maps.ts";
 import { NearbyReader, yardsOf } from "../../console/server/nearby.ts";
+import { Recorder, type Source } from "../../console/server/recordings.ts";
+import { videoRoute } from "../../console/server/video.ts";
 import { agentDir, loadAgents, type ManagedAgent, mapExportCommand, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
 
 /** An agent the console shows: a launcher agent, or an attached client (its id as `account`), and
@@ -205,6 +208,21 @@ export interface DashboardOptions {
   mapRunner?: Runner;
 }
 
+const recorders = new Set<Recorder>();
+
+/** On Ctrl-C or a stop signal, finish the recordings running (their clips kept) before exiting. */
+function finishOnSignal(recorder: Recorder): void {
+  if (recorders.size === 0) {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.once(signal, () => {
+        const finishing = Promise.all([...recorders].map((r) => r.stopAll()));
+        void Promise.race([finishing, Bun.sleep(5000)]).finally(() => process.exit(signal === "SIGINT" ? 130 : 143));
+      });
+    }
+  }
+  recorders.add(recorder);
+}
+
 /** The app's page with the console token in it, which mutating routes require. */
 export function pageWithToken(html: string, token: string): string {
   return html.replace("</head>", `<meta name="console-token" content="${token}">\n</head>`);
@@ -221,6 +239,18 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
   // The map art cache (`$WRATHPLUS_MAP_CACHE`, else <state home>/cache/maps) and the zone maps' reads.
   const maps = new MapCache(home, options.mapExport ?? (() => mapExportCommand(home)), options.mapRunner);
   const nearby = new NearbyReader();
+  // Clips of the agents (recordings.ts); their ffmpeg finishes when the server is stopped.
+  const recorder = new Recorder(home);
+  finishOnSignal(recorder);
+  const sourceOf = (id: string): Source | null => {
+    const agent = targets(home).find((a) => a.account === id);
+    if (!agent) return null;
+    try {
+      return { url: urlOf(agent), token: tokenFor(home, agent) };
+    } catch {
+      return null;
+    }
+  };
 
   async function check(agent: Target): Promise<Probe> {
     let token: string;
@@ -287,7 +317,7 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
           const run = maps.start();
           return run.started ? Response.json(maps.answer(), { status: 202 }) : Response.json({ error: run.error }, { status: 409 });
         };
-        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running, exportMaps });
+        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running, exportMaps, recorder, sourceOf });
         return done ?? new Response("Method not allowed", { status: 405 });
       }
       if (path === "/api/harnesses") return Response.json(HARNESSES);
@@ -308,6 +338,8 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
       }
       const quests = await logs.quests(url, () => targets(home), (agent) => (path) => clientGet(agent, path));
       if (quests) return quests;
+      const video = await videoRoute(request, url, home, recorder, sourceOf);
+      if (video) return video;
       const match = path.match(/^\/api\/agents\/([^/]+)(\/frame)?$/);
       if (match) {
         const account = decodeURIComponent(match[1]!);

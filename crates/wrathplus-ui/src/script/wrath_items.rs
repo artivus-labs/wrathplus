@@ -32,6 +32,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .filter(|&id| id != 0))
         })?,
     )?;
+    // GetInventoryItemDurability(slot) → cur, max of the worn item in that inventory slot; nil,
+    // nil for an empty slot or an item that does not wear. Answers anywhere, no window needed:
+    // the test of worn or broken gear (cur 0 is broken). Upkeep.durability() sums it per slot.
     g.set(
         "GetInventoryItemDurability",
         lua.create_function(|lua, slot: i64| {

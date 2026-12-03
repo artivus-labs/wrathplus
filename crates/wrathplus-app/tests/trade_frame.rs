@@ -86,6 +86,17 @@ fn trade_frame_loads_and_key_regions_exist() {
     }
     // The window is hidden until TRADE_SHOW.
     assert!(!s.eval::<bool>("return TradeFrame:IsShown()").unwrap());
+    // `<ButtonText text="TRADE"/>` over `UIPanelButtonTemplate`'s label: a new label at the tail,
+    // the template's destroyed (`0x815fa0`, `0x96f7b0`).
+    assert_eq!(
+        s.eval::<String>(
+            "local b, n = TradeFrameTradeButton, '' for _, v in ipairs({ b:GetRegions() }) do \
+             n = n .. (v:GetName() or v:GetObjectType()) .. ' ' end \
+             return n .. tostring(select(5, b:GetRegions()) == b:GetFontString()) .. b:GetText()"
+        )
+        .unwrap(),
+        "Texture Texture Texture Texture FontString trueTrade"
+    );
 }
 
 #[test]

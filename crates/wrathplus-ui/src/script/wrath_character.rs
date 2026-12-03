@@ -40,7 +40,7 @@ const TOOLTIP_TEXTURES: usize = 10;
 /// `0x7082b0`: whether a template may go in 0-based `slot`. The ranged slot takes relics exactly
 /// when the class has a relic slot; a two-hander or main-hand weapon in the off hand, or an
 /// off-hand weapon in the main hand, needs a spell-granted slot (`0x70839d`, Titan's Grip),
-/// which is not modelled, so those never list.
+/// which is not modelled, so those never list. A slot past 22 fits anything (`0x7084ce`).
 fn fits_slot(t: &ItemTemplateView, slot: u32, relic_class: bool) -> bool {
     if slot == RANGED && relic_class != (t.inventory_type == INV_RELIC) {
         return false;
@@ -51,9 +51,10 @@ fn fits_slot(t: &ItemTemplateView, slot: u32, relic_class: bool) -> bool {
     {
         return false;
     }
-    SLOT_BITS
-        .get(t.inventory_type as usize)
-        .is_some_and(|bits| bits & (1 << slot) != 0)
+    slot >= 23
+        || SLOT_BITS
+            .get(t.inventory_type as usize)
+            .is_some_and(|bits| bits & (1 << slot) != 0)
 }
 
 /// `0x5e9250`: the flyout's usable test. Its own legs: a one-hand or off-hand weapon in the off
@@ -198,36 +199,43 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     g.set(
         "GetInventoryItemsForSlot",
-        lua.create_function(|lua, (slot, table): (Value, Option<Table>)| {
-            let slot = match &slot {
-                Value::Integer(n) => u32::try_from(*n - 1).ok(),
-                Value::Number(n) => u32::try_from(n.round() as i64 - 1).ok(),
-                // The name table lookup; its 0-or-1 base is untraced, so names map as
-                // `GetInventorySlotInfo`'s 1-based ids.
-                Value::String(s) => super::char_stats::slot_id_by_name(&s.to_str()?)
-                    .and_then(|id| u32::try_from(id - 1).ok()),
-                _ => None,
+        lua.create_function(|lua, (slot, table): (Value, Value)| {
+            // A number truncates less one (`0x5e95e8`, fistp under RC=11) and past 18 returns
+            // nothing (`0x5e9612`); a name stores its row's 1-based id unchanged (`0x5e967f`),
+            // unchecked, so `"HeadSlot"` lists the neck's items, and id 0 raises the Usage.
+            let slot = if let Some(n) = lua.coerce_number(slot.clone())? {
+                let slot = (n - 1.0) as i64 as u32;
+                if slot > 18 {
+                    return Ok(mlua::MultiValue::new());
+                }
+                slot
+            } else {
+                let name = match &slot {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                match super::char_stats::slot_id_by_name(&name) {
+                    Some(id) if id != 0 => id as u32,
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "Usage: GetInventoryItemsForSlot(slot [, returnTable])",
+                        ))
+                    }
+                }
             };
-            let Some(slot) = slot else {
-                return Err(mlua::Error::runtime(
-                    "Usage: GetInventoryItemsForSlot(slot [, returnTable])",
-                ));
-            };
-            if slot > 18 {
-                return Ok(Value::Nil);
-            }
             let found = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 items_for_slot(&mut model, slot)
             };
+            // Anything but a table as `returnTable` is replaced by a new one (`0x5e96ab`).
             let table = match table {
-                Some(t) => t,
-                None => lua.create_table()?,
+                Value::Table(t) => t,
+                _ => lua.create_table()?,
             };
             for (location, id) in found {
                 table.raw_set(location, id)?;
             }
-            Ok(Value::Table(table))
+            Ok(mlua::MultiValue::from_iter([Value::Table(table)]))
         })?,
     )?;
     g.set(
@@ -420,9 +428,11 @@ mod tests {
         assert!(s.take_item_stat_asks().contains(&999));
         s.run(
             "local mine = {} assert(GetInventoryItemsForSlot(1, mine) == mine and mine[0x100001] == 100) \
-             assert(GetInventoryItemsForSlot(20) == nil) \
+             assert(select('#', GetInventoryItemsForSlot(20)) == 0) \
              assert(not pcall(GetInventoryItemsForSlot)) \
-             assert(GetInventoryItemsForSlot('HeadSlot')[0x100001] == 100)",
+             assert(GetInventoryItemsForSlot('Bag1')[0x300004] == 102) \
+             assert(GetInventoryItemsForSlot(1.9, 5)[0x100001] == 100) \
+             assert(next(GetInventoryItemsForSlot('HeadSlot')) == nil)",
         )
         .unwrap();
     }
