@@ -148,6 +148,21 @@ fn the_world_pvp_queue_takes_over_only_when_idle() {
             ScriptValue::Bool(false),
         ]
     );
+    // `0x54b750`: the eject warning moves nothing and reads its byte as `!= 0`.
+    w.events.clear();
+    let pending = Packet::BfEjectPending {
+        battle_id: 1,
+        remote: 2,
+    };
+    w.apply(&pending, in_zone);
+    assert_eq!(w.status, 0);
+    assert_eq!(
+        w.events,
+        [(
+            "BATTLEFIELD_MGR_EJECT_PENDING",
+            vec![ScriptValue::Int(1), ScriptValue::Bool(true)]
+        )]
+    );
 }
 
 fn status(status: u32, bg_type: u32, tail: StatusTail) -> Status {

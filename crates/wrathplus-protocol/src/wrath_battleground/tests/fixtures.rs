@@ -333,6 +333,14 @@ pub(super) fn fixtures() -> Vec<(u16, Vec<u8>, SessionEvent)> {
             }),
         ),
         (
+            0x4e5,
+            cat(&[w(1), vec![1]]),
+            c(Packet::BfEjectPending {
+                battle_id: 1,
+                remote: 1,
+            }),
+        ),
+        (
             0x4e6,
             cat(&[w(1), vec![8, 2, 0]]),
             c(Packet::BfEjected {
