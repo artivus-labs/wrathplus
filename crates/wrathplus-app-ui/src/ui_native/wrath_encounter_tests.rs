@@ -100,6 +100,7 @@ fn the_feed_pushes_the_boss_tokens_before_the_event() {
         .init_resource::<crate::app_core::group::GroupState>()
         .init_resource::<NativeInstanceControlPackets>()
         .init_resource::<EncounterUnits>()
+        .init_resource::<crate::app_core::arena::BossUnits>()
         .add_message::<crate::net::FieldChanged>()
         .add_systems(Update, (take_encounter_units, feed_encounter_units).chain());
     let script = UiScript::new().unwrap();
@@ -127,6 +128,41 @@ fn the_feed_pushes_the_boss_tokens_before_the_event() {
     assert_eq!(frame(&mut app), "1 | 1 900 nil");
     send(&mut app, 3, None, vec![2]);
     assert_eq!(frame(&mut app), " | 1 900 nil", "a timer fires nothing");
+
+    // Both live snapshots must be replaced before the first UNIT_* callback reads the swap.
+    let mut add = creature();
+    add.0 = ObjectFields::from_pairs(&[
+        (Field::ObjectType.index(), 0x9),
+        (Field::UnitHealth.index(), 400),
+        (Field::UnitMaxHealth.index(), 1000),
+        (Field::UnitLevel.index(), 83),
+    ]);
+    spawn(&mut app, ADD, add);
+    send(&mut app, 0, Some(ADD), vec![2]);
+    frame(&mut app);
+    app.world()
+        .non_send_resource::<UiScript>()
+        .run(
+            "SWAPS = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_HEALTH') \
+         f:SetScript('OnEvent', function() SWAPS[#SWAPS+1] = \
+         UnitHealth('boss1') .. ':' .. UnitHealth('boss2') end)",
+        )
+        .unwrap();
+    send(&mut app, 2, Some(ADD), vec![0]);
+    frame(&mut app);
+    assert_eq!(
+        app.world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(SWAPS, ',')")
+            .unwrap(),
+        "400:900,400:900"
+    );
+    assert_eq!(
+        app.world()
+            .resource::<crate::app_core::arena::BossUnits>()
+            .0[..2],
+        [ADD, BOSS]
+    );
 
     app.world_mut().despawn(me);
     assert_eq!(

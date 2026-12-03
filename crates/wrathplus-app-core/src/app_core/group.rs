@@ -56,6 +56,10 @@ pub enum Roster {
 /// The group session mirror: `SMSG_GROUP_LIST` as sent plus its side state, reset on disconnect.
 #[derive(Resource, Default)]
 pub struct GroupState {
+    /// Per-native-list event receipts, retained across same-frame leave/rejoin.
+    pub wrath_list_events: Vec<Vec<&'static str>>,
+    /// Real party/raid state; battleground lists do not replace it.
+    pub wrath_real_group: (bool, bool),
     /// Authoritative native Wrath state, separate from the shared roster presentation.
     pub wrath_roster: Option<wrathplus_protocol::wrath_group::Roster>,
     pub wrath_stats: HashMap<u64, wrathplus_protocol::wrath_group::Stats>,
@@ -439,6 +443,8 @@ impl GroupState {
     /// not compile until it is sorted onto one side.
     pub fn leave_group(&mut self) {
         let GroupState {
+            wrath_list_events: _,
+            wrath_real_group,
             wrath_roster,
             wrath_stats,
             wrath_raid,
@@ -464,6 +470,7 @@ impl GroupState {
             ready_check_requests: _,
             ready_check_answers: _,
         } = self;
+        *wrath_real_group = (false, false);
         *wrath_roster = None;
         wrath_stats.clear();
         // Preserve ordered presentation edges across leave/rejoin in one tick.
@@ -620,6 +627,29 @@ impl GroupState {
         roster: wrathplus_protocol::wrath_group::Roster,
         me: Option<u64>,
     ) -> ListOutcome {
+        // `0x6d8d57`: conversion is an edge of each list, before PARTY_MEMBERS_CHANGED.
+        let real = if roster.leader == 0 {
+            (false, false)
+        } else if roster.group_type & 1 != 0 {
+            self.wrath_real_group
+        } else {
+            (
+                roster.members.iter().any(|m| m.subgroup == roster.subgroup),
+                roster.group_type & 2 != 0 && !roster.members.is_empty(),
+            )
+        };
+        let mut events = Vec::new();
+        if roster.lfg.is_some_and(|l| l.1 != 0) {
+            events.push("LFG_UPDATE");
+        }
+        if roster.group_type & 4 != 0 {
+            events.push("PARTY_LFG_RESTRICTED");
+        }
+        if real.1 && self.wrath_real_group == (true, false) {
+            events.push("PARTY_CONVERTED_TO_RAID");
+        }
+        self.wrath_list_events.push(events);
+        self.wrath_real_group = real;
         let members = roster
             .members
             .iter()

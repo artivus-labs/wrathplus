@@ -434,4 +434,23 @@ fn an_lfg_list_signals_its_lfg_events_and_feeds_the_lfg_getters() {
     );
     send(&mut app, 2, 0);
     assert_eq!(seen(&mut app, probe), "PARTY_MEMBERS_CHANGED false false");
+    // Packet-time edges survive party -> raid -> party and a BG overlay in one UI frame.
+    send(&mut app, 0, 0);
+    seen(&mut app, probe);
+    send(&mut app, 2, 0);
+    send(&mut app, 3, 0);
+    send(&mut app, 0, 0);
+    send(&mut app, 2, 0);
+    send(&mut app, 0, 0);
+    assert_eq!(
+        seen(&mut app, probe),
+        "PARTY_CONVERTED_TO_RAID PARTY_MEMBERS_CHANGED PARTY_MEMBERS_CHANGED \
+         PARTY_MEMBERS_CHANGED PARTY_CONVERTED_TO_RAID PARTY_MEMBERS_CHANGED \
+         PARTY_MEMBERS_CHANGED false false"
+    );
+    assert_eq!(
+        seen(&mut app, probe),
+        " false false",
+        "receipts are forwarded once"
+    );
 }

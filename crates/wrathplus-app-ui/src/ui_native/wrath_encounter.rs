@@ -27,6 +27,7 @@ use crate::ui_native::wrath_arena::SnapshotInputs;
 const SLOTS: usize = 16;
 
 pub fn register(app: &mut App) {
+    app.init_resource::<crate::app_core::arena::BossUnits>();
     app.init_resource::<EncounterUnits>().add_systems(
         Update,
         (
@@ -104,12 +105,14 @@ impl EncounterUnits {
 fn take_encounter_units(
     packets: Option<ResMut<NativeInstanceControlPackets>>,
     mut list: ResMut<EncounterUnits>,
+    mut bosses: ResMut<crate::app_core::arena::BossUnits>,
     me: Query<(), With<SelfPlayer>>,
 ) {
     let in_world = !me.is_empty();
     if !in_world && (!list.slots.is_empty() || list.fires != 0) {
         *list = EncounterUnits::default();
     }
+    bosses.0 = list.guids();
     let Some(mut packets) = packets else { return };
     packets.0.retain(|packet| {
         let Packet::Encounter {
@@ -126,6 +129,7 @@ fn take_encounter_units(
         }
         false
     });
+    bosses.0 = list.guids();
 }
 
 /// Push the slots and each held slot's snapshot as `bossN`, its `UNIT_*` edges, then the owed
@@ -150,6 +154,7 @@ fn feed_encounter_units(
     let lookup = inputs.lookup();
     let held = inputs.held(&lookup);
     pushed.resize(SLOTS, None);
+    let mut transitions = Vec::new();
     for (i, pushed) in pushed.iter_mut().enumerate() {
         let guid = guids.get(i).copied().unwrap_or(0);
         let now = (guid != 0)
@@ -162,9 +167,13 @@ fn feed_encounter_units(
         let token = format!("boss{}", i + 1);
         script.set_unit(&token, now.clone());
         if let Some(cur) = &now {
-            crate::ui_unit::fire_transitions(&mut script, &token, pushed.as_ref(), cur, &edges);
+            transitions.push((token, pushed.clone(), cur.clone()));
         }
         *pushed = now;
+    }
+    // Publish every slot before any callback can re-read another slot after a swap.
+    for (token, old, cur) in transitions {
+        crate::ui_unit::fire_transitions(&mut script, &token, old.as_ref(), &cur, &edges);
     }
     for _ in 0..std::mem::take(&mut list.fires) {
         script.fire_event("INSTANCE_ENCOUNTER_ENGAGE_UNIT", vec![]);

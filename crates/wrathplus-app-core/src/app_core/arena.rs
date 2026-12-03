@@ -125,3 +125,7 @@ mod tests {
         assert_eq!(t.pet_slot_of(0x7C), None);
     }
 }
+
+/// Encounter guids shared by the UI snapshots and world action resolver.
+#[derive(bevy::prelude::Resource, Default)]
+pub struct BossUnits(pub Vec<u64>);

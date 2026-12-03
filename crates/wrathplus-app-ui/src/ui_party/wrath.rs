@@ -16,22 +16,6 @@ pub(super) fn power_scale(ty: u32) -> u32 {
     }
 }
 
-/// The real party and raid a list leaves (`GetRealNumPartyMembers`/`GetRealNumRaidMembers` above 0):
-/// our subgroup's others, and a raid with members; a battleground's list moves neither (`0x6d8cf3`).
-pub(super) fn real_group(
-    roster: Option<&wrathplus_protocol::wrath_group::Roster>,
-    held: (bool, bool),
-) -> (bool, bool) {
-    match roster {
-        None => (false, false),
-        Some(r) if r.group_type & 1 != 0 => held,
-        Some(r) => (
-            r.members.iter().any(|m| m.subgroup == r.subgroup),
-            r.group_type & 2 != 0 && !r.members.is_empty(),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
