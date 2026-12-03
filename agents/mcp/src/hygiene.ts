@@ -251,8 +251,9 @@ function stripComments(source: string): string {
   return out;
 }
 
-/** A one-line inventory of module sprawl when the scripts folder has many modules (>= `warnAt`)
- *  or modules not referenced in `autoexec.lua` (likely forgotten or obsolete). Undefined when tidy. */
+/** A one-line inventory warning when the modules folder has grown large (>= `warnAt`) or contains
+ *  modules not directly referenced in `autoexec.lua` (a lexical hint, not proof of transitive
+ *  disuse). Undefined when tidy. */
 export function moduleInventory(folder: string, warnAt = 8): string | undefined {
   if (!existsSync(folder)) return undefined;
   const modules: string[] = [];
@@ -269,18 +270,21 @@ export function moduleInventory(folder: string, warnAt = 8): string | undefined 
   walk(folder);
   if (!modules.length) return undefined;
   const autoexecPath = join(folder, "autoexec.lua");
+  const hasAutoexec = existsSync(autoexecPath);
   const active = new Set<string>();
-  if (existsSync(autoexecPath)) {
+  if (hasAutoexec) {
     const text = stripComments(readFileSync(autoexecPath, "utf8"));
     for (const m of text.matchAll(/["']([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)["']/g)) active.add(m[1]!);
   }
-  const unused = active.size ? modules.filter((m) => !active.has(m)) : [];
+  const unused = hasAutoexec ? modules.filter((m) => !active.has(m)) : [];
   if (modules.length < warnAt && !unused.length) return undefined;
-  const parts = [`${modules.length} custom modules on disk`];
-  if (unused.length) {
+  const parts = [`${modules.length} custom module${modules.length === 1 ? "" : "s"} on disk`];
+  if (!hasAutoexec) {
+    parts.push("no autoexec.lua");
+  } else if (unused.length) {
     const shown = unused.slice(0, 6).join(", ");
     const more = unused.length > 6 ? `, … +${unused.length - 6} more` : "";
-    parts.push(`${unused.length} not in autoexec.lua (${shown}${more})`);
+    parts.push(`${unused.length} not directly referenced in autoexec.lua (${shown}${more})`);
   }
-  return `Module inventory: ${parts.join("; ")}. Prefer retiring or fixing existing modules over adding another.`;
+  return `Module inventory: ${parts.join("; ")}. Check whether any are unused (some may be required by other modules), and prefer retiring or fixing existing modules over adding another.`;
 }

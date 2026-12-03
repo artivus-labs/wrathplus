@@ -12,10 +12,11 @@ description: Write, load, test and keep a Lua controller module in the WrathPlus
    updating an existing module over adding a new file). It returns a table with `start()` and
    `stop()`; `stop()` must undo **everything** `start()` did (unregister events,
    `SetScript("OnUpdate", nil)`, restore any built-in field or wrapped function it touched, stop
-   walks or fights it began). `write_file`, `edit_file`, `delete_file`, `AgentReload`, and the judge
-   all call `stop()` before reloading or removing a loaded module — if `stop()` is incomplete, state
-   leaks across reloads and confounds judge trials. Avoid irreversible side effects at module top
-   level; put setup in `start()` and teardown in `stop()`.
+   walks or fights it began). The judge calls `stop()` before each trial swap; when reloading or
+   retiring a loaded module by hand (`write_file`, `edit_file`, `delete_file`, or `AgentReload`),
+   call `stop()` first (and clear `__wp_loaded["mod"] = nil` on delete) via `run_snippet` so old
+   frames and listeners do not leak across reloads or confound judge trials. Avoid irreversible side
+   effects at module top level; put setup in `start()` and teardown in `stop()`.
 
    ```lua
    -- mage.drink: drink to <threshold> mana out of combat before the next pull.
