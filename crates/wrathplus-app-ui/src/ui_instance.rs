@@ -560,6 +560,25 @@ fn drain_instance(script: Option<NonSendMut<UiScript>>, commands: Res<NetCommand
     }
 }
 
+/// `PLAYER_ENTERING_BATTLEGROUND`, the enter-world walk's last event (`0x528408`, after
+/// `PLAYER_REGEN_DISABLED`): on `PLAYER_ENTERING_WORLD`'s edge, per VM, when the current map's
+/// (`[0xbd088c]`) `Map.dbc` instance type is 3 or 4.
+fn fire_entering_battleground(
+    script: Option<NonSendMut<UiScript>>,
+    me: Query<(), With<crate::app_core::session::SelfPlayer>>,
+    maps: Option<Res<wrathplus_assets::MapCatalogRes>>,
+    current_map: Option<Res<wrathplus_world::world_map::CurrentMap>>,
+    mut entered: Local<crate::app_core::vm_memo::VmMemo<bool>>,
+) {
+    let Some(mut script) = script else { return };
+    let here = !me.is_empty();
+    let was = std::mem::replace(entered.get(&script), here);
+    let kind = current_map.and_then(|m| maps.as_ref()?.0.instance_type(m.0));
+    if here && !was && matches!(kind, Some(3 | 4)) {
+        script.fire_event("PLAYER_ENTERING_BATTLEGROUND", vec![]);
+    }
+}
+
 /// Drop the witness at logout, as the next login may be another character. The three globals stay,
 /// as the reference keeps them (`0x495d00` runs only on `SMSG_INSTANCE_RESET`): its bind term is
 /// re-sent at the next world entry, where ours has no server to correct it.
@@ -589,6 +608,9 @@ impl Plugin for UiInstancePlugin {
                 feed_instance
                     .in_set(UiFeed)
                     .run_if(crate::app_core::ui_state::ingame_ui_up),
+                fire_entering_battleground
+                    .in_set(crate::app_core::schedule::UnitFeed)
+                    .after(crate::ui_unit::feed_units),
                 drain_instance.after(UiInput),
             ),
         );

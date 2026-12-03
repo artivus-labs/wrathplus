@@ -75,7 +75,7 @@ fn fire_leaving_world_on_worldport(
 
 /// The feed's change-tracking memory: what we last told the VM, plus one server-side log-once.
 #[derive(Resource, Default)]
-struct UnitFeedState {
+pub(crate) struct UnitFeedState {
     /// What we last told the VM, dying with it, so a `/reload` re-fires everything as a login does.
     vm: crate::app_core::vm_memo::VmMemo<UnitFeedMemo>,
     /// Whether the sideless-template warning is logged; outside the VM memo, so `/reload` keeps it.
@@ -1118,7 +1118,7 @@ pub(crate) fn fire_transitions(
     }
 }
 
-fn feed_units(
+pub(crate) fn feed_units(
     script: Option<NonSendMut<UiScript>>,
     tables: SnapshotTables,
 
