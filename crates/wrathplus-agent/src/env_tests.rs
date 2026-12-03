@@ -38,6 +38,60 @@ fn modules_load_once_reload_on_request_and_stay_in_their_folder() {
 }
 
 #[test]
+fn reload_and_unload_call_stop_before_clearing_the_loaded_module() {
+    let dir = scratch("stop-lifecycle");
+    std::fs::create_dir_all(dir.join("grind")).unwrap();
+    std::fs::write(
+        dir.join("grind/loop.lua"),
+        r#"
+        loads = (loads or 0) + 1
+        stops = stops or 0
+        local id = loads
+        return { id = id, stop = function() stops = stops + 1 last_stopped = id end }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("grind/broken.lua"),
+        "return { stop = function() error('stop boom') end }",
+    )
+    .unwrap();
+    let script = UiScript::new().unwrap();
+    install(&script, dir.clone()).unwrap();
+    let (id, stops): (i64, i64) = script
+        .eval("local m = require('grind.loop') return m.id, stops")
+        .unwrap();
+    assert_eq!((id, stops), (1, 0));
+    let (id, stops, last): (i64, i64, i64) = script
+        .eval("local m = AgentReload('grind.loop') return m.id, stops, last_stopped")
+        .unwrap();
+    assert_eq!(
+        (id, stops, last),
+        (2, 1, 1),
+        "reload stops v1 before loading v2"
+    );
+    let (unloaded, again, stops, last, cached): (bool, bool, i64, i64, bool) = script
+        .eval(
+            "local a = AgentUnload('grind.loop') local b = AgentUnload('grind.loop') \
+             return a, b, stops, last_stopped, __wp_loaded['grind.loop'] ~= nil",
+        )
+        .unwrap();
+    assert_eq!(
+        (unloaded, again, stops, last, cached),
+        (true, false, 2, 2, false)
+    );
+    // A throwing stop() must not block reloading or unloading a broken module.
+    script.run("require('grind.broken')").unwrap();
+    assert!(script
+        .eval::<bool>("return AgentReload('grind.broken') ~= nil")
+        .unwrap());
+    assert!(script
+        .eval::<bool>("return AgentUnload('grind.broken')")
+        .unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_shipped_example_module_loads() {
     let dir = scratch("example");
     std::fs::create_dir_all(dir.join("demo")).unwrap();

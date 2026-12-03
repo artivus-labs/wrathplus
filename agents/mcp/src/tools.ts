@@ -99,7 +99,7 @@ const EDIT_FILE_DESCRIPTION =
   "An empty `new` deletes the text. Held to write_file's limits, and it reloads a loaded module as write_file does.";
 
 const DELETE_FILE_DESCRIPTION =
-  "Delete one of your Lua files; one that does not exist is refused. A module that is loaded stays loaded.";
+  "Delete one of your Lua files; one that does not exist is refused. If the module is loaded, its stop() is called and it is unloaded.";
 
 const WRITE_SCRATCHPAD_DESCRIPTION =
   "Replace the entire scratchpad with new markdown. Keep it current: plan, progress, durable facts. It survives restarts; conversation history does not.";
