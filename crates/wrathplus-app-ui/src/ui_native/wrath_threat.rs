@@ -16,7 +16,7 @@ pub(crate) fn register(app: &mut App) {
             Update,
             feed.in_set(crate::app_core::schedule::UnitFeed)
                 .after(crate::app_core::schedule::AuraEvents)
-                .before(crate::ui_unit::WorldEntry),
+                .before(WorldEntry),
         );
 }
 
@@ -226,3 +226,7 @@ mod tests {
         assert_eq!(log(&mut app), "SITU:nil LIST:nil");
     }
 }
+
+/// Snapshot publication and the authoritative world-entry events.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WorldEntry;

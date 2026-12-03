@@ -22,7 +22,6 @@ use crate::ui_script::gate;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod aura_readers;
-pub(crate) use aura_readers::WorldEntry;
 pub(crate) mod held;
 
 pub(crate) use crate::app_core::schedule::UnitFeed;
@@ -156,7 +155,7 @@ impl Plugin for UiUnitPlugin {
                 // Synchronous health handlers need the resolver's own/group feign exemptions.
                 feed_units
                     .after(crate::app_core::schedule::AuraEvents)
-                    .in_set(WorldEntry),
+                    .in_set(crate::ui_native::wrath_threat::WorldEntry),
                 // After the aura feed, whose resolver inputs it measures.
                 feed_unit_reach.after(crate::app_core::schedule::AuraEvents),
                 // After the same feed, whose guids it covers.
