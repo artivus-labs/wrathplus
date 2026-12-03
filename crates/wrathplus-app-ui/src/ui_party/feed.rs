@@ -587,14 +587,14 @@ pub(super) fn feed_party(
     // `0x6d8d57`: a raid list queues `PARTY_CONVERTED_TO_RAID` ahead of its `PARTY_MEMBERS_CHANGED`
     // when the real group before it was a party (`[0xbd1998]`) and no raid (`[0xbeb60c]`).
     let real = real_group(group.wrath_roster.as_ref(), fed.real_group);
-    let mut converted = owed != 0 && real.1 && fed.real_group == (true, false);
+    let converted = owed != 0 && real.1 && fed.real_group == (true, false);
     fed.real_group = real;
-    for _ in 0..owed {
+    for list in 0..owed {
         // Labelled: lists landing in one frame all read the latest roster's LFG state.
         for event in lfg_list_events(group.wrath_roster.as_ref()) {
             script.fire_event(event, vec![]);
         }
-        if std::mem::take(&mut converted) {
+        if converted && list == 0 {
             script.fire_event("PARTY_CONVERTED_TO_RAID", vec![]);
         }
         script.fire_event("PARTY_MEMBERS_CHANGED", vec![]);
