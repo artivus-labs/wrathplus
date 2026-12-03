@@ -31,8 +31,10 @@ pub fn register(app: &mut App) {
         Update,
         (
             take_encounter_units.after(wrathplus_world::schedule::WorldStage::Net),
+            // Before `PLAYER_ENTERING_WORLD`, on which the boss frames re-read (`TargetFrame.lua:141`).
             feed_encounter_units
                 .after(take_encounter_units)
+                .before(crate::ui_unit::feed_units)
                 .in_set(crate::app_core::schedule::UiFeed)
                 .run_if(crate::app_core::ui_state::ingame_ui_up),
         ),
