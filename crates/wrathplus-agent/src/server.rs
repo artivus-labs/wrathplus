@@ -92,6 +92,8 @@ pub(crate) struct Port {
     pub contract: Option<crate::contract::AgentContract>,
     /// The world snapshot (`world`), which `GET /nearby` reads on its own thread.
     pub world: Arc<Mutex<crate::world::Snapshot>>,
+    /// The watchers of `GET /stream` (`stream`); none outside a headless client.
+    pub stream: Option<Arc<crate::stream::Hub>>,
 }
 
 /// Bind and serve on background threads. Returns the bound address.
@@ -102,6 +104,17 @@ pub(crate) fn start(port: u16, shared: Port) -> Result<std::net::SocketAddr, Str
         .server_addr()
         .to_ip()
         .ok_or("control port did not bind an IP address")?;
+    // The stream's own port (`stream_port`), which `GET /stream` redirects to.
+    let stream_at = match &shared.stream {
+        Some(hub) => Some(crate::stream_port::listen(
+            hub.clone(),
+            crate::stream_port::Gate {
+                token: shared.token.clone(),
+                contract: shared.contract,
+            },
+        )?),
+        None => None,
+    };
     let shared = Arc::new(shared);
     std::thread::Builder::new()
         .name("agent-port".into())
@@ -110,23 +123,40 @@ pub(crate) fn start(port: u16, shared: Port) -> Result<std::net::SocketAddr, Str
                 let shared = shared.clone();
                 let _ = std::thread::Builder::new()
                     .name("agent-request".into())
-                    .spawn(move || handle(&shared, request));
+                    .spawn(move || handle(&shared, request, stream_at));
             }
         })
         .map_err(|e| e.to_string())?;
     Ok(address)
 }
 
-fn handle(shared: &Port, mut request: HttpRequest) {
-    let response =
-        if !authorized(&request, &shared.token) && !view_with_token(&request, &shared.token) {
-            json_response(401, &json!({"error": "missing or wrong bearer token"}))
-        } else if let Some(why) = contract_refused(&request, shared.contract) {
-            json_response(409, &json!({"error": why}))
-        } else {
-            route(shared, &mut request)
-        };
+fn handle(shared: &Port, mut request: HttpRequest, stream_at: Option<std::net::SocketAddr>) {
+    let response = if !authorized(&request, &shared.token)
+        && !view_with_token(&request, &shared.token)
+    {
+        json_response(401, &json!({"error": "missing or wrong bearer token"}))
+    } else if let Some(why) = contract_refused(&request, shared.contract) {
+        json_response(409, &json!({"error": why}))
+    } else if *request.method() == Method::Get && request.url().split('?').next() == Some("/stream")
+    {
+        stream(&request, stream_at)
+    } else {
+        route(shared, &mut request)
+    };
     let _ = request.respond(response);
+}
+
+/// `GET /stream[?fps=30][&scale=1][&quality=75]`: `307` to the stream's own port, same query
+/// (`stream_port`), where every write has a deadline; `501` outside a headless client.
+fn stream(request: &HttpRequest, stream_at: Option<std::net::SocketAddr>) -> Reply {
+    let Some(at) = stream_at else {
+        return json_response(
+            501,
+            &json!({"error": "the stream reads a headless client's frame (WOW_HEADLESS=1); use /screenshot"}),
+        );
+    };
+    let location = format!("http://{at}{}", request.url());
+    json_response(307, &json!({"stream": location})).with_header(header("Location", &location))
 }
 
 /// Why a request is refused for the contract it expects (`X-Agent-Contract`), if it is: a caller
@@ -140,13 +170,21 @@ fn contract_refused(
     let expected = request
         .headers()
         .iter()
-        .find(|h| h.field.equiv("X-Agent-Contract"))?
-        .value
-        .as_str()
-        .trim()
-        .to_ascii_lowercase();
+        .find(|h| h.field.equiv("X-Agent-Contract"))
+        .map(|h| h.value.as_str().to_owned());
     let status =
         *request.method() == Method::Get && request.url().split('?').next() == Some("/status");
+    contract_refusal(expected, status, contract)
+}
+
+/// [`contract_refused`] from the header's value (`expected`) and whether the request is `GET
+/// /status`; the stream port asks it too.
+pub(crate) fn contract_refusal(
+    expected: Option<String>,
+    status: bool,
+    contract: Option<crate::contract::AgentContract>,
+) -> Option<String> {
+    let expected = expected?.trim().to_ascii_lowercase();
     if status || contract.is_some_and(|c| c.name() == expected) {
         return None;
     }
@@ -182,7 +220,7 @@ fn view_with_token(request: &HttpRequest, token: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -349,7 +387,7 @@ fn route(shared: &Port, request: &mut HttpRequest) -> Reply {
         }
         _ => json_response(
             404,
-            &json!({"error": "unknown route", "routes": ["GET /status", "POST /lua", "GET /screenshot", "GET /point", "GET /events", "GET /view", "GET|PUT|DELETE /files/<module>", "GET /lua/search", "GET /lua/doc", "GET /nearby", "GET /quests"]}),
+            &json!({"error": "unknown route", "routes": ["GET /status", "POST /lua", "GET /screenshot", "GET /stream", "GET /point", "GET /events", "GET /view", "GET|PUT|DELETE /files/<module>", "GET /lua/search", "GET /lua/doc", "GET /nearby", "GET /quests"]}),
         ),
     }
 }

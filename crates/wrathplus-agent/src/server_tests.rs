@@ -65,6 +65,7 @@ fn port_seeing(
                 .join(format!("wp-agent-port-test-{}", std::process::id())),
             contract,
             world,
+            stream: None,
         },
     )
     .unwrap();
@@ -357,6 +358,7 @@ fn globals_failures_are_not_successful_empty_searches_or_missing_docs() {
         scripts: std::env::temp_dir().join("wp-no-such-discovery-folder"),
         contract: None,
         world: Default::default(),
+        stream: None,
     };
     // Keep the game queue open without responding; exercise the actual timeout logic cheaply.
     assert_eq!(
@@ -397,6 +399,7 @@ fn dropped_and_malformed_globals_replies_are_distinct_errors() {
             scripts: std::env::temp_dir(),
             contract: None,
             world: Default::default(),
+            stream: None,
         };
         let worker = std::thread::spawn(move || {
             if let Job::Globals { reply } = queue.recv().unwrap() {
