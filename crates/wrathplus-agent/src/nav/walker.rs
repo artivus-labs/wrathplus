@@ -133,7 +133,7 @@ pub(super) fn end(walk: &mut Walk, status: &'static str, note: String) {
 /// Take a fresh route into the walk: at once (local mmaps), or `routing` while the realm is asked.
 fn take(walk: &mut Walk, plan: Plan) {
     match plan {
-        Plan::Ready(route) | Plan::Held(route, _) => {
+        Plan::Ready(route, _) | Plan::Held(route, _, _) => {
             walk.queue = route.points.iter().skip(1).copied().collect();
             walk.leg = false;
         }

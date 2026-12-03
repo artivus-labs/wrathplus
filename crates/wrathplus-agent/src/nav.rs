@@ -108,6 +108,8 @@ struct PathAnswer {
     /// The world it was asked in ([`Remote::generation`]).
     generation: u32,
     at: f64,
+    /// True when the target was past the realm's distance limit and this is the first leg.
+    leg: bool,
     result: Result<Route, String>,
 }
 
@@ -226,13 +228,14 @@ fn level(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-/// A route now (local mmaps), or asked of the realm: its [`Outcome`] comes through [`pump`].
+/// A route now (local mmaps or cached realm answer), or asked of the realm: its [`Outcome`] comes
+/// through [`pump`]. The `bool` is `leg`: true when the target is past the realm's distance limit.
 #[derive(Debug)]
 pub(crate) enum Plan {
-    Ready(Route),
+    Ready(Route, bool),
     /// `AgentPath` only: the realm's answer for this target, from a while ago or from `from`, a
     /// few yards back; a fresh one has been asked for.
-    Held(Route, [f32; 3]),
+    Held(Route, [f32; 3], bool),
     Asked,
 }
 
@@ -253,10 +256,11 @@ const PATH_ANSWERS: usize = 12;
 enum Held {
     /// Nothing: ask the realm.
     None,
-    Fresh(Result<Route, String>),
+    Fresh(Result<Route, String>, bool),
     /// An answer from `from`, or older than [`PATH_FRESH`]; `reask`: time to ask again.
     Stale {
         result: Result<Route, String>,
+        leg: bool,
         from: [f32; 3],
         reask: bool,
     },
@@ -275,13 +279,14 @@ impl Mesh {
         };
         let answer = self.paths.remove(i).expect("found above");
         let result = answer.result.clone();
-        let (from, age) = (answer.from, now - answer.at);
+        let (from, age, leg) = (answer.from, now - answer.at, answer.leg);
         self.paths.push_front(answer);
         if age < PATH_FRESH && level(from, at) < PATH_NEAR {
-            return Held::Fresh(result);
+            return Held::Fresh(result, leg);
         }
         Held::Stale {
             result,
+            leg,
             from,
             reask: age >= PATH_REASK,
         }
@@ -289,7 +294,7 @@ impl Mesh {
 
     /// Keep `AgentPath`'s answer for `ask`'s target, in place of an older one; an answer to an ask
     /// from another world is not kept.
-    fn keep_path(&mut self, ask: &realm::Ask, at: f64, result: Result<Route, String>) {
+    fn keep_path(&mut self, ask: &realm::Ask, at: f64, result: Result<Route, String>, leg: bool) {
         if ask.generation != self.remote.generation() {
             return;
         }
@@ -301,6 +306,7 @@ impl Mesh {
             any_height: ask.any_height,
             generation: ask.generation,
             at,
+            leg,
             result,
         });
         self.paths.truncate(PATH_ANSWERS);
@@ -366,13 +372,13 @@ fn route_in(
             nav.set_avoid(&avoid);
             let route = nav.route(me.pos, to);
             if !any_height || route.as_ref().is_ok_and(|r| r.complete) {
-                return route.map(Plan::Ready);
+                return route.map(|r| Plan::Ready(r, false));
             }
             return heights(to[2])
                 .filter_map(|z| nav.route(me.pos, [to[0], to[1], z]).ok())
                 .find(|r| r.complete)
                 .map_or(route, Ok)
-                .map(Plan::Ready);
+                .map(|r| Plan::Ready(r, false));
         }
         Err(why) => why,
     };
@@ -394,13 +400,14 @@ fn route_in(
     if purpose == Purpose::Path {
         match mesh.held_path(me.pos, to, any_height, now) {
             Held::None => {}
-            Held::Fresh(result) => return result.map(Plan::Ready),
+            Held::Fresh(result, leg) => return result.map(|r| Plan::Ready(r, leg)),
             Held::Stale {
                 result,
+                leg,
                 from,
                 reask,
             } => {
-                let plan = result.map(|route| Plan::Held(route, from));
+                let plan = result.map(|route| Plan::Held(route, from, leg));
                 if !reask {
                     return plan;
                 }
@@ -458,6 +465,20 @@ fn note_for(route: &Route, leg: bool) -> Option<String> {
         Some("partial route: walking as far as the navmesh reaches".to_string())
     } else if route.steep {
         Some("the only route crosses steep ground, which may not be climbable".to_string())
+    } else {
+        None
+    }
+}
+
+/// Note attached to an `AgentPath` preview when it is a leg, partial or steep, so callers do not
+/// mistake a distance-capped leg for broken routing.
+pub(super) fn path_note_for(route: &Route, leg: bool) -> Option<&'static str> {
+    if leg {
+        Some("past the realm's distance limit: this is the first leg (AgentMoveTo walks multi-leg routes a leg at a time)")
+    } else if !route.complete {
+        Some("partial route: the navmesh stopped short of the target")
+    } else if route.steep {
+        Some("the only route crosses steep ground, which may not be climbable")
     } else {
         None
     }
@@ -569,7 +590,7 @@ fn apply(nav: &Handles, outcome: Outcome) {
             Err(note) => path_ready(&ask, false, note.as_str()),
         };
         if let Ok(mut mesh) = nav.mesh.lock() {
-            mesh.keep_path(&ask, nav.now(), result);
+            mesh.keep_path(&ask, nav.now(), result, leg);
         }
         return nav.announce("AGENT_PATH_READY", said);
     };
