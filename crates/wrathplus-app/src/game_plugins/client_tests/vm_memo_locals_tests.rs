@@ -60,6 +60,9 @@ const EXEMPT: &[(&str, &str)] = &[
     ("cursor.rs", "decode_failed"),
     ("cursor.rs", "last_set"),
     ("cursor.rs", "last_ptr"),
+    // Packet receipt cursors, advanced even without a VM: reloads must not replay old events.
+    // The pet snapshot's separate VmMemo still publishes state into each replacement VM.
+    ("ui_pet/bar.rs", "consumed"),
     // The wheel's fraction toward its next notch, a fact about the device, not the VM.
     ("bindings.rs", "notches"),
 ];

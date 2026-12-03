@@ -35,6 +35,43 @@ pub struct FieldWritten {
 pub struct FieldWriters<'w> {
     pub changed: MessageWriter<'w, FieldChanged>,
     pub written: MessageWriter<'w, FieldWritten>,
+    pub usability: Option<ResMut<'w, PetUsabilityWrites>>,
+    pub selection: Option<Res<'w, crate::app_core::state::Selection>>,
+    pub player: Option<Res<'w, crate::app_core::session::SelfGuid>>,
+}
+
+/// Aura-state callbacks (`0x716810`, watcher `0x741dcd`), captured at each write boundary.
+#[derive(Resource, Default)]
+pub struct PetUsabilityWrites(pub u32);
+
+impl FieldWriters<'_> {
+    /// The live-descriptor mutation boundary, shared by creates of live GUIDs and values blocks.
+    pub fn merge(
+        &mut self,
+        store: &mut ObjectFields,
+        delta: ObjectFields,
+        entity: Entity,
+        guid: u64,
+    ) {
+        always_fire_writes(store, &delta, entity, guid, |w| {
+            self.written.write(w);
+        });
+        super::merge_store_fields(store, delta, entity, guid, |e| self.changed(e));
+    }
+
+    pub fn changed(&mut self, edge: FieldChanged) {
+        let player = self.player.as_ref().and_then(|p| p.0);
+        let selected = self.selection.as_ref().and_then(|s| s.guid);
+        if edge.is_unit()
+            && edge.named_field(Field::UnitAuraState)
+            && (player == Some(edge.guid) || selected == Some(edge.guid))
+        {
+            if let Some(n) = self.usability.as_mut() {
+                n.0 = n.0.wrapping_add(1);
+            }
+        }
+        self.changed.write(edge);
+    }
 }
 
 /// The always-fire fields `delta` writes on `store`, before it is merged: those in its mask, or

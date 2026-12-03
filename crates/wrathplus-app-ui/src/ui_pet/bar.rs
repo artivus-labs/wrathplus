@@ -183,7 +183,23 @@ pub fn feed_pet_bar(
     pet: PetUnit,
     names: Res<NameCache>,
     mut memory: Local<crate::app_core::vm_memo::VmMemo<PetBarMemory>>,
+    usable_inputs: (
+        Option<Res<crate::net::PetUsabilityWrites>>,
+        Option<Res<super::PetComboSignals>>,
+    ),
+    mut consumed: Local<(u32, u32, u32)>,
 ) {
+    let now = (
+        usable_inputs.0.as_ref().map_or(0, |n| n.0),
+        usable_inputs.1.as_ref().map_or(0, |n| n.0),
+        bar.removals,
+    );
+    let signals = now
+        .0
+        .wrapping_sub(consumed.0)
+        .wrapping_add(now.1.wrapping_sub(consumed.1))
+        .wrapping_add(now.2.wrapping_sub(consumed.2));
+    *consumed = now;
     let Some(mut script) = script else {
         return;
     };
@@ -316,6 +332,10 @@ pub fn feed_pet_bar(
         );
         memory.pushed = Some(key);
         script.fire_event("PET_BAR_UPDATE", vec![]);
+    }
+    // The model is published before synchronous handlers run; never reduce receipts to a bool.
+    for _ in 0..signals {
+        script.fire_event("PET_BAR_UPDATE_USABLE", vec![]);
     }
 }
 

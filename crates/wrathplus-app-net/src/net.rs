@@ -22,7 +22,7 @@ pub mod apply;
 mod field_written;
 #[cfg(any(test, feature = "test-support"))]
 pub use field_written::apply_fields_for_test;
-pub use field_written::{always_fire_writes, FieldWriters, FieldWritten};
+pub use field_written::{always_fire_writes, FieldWriters, FieldWritten, PetUsabilityWrites};
 pub mod handlers;
 pub mod io;
 pub mod objects;

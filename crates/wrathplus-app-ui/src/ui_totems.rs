@@ -1,16 +1,17 @@
 //! Build 12340's totem slots and multi-cast bar lists for the UI (`wrathplus_ui::script::TotemState`).
 //! `SMSG_TOTEM_CREATED` fills a slot (AzerothCore `Totem::InitStats`: the slot 0-based from fire,
 //! the totem's guid, its duration and spell); nothing on the wire empties one, so a slot clears
-//! when its duration runs out or when its totem, once streamed, leaves the world. A slot's
-//! multi-cast list is every known spell whose `SUMMON` effect names a `SummonProperties.dbc` row
-//! with that totem slot (1 fire .. 4 air), in book order; the client's own list builder is not
-//! traced.
+//! when its duration runs out or when its totem, once streamed, leaves the world.
+//! `PLAYER_TOTEM_UPDATE` fires when a slot's totem streams in or the slot empties, never at the
+//! packet (`0x526d18` fills the slot silently). A slot's multi-cast list is every known spell
+//! whose `SUMMON` effect names a `SummonProperties.dbc` row with that totem slot (1 fire .. 4
+//! air), in book order; the client's own list builder is not traced.
 
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 
-use wrathplus_ui::script::{TotemState, TotemView, UiScript};
+use wrathplus_ui::script::{ScriptValue, TotemState, TotemView, UiScript};
 
 use crate::app_core::state::PlayerActions;
 use crate::app_core::state::Spells;
@@ -50,13 +51,16 @@ impl NativeTotems {
         });
     }
 
-    /// Drop the slots whose totem expired or left the world.
-    fn expire(&mut self, now: Instant, index: &GuidIndex) {
-        for entry in &mut self.0 {
+    /// Drop the slots whose totem expired or left the world; the mask of slots whose totem first
+    /// streamed in (`0x740140`) or that emptied (`0x5197d0`), `PLAYER_TOTEM_UPDATE`'s edges.
+    fn expire(&mut self, now: Instant, index: &GuidIndex) -> u8 {
+        let mut changed = 0;
+        for (i, entry) in self.0.iter_mut().enumerate() {
             let Some(slot) = entry.as_mut() else {
                 continue;
             };
             let streamed = index.0.contains_key(&slot.guid);
+            let arrived = streamed && !slot.seen;
             slot.seen |= streamed;
             let expired = slot.duration_ms > 0
                 && now.duration_since(slot.at)
@@ -64,7 +68,11 @@ impl NativeTotems {
             if expired || (slot.seen && !streamed) {
                 *entry = None;
             }
+            if arrived || entry.is_none() {
+                changed |= 1 << i;
+            }
         }
+        changed
     }
 }
 
@@ -153,7 +161,7 @@ fn feed_totems(
     let (Some(mut script), Some(spells)) = (script, spells) else {
         return;
     };
-    totems.expire(Instant::now(), &index);
+    let changed = totems.expire(Instant::now(), &index);
     let get_time =
         |at: Instant| clock.ui_now - clock.anchor.saturating_duration_since(at).as_secs_f64();
     let mut state = TotemState {
@@ -176,6 +184,14 @@ fn feed_totems(
         *pushed = Some(state.clone());
         script.set_totems(state);
     }
+    fire_updates(&mut script, changed);
+}
+
+/// `PLAYER_TOTEM_UPDATE` per changed slot, 1-based as `GetTotemInfo` reads it (`0x74015d`).
+fn fire_updates(script: &mut UiScript, changed: u8) {
+    for slot in (0..4).filter(|i| changed & 1 << i != 0) {
+        script.fire_event("PLAYER_TOTEM_UPDATE", vec![ScriptValue::Int(slot + 1)]);
+    }
 }
 
 #[cfg(test)]
@@ -192,22 +208,34 @@ mod tests {
             Some((0x77, 8071))
         );
         let mut index = GuidIndex::default();
-        // Not yet streamed: kept.
-        totems.expire(Instant::now(), &index);
+        // Not yet streamed: kept, and no edge.
+        assert_eq!(totems.expire(Instant::now(), &index), 0);
         assert!(totems.0[1].is_some());
-        // Streamed, then gone: cleared.
+        // Streamed (an edge once), then gone: cleared, an edge.
         index.0.insert(0x77, Entity::PLACEHOLDER);
-        totems.expire(Instant::now(), &index);
+        assert_eq!(totems.expire(Instant::now(), &index), 0b10);
         assert!(totems.0[1].is_some_and(|t| t.seen));
+        assert_eq!(totems.expire(Instant::now(), &index), 0);
         index.0.remove(&0x77);
-        totems.expire(Instant::now(), &index);
+        assert_eq!(totems.expire(Instant::now(), &index), 0b10);
         assert!(totems.0[1].is_none());
         // Expiry, and a zero guid.
         totems.created(0, 0x79, 1, 3599);
-        totems.expire(Instant::now() + Duration::from_millis(5), &index);
+        let later = Instant::now() + Duration::from_millis(5);
+        assert_eq!(totems.expire(later, &index), 0b1);
         assert!(totems.0[0].is_none());
         totems.created(2, 0x7a, 0, 5394);
         totems.created(2, 0, 0, 0);
         assert!(totems.0[2].is_none());
+        // The edges fire 1-based, as `GetTotemInfo` takes the slot.
+        let mut script = UiScript::new().unwrap();
+        script
+            .run(
+                "SEEN = '' local f = CreateFrame('Frame') f:RegisterEvent('PLAYER_TOTEM_UPDATE') \
+                  f:SetScript('OnEvent', function(_, _, s) SEEN = SEEN .. s end)",
+            )
+            .unwrap();
+        fire_updates(&mut script, 0b1010);
+        assert_eq!(script.eval::<String>("return SEEN").unwrap(), "24");
     }
 }

@@ -32,13 +32,15 @@ fn one_owner_keeps_ordered_duplicates_and_both_boundaries_clear() {
         .world()
         .resource::<crate::net::handlers::NetHandlers>()
         .census();
-    // The capture, the world layer's cooldown delta and forced deselect, then the totem bar.
+    // The capture, the world layer's cooldown delta and forced deselect, the pet bar's combo
+    // signal, then the totem bar.
     let owners = &census[&SessionEventKind::WrathSpellControl];
-    assert_eq!(owners.len(), 4, "{owners:?}");
+    assert_eq!(owners.len(), 5, "{owners:?}");
     for (owner, name) in owners.iter().zip([
         "wrath_spell_control_capture::receive",
         "native_control::on_modify_cooldown",
         "native_control::on_clear_target",
+        "ui_pet::net::on_combo_points",
         "ui_totems::on_totem_created",
     ]) {
         assert!(owner.contains(name), "{owners:?}");
