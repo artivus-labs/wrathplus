@@ -25,3 +25,7 @@ pub fn feed_chain_units() -> TypeId {
 pub fn feed_targeting_to_vm() -> TypeId {
     system_type(crate::ui_cast::spell_targeting::feed_targeting_to_vm)
 }
+
+/// Snapshot publication and the authoritative world-entry events.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WorldEntry;

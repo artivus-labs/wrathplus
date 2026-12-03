@@ -22,6 +22,7 @@ use crate::ui_script::gate;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod aura_readers;
+pub(crate) use aura_readers::WorldEntry;
 pub(crate) mod held;
 
 pub(crate) use crate::app_core::schedule::UnitFeed;
@@ -1119,10 +1120,6 @@ pub(crate) fn fire_transitions(
         script.fire_event("UNIT_FACTION", vec![tok()]);
     }
 }
-
-/// Snapshot publication and the authoritative world-entry events.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct WorldEntry;
 
 pub(crate) fn feed_units(
     script: Option<NonSendMut<UiScript>>,
