@@ -1160,17 +1160,27 @@ mod tests {
         // Names built at runtime, which a literal scan cannot see; each entry is a promise that
         // something fires it.
         const CONSTRUCTED: &[&str] = &[
-            // `ui_unit.rs` builds `UNIT_{}` and `UNIT_MAX{}` over `power_token`'s five resources.
+            // `ui_unit.rs` builds `UNIT_{}` and `UNIT_MAX{}` over its six power slots.
             "UNIT_MANA",
             "UNIT_RAGE",
             "UNIT_FOCUS",
             "UNIT_ENERGY",
             "UNIT_HAPPINESS",
+            "UNIT_RUNIC_POWER",
             "UNIT_MAXMANA",
             "UNIT_MAXRAGE",
             "UNIT_MAXFOCUS",
             "UNIT_MAXENERGY",
             "UNIT_MAXHAPPINESS",
+            "UNIT_MAXRUNIC_POWER",
+            // `wrath_channel_roster.rs` queues both from one array.
+            "CHANNEL_COUNT_UPDATE",
+            "CHANNEL_ROSTER_UPDATE",
+            // `ui_chat/native_message.rs` builds `CHAT_MSG_{}` from the chat type's arm.
+            "CHAT_MSG_RAID_BOSS_WHISPER",
+            // `wrath_kb.rs` queues each verb's failure from a (verb, event) table.
+            "KNOWLEDGE_BASE_SETUP_LOAD_FAILURE",
+            "KNOWLEDGE_BASE_ARTICLE_LOAD_FAILURE",
         ];
 
         // Registered by a chain file we load and fired by nothing here; each says why.

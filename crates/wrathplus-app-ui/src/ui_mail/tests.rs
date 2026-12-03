@@ -32,11 +32,11 @@ fn a_package_row_answers_its_icon_under_the_icon_folder() {
     );
 }
 
-/// The 1.12 result table at `0x4ad17c` (indexed at `0x4ad1a0`), asserted as build 12340's ids
-/// (`0xac8af0`) for the rows its arms push; the 12340 arms are untraced.
+/// 12340's result arms (`0x5717b0`, jump table `0x5719ac`) and the message id each pushes.
 #[test]
 fn the_mail_result_table_is_the_references_own() {
-    let id = |key: &str| {
+    let id = |key: Option<&str>| {
+        let key = key.expect("a line");
         wrathplus_ui::messages::by_key(key)
             .unwrap_or_else(|| panic!("{key} is not a catalog row"))
             .id
@@ -49,15 +49,23 @@ fn the_mail_result_table_is_the_references_own() {
         (mail_error::INTERNAL_ERROR, 0x17d),
         (mail_error::TRIAL_ACCOUNT, 0x1e8),
         (mail_error::TOO_MANY_ATTACHMENTS, 0x1f1),
+        (16, 0x17e),
+        (17, 0x231),
+        (18, 0x249),
+        (19, 0x24a),
+        (21, 0x24b),
     ] {
         assert_eq!(id(mail_refusal(code)), want, "mail error {code}");
     }
-    // `ja 0x4ad147` and the index table's `08` run: 7..13 and past 15 share the database error.
-    for code in [7, 8, 13, 16, 99, u32::MAX] {
+    // `ja 0x57193a` and the table's `0x57193a` run: 7..13 and past 21 share the database error.
+    for code in [7, 8, 13, 22, 99, u32::MAX] {
         assert_eq!(id(mail_refusal(code)), 0x17d, "mail error {code}");
     }
+    // 20 jumps straight to the event (`0x571947`); an equip error shows its own table's line.
+    assert_eq!(mail_refusal(20), None);
+    assert_eq!(mail_refusal(mail_error::EQUIP_ERROR), None);
     // A success shows on the yellow info line.
-    assert_eq!(id(MAIL_SENT_KEY), 0x17f);
+    assert_eq!(id(Some(MAIL_SENT_KEY)), 0x17f);
     assert_eq!(
         wrathplus_ui::messages::by_key(MAIL_SENT_KEY)
             .expect("row")
