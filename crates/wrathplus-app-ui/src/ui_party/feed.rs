@@ -54,6 +54,8 @@ pub(super) struct FedParty {
     saved_receipts: usize,
     native_ready_forwarded: usize,
     raid_targets: [u64; 8],
+    /// [`real_group`] as the last frame's lists left it.
+    real_group: (bool, bool),
 }
 
 /// Ordered packet edges survive multiple checks in a single frame. VM replacement
@@ -135,6 +137,22 @@ fn lfg_list_events(roster: Option<&wrathplus_protocol::wrath_group::Roster>) -> 
     .into_iter()
     .filter_map(|(event, on)| on.then_some(event))
     .collect()
+}
+
+/// The real party and raid a list leaves (`GetRealNumPartyMembers`/`GetRealNumRaidMembers` above 0):
+/// our subgroup's others, and a raid with members; a battleground's list moves neither (`0x6d8cf3`).
+fn real_group(
+    roster: Option<&wrathplus_protocol::wrath_group::Roster>,
+    held: (bool, bool),
+) -> (bool, bool) {
+    match roster {
+        None => (false, false),
+        Some(r) if r.group_type & 1 != 0 => held,
+        Some(r) => (
+            r.members.iter().any(|m| m.subgroup == r.subgroup),
+            r.group_type & 2 != 0 && !r.members.is_empty(),
+        ),
+    }
 }
 
 /// The `RAID_ROSTER_UPDATE`s the lists applied since the feed's last look owe: one each, as the
@@ -566,10 +584,18 @@ pub(super) fn feed_party(
     if owed != 0 {
         gate.audit("feed_party", "a group list");
     }
+    // `0x6d8d57`: a raid list queues `PARTY_CONVERTED_TO_RAID` ahead of its `PARTY_MEMBERS_CHANGED`
+    // when the real group before it was a party (`[0xbd1998]`) and no raid (`[0xbeb60c]`).
+    let real = real_group(group.wrath_roster.as_ref(), fed.real_group);
+    let mut converted = owed != 0 && real.1 && fed.real_group == (true, false);
+    fed.real_group = real;
     for _ in 0..owed {
         // Labelled: lists landing in one frame all read the latest roster's LFG state.
         for event in lfg_list_events(group.wrath_roster.as_ref()) {
             script.fire_event(event, vec![]);
+        }
+        if std::mem::take(&mut converted) {
+            script.fire_event("PARTY_CONVERTED_TO_RAID", vec![]);
         }
         script.fire_event("PARTY_MEMBERS_CHANGED", vec![]);
     }
