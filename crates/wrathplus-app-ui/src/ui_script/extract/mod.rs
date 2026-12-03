@@ -433,7 +433,7 @@ pub(super) fn tick_script(
     mut last_seam: Local<f32>,
     // The `scale_factor` measures were last answered under; 0 until the first frame.
     mut last_dpi: Local<f32>,
-    mut last_window_size: Local<Option<(f32, f32)>>,
+    mut last_window_size: Local<crate::app_core::vm_memo::VmMemo<Option<(f32, f32)>>>,
     ui_scale: Res<super::UiScaleCvar>,
     mut ui_cost: ResMut<super::UiFrameCost>,
     mut pass: ResMut<super::UiPassState>,
@@ -496,7 +496,7 @@ pub(super) fn tick_script(
         let _span = bevy::log::info_span!("ui_script: tick").entered();
         let resized = script.set_screen_size(w / s, if h > 0.0 { h / s } else { 768.0 });
         // A resize re-runs what the interface computed from the old screen size.
-        let window_resized = last_window_size.replace((w, h)) != Some((w, h));
+        let window_resized = last_window_size.get(&script).replace((w, h)) != Some((w, h));
         if resized || window_resized {
             super::manifest::on_screen_resized(&mut script);
         }
