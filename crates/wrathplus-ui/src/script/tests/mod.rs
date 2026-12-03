@@ -181,7 +181,9 @@ fn a_chosen_error_handler_hears_engine_caught_errors_and_none_leaves_the_host_ch
     s.run(
         "local f = CreateFrame('Frame') \
          f:RegisterEvent('ERROR_PROBE') \
-         f:SetScript('OnEvent', function() error('boom from a handler') end)",
+         f:SetScript('OnEvent', function() \
+           local marker, tbl, word = 42, setmetatable({a = 1}, {__tostring = error}), 'w' \
+           error('boom from a handler', f and 1) end)",
     )
     .unwrap();
 
@@ -198,7 +200,8 @@ fn a_chosen_error_handler_hears_engine_caught_errors_and_none_leaves_the_host_ch
     // A chosen handler gets the message, and the host channel still records it.
     s.run(
         "caught = {} seterrorhandler(function(msg) table.insert(caught, msg) \
-         Stack2, Stack3, Stack4 = debugstack(2), debugstack(3), debugstack(4) end)",
+         Stack2, Stack3, Stack4 = debugstack(2), debugstack(3), debugstack(4) \
+         Locals4 = debuglocals(4) end)",
     )
     .unwrap();
     s.fire_event("ERROR_PROBE", vec![]);
@@ -215,6 +218,17 @@ fn a_chosen_error_handler_hears_engine_caught_errors_and_none_leaves_the_host_ch
     assert!(
         s4.starts_with("[string \"(chunk)\"]:1: in function <[string \"(chunk)\"]:1>\n"),
         "{s4}"
+    );
+    // `debuglocals` (`0x819a60`) answers only in the handler: every local, then every upvalue, a
+    // string quoted, a table one level deep and never through its `__tostring`, an object by name
+    // (`0x819300`).
+    assert_eq!(
+        s.eval::<String>("return Locals4").unwrap(),
+        "marker = 42\ntbl = <table> {\n a = 1\n}\nword = \"w\"\nf = <unnamed> {\n 0 = <userdata>\n}\n"
+    );
+    assert_eq!(
+        s.eval::<i64>("return select('#', debuglocals(1))").unwrap(),
+        0
     );
     // A coroutine's error is its `resume`'s business; the handler hears nothing.
     s.run(

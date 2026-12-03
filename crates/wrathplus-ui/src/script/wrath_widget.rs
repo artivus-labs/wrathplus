@@ -48,12 +48,8 @@ fn wrath_debuglocals_is_bounded_and_does_not_expose_debug_library() {
     s.run(
         r#"
         assert(debug == nil)
-        local marker = 12345
-        local result = debuglocals()
-        assert(type(result) == 'string' and string.find(result, 'marker = 12345', 1, true))
-        assert(debuglocals(999999) == '')
-        local hostile = setmetatable({}, {__tostring=function() error('must not execute') end})
-        assert(type(debuglocals()) == 'string')
+        -- Outside the error handler's call it answers nothing at all (`0x819a6d`).
+        assert(select('#', debuglocals()) == 0 and select('#', debuglocals(999999)) == 0)
         assert(type(GetCurrentResolution()) == 'number')
         assert(type(RestoreVideoResolutionDefaults) == 'function')
         RestoreVideoResolutionDefaults()

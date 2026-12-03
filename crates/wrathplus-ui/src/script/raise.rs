@@ -91,6 +91,12 @@ pub(crate) fn call(
     }
 }
 
+/// Whether `debuglocals` may answer: inside the Lua handler's call (`0x819a6d`).
+pub(super) fn in_handler(lua: &Lua) -> bool {
+    lua.app_data_ref::<Raise>()
+        .is_some_and(|r| r.in_handler.get())
+}
+
 /// The stack levels, from the caller's own frame up, that the reference has: each
 /// [`protected_call`] C frame left out, as 12340's C callers of Lua leave none on the stack.
 pub(super) fn reference_levels(lua: &Lua) -> Vec<usize> {

@@ -58,11 +58,18 @@ fn message_shows_the_script_errors_dialog_carrying_its_text() {
 #[test]
 fn error_message_returns_its_argument_and_message_shows_the_dialog_itself() {
     wrathplus_formats::wow_data_or_skip!();
-    let s = basic_controls();
+    let mut s = basic_controls();
     assert_eq!(
         s.eval::<String>(r#"return _ERRORMESSAGE("boom")"#).unwrap(),
         "boom",
         "the ref returns `message` — a caller may chain on it"
+    );
+    // Called directly, not from `0x819730`, `debuglocals` answers nothing (`0x819a6d`), and the
+    // stock report's `format` refuses that nil (`Blizzard_DebugTools.lua:432`), as 12340's does.
+    let direct = s.take_errors();
+    assert!(
+        !direct.is_empty() && direct.iter().all(|e| e.contains("bad argument #6")),
+        "{direct:?}"
     );
 
     // 3.3.5's `message` fills `BasicScriptErrors` itself; only the handler `seterrorhandler`
@@ -99,8 +106,8 @@ fn error_message_is_the_installed_handler_and_the_host_channel_stays_sighted() {
             .unwrap(),
         "the reference's own default handler is installed"
     );
-    // An addon's pcall wrapper reports through `geterrorhandler()`.
-    s.run(r#"geterrorhandler()("reported")"#).unwrap();
+    // A raise reports through it, with its locals (a direct call has none: see above).
+    s.run(r#"RunScript('error("reported")')"#).unwrap();
     let report = |s: &UiScript| -> (bool, bool, String) {
         s.eval(
             r#"return IsAddOnLoaded("Blizzard_DebugTools") == 1, ScriptErrorsFrame:IsVisible() == 1,
@@ -131,6 +138,11 @@ fn error_message_is_the_installed_handler_and_the_host_channel_stays_sighted() {
         stack.starts_with("[C]: in function `error'\n[string \"(chunk)\"]:1: in function <"),
         "{stack}"
     );
+    // The same level's locals: `error`'s own C frame, its one stack slot unnamed (`0x819300`).
+    let locals = s
+        .eval::<String>("return ScriptErrorsFrame.locals[2]")
+        .unwrap();
+    assert_eq!(locals, "(*temporary) = \"fault\"\n");
     assert!(
         s.errors().iter().any(|e| e.contains("fault")),
         "engine-caught errors stay on the host channel: {:?}",
