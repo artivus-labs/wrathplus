@@ -18,8 +18,8 @@ use wrathplus_world::vis_chain::VisChainOnly;
 mod speed;
 mod transport_seed;
 use super::{
-    merge_store_fields, Guid, GuidIndex, NetCommands, NetEntity, NetHandlerApp, ObjectStore,
-    SelfGuid, SpeedChangeMessage, UnitSpeeds,
+    Guid, GuidIndex, NetCommands, NetEntity, NetHandlerApp, ObjectStore, SelfGuid,
+    SpeedChangeMessage, UnitSpeeds,
 };
 use speed::set_speed;
 
@@ -647,12 +647,7 @@ fn merge_fields(
     delta: ObjectFields,
 ) {
     if let Ok(mut s) = stores.get_mut(entity) {
-        super::always_fire_writes(&s.0, &delta, entity, guid, |w| {
-            edges.written.write(w);
-        });
-        merge_store_fields(&mut s.0, delta, entity, guid, |e| {
-            edges.changed.write(e);
-        });
+        edges.merge(&mut s.0, delta, entity, guid);
     } else {
         warn!(
             "net: values delta for {guid:#x} found no store on its entity — seeding from the delta"

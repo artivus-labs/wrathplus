@@ -29,26 +29,6 @@ pub struct PetBarMemory {
     /// The ten cooldown triples as last pushed, so a cooldown alone is pushed with no event: its
     /// events are [`fire_pet_cooldown_events`]'s.
     cooldowns: Vec<Option<(i64, u32, bool)>>,
-    usable: Option<UsableKey>,
-}
-
-/// `PET_BAR_UPDATE_USABLE`'s inputs: our pet's combo-point packets, counted; the player's
-/// `UNIT_FIELD_AURASTATE`; the selection and its aura state; the pet's guid.
-type UsableKey = (u32, Option<u32>, Option<u64>, Option<u32>, u64);
-
-/// `PET_BAR_UPDATE_USABLE`'s edges: an aura-state write on the player or the selection
-/// (`0x716810`, the field callback registered at `0x741dcd`), our pet's combo points
-/// (`0x5d36a0` → `0x5d34b0`), the pet going (`0x5d6aad`). A new selection or a first-seen
-/// descriptor is no write.
-fn usable_moved(last: Option<UsableKey>, now: UsableKey) -> bool {
-    let Some((combo, me, target, target_state, pet)) = last else {
-        return false;
-    };
-    let written = |a: Option<u32>, b: Option<u32>| a.zip(b).is_some_and(|(a, b)| a != b);
-    combo != now.0
-        || written(me, now.1)
-        || target == now.2 && written(target_state, now.3)
-        || pet != 0 && now.4 == 0
 }
 
 /// A command token's `(name, texture)` pair, both global names (`PetActionBarFrame.lua:98-104`):
@@ -204,10 +184,22 @@ pub fn feed_pet_bar(
     names: Res<NameCache>,
     mut memory: Local<crate::app_core::vm_memo::VmMemo<PetBarMemory>>,
     usable_inputs: (
-        Option<Res<crate::app_core::state::Selection>>,
+        Option<Res<crate::net::PetUsabilityWrites>>,
         Option<Res<super::PetComboSignals>>,
     ),
+    mut consumed: Local<(u32, u32, u32)>,
 ) {
+    let now = (
+        usable_inputs.0.as_ref().map_or(0, |n| n.0),
+        usable_inputs.1.as_ref().map_or(0, |n| n.0),
+        bar.removals,
+    );
+    let signals = now
+        .0
+        .wrapping_sub(consumed.0)
+        .wrapping_add(now.1.wrapping_sub(consumed.1))
+        .wrapping_add(now.2.wrapping_sub(consumed.2));
+    *consumed = now;
     let Some(mut script) = script else {
         return;
     };
@@ -341,17 +333,8 @@ pub fn feed_pet_bar(
         memory.pushed = Some(key);
         script.fire_event("PET_BAR_UPDATE", vec![]);
     }
-    let (selection, combo) = usable_inputs;
-    let target = selection.as_ref().and_then(|s| s.guid);
-    let aura_state = |store: Option<&ObjectStore>| store.map(|s| s.0.unit_aura_state());
-    let now = (
-        combo.map_or(0, |c| c.0),
-        aura_state(pet.player_store()),
-        target,
-        aura_state(target.and_then(|g| pet.store(g))),
-        bar.guid(),
-    );
-    if usable_moved(memory.usable.replace(now), now) {
+    // The model is published before synchronous handlers run; never reduce receipts to a bool.
+    for _ in 0..signals {
         script.fire_event("PET_BAR_UPDATE_USABLE", vec![]);
     }
 }
@@ -502,26 +485,6 @@ mod native_view_tests {
             };
             assert!(pet_may_cast(&marked, flag), "{flag:#x} with {bit:#x}");
         }
-    }
-
-    #[test]
-    fn usable_fires_on_an_aura_state_write_combo_points_or_the_pet_going() {
-        let base = (0, Some(1), Some(7), Some(2), 9);
-        for (now, fires) in [
-            (base, false),
-            ((1, Some(1), Some(7), Some(2), 9), true),
-            ((0, Some(3), Some(7), Some(2), 9), true),
-            ((0, Some(1), Some(7), Some(4), 9), true),
-            ((0, Some(1), Some(8), Some(4), 9), false),
-            ((0, None, Some(7), None, 9), false),
-            ((0, Some(1), Some(7), Some(2), 0), true),
-        ] {
-            assert_eq!(usable_moved(Some(base), now), fires, "{now:?}");
-        }
-        assert!(
-            !usable_moved(None, base),
-            "a new VM's first frame is no write"
-        );
     }
 
     #[test]
