@@ -57,14 +57,23 @@ test("write_file and edit_file are versioned around the call: the client's copy 
   c.files.set("autoexec", "-- newer");
   await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__edit_file", { file_path: "autoexec.lua", old: "new", new: "newer" }), "t", opts);
   await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__write_file", { path: "fresh/one.lua", content: "x" }), "t", opts);
+  // Deleting a module snapshots its baseline first (if unseen) and logs the deletion so rollback can restore it.
+  c.files.set("old.mod", "-- obsolete");
+  await hooks.pre(hookInput("PreToolUse", "mcp__wrathplus__delete_file", { path: "old/mod.lua" }), "t", opts);
+  c.files.delete("old.mod");
+  await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__delete_file", { path: "old/mod.lua" }), "t", opts);
   // Other tools are not versioned.
   await hooks.post(hookInput("PostToolUse", "mcp__wrathplus__run_snippet", { code: "return 1" }), "t", opts);
   expect(v.changelog().map((c) => `${c.module} v${c.version} ${c.kind}`)).toEqual([
     "autoexec v1 baseline",
     "autoexec v2 save",
     "autoexec v3 save",
+    "old.mod v1 baseline",
+    "old.mod v1 delete",
   ]);
   expect(v.source("autoexec", 1)).toBe("-- the old autoexec");
+  expect(v.source("old.mod", 1)).toBe("-- obsolete");
+  expect(v.describe("old.mod")).toContain("old.mod v1 (deleted)");
   rmSync(home, { recursive: true });
 });
 

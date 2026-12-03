@@ -23,13 +23,19 @@ import { FILE_WRITE_TOOLS, harnessServer, MODULE_TOOLS, versionHooks, type Modul
 /** The MCP tools the planner may use, all from the wrathplus server; nothing else. */
 export const TOOLS = [
   "run_snippet",
+  "state_summary",
   "take_screenshot",
+  "world_point",
   "read_events",
   "client_status",
+  "search_lua",
+  "read_lua_doc",
+  "character_scorecard",
   "list_files",
   "read_file",
   "write_file",
   "edit_file",
+  "delete_file",
 ].map((name) => `mcp__wrathplus__${name}`);
 
 /** A queue of user messages the SDK reads as its streaming prompt. */
