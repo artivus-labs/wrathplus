@@ -22,6 +22,17 @@ pub enum WrathUnitPopupRequest {
     SetDungeonDifficulty { difficulty: u32 },
     /// `SetRaidDifficulty(difficulty)` (`0x5261a0`, MSG `0x4EB` with the 0-based difficulty).
     SetRaidDifficulty { difficulty: u32 },
+    /// `ChangePlayerDifficulty(difficulty)` (`0x52e420`, CMSG `0x1FD` with 0 or 1).
+    ChangePlayerDifficulty { difficulty: u32 },
+    /// `SilenceMember` / `UnSilenceMember` (`0x52d9c0`, `0x52daf0`): the member's guid and
+    /// whether the map is a battleground or arena (`0x572f50`).
+    SilenceMember {
+        guid: u64,
+        silence: bool,
+        battleground: bool,
+    },
+    /// `SetAllowLowLevelRaid([flag])` (`0x51d600`): CMSG `0x508`, then `0x509`, each the flag.
+    AllowLowLevelRaid { allow: bool },
     /// `SetOptOutOfLoot(flag)` (`0x52cf00` → `0x52cb40`).
     SetOptOutOfLoot { on: bool },
     /// `GrantLevel(unit)` (`0x523160`, CMSG `0x40D` with the packed GUID).
@@ -85,7 +96,7 @@ impl super::UiScript {
     }
 }
 
-fn push(lua: &Lua, r: WrathUnitPopupRequest) {
+pub(in crate::script) fn push(lua: &Lua, r: WrathUnitPopupRequest) {
     lua.app_data_mut::<Model>()
         .expect("model app_data")
         .wrath_unit_popup
@@ -180,6 +191,43 @@ fn leader_gate(lua: &Lua) -> bool {
     !refused
 }
 
+/// `0x52cbc0`, the gate `CanChangePlayerDifficulty` (`0x52d000`) and its verb share.
+fn may_change_difficulty(m: &Model) -> bool {
+    let raid_map = m
+        .wrath_state
+        .instance
+        .as_ref()
+        .is_some_and(|i| i.instance_type == 2 && i.is_dynamic);
+    let leader = m.party.leader_guid;
+    raid_map && !m.party.raid.is_empty() && leader != 0 && leader == player_guid(m)
+}
+
+/// Seconds until the difficulty lock (`[0xbd1984]`, a `time()` stamp) lapses, `None` when it
+/// lies in the past.
+fn difficulty_lock_left(m: &Model) -> Option<i64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |d| d.as_secs() as i64);
+    let until = m.wrath_unit_popup.state.difficulty_locked_until?;
+    (now < until).then(|| until - now)
+}
+
+/// `0x61a9e0(.., ms, "INT_SPELL_DURATION", .., round up)`: the largest unit the time reaches,
+/// ceiled, where a ceiled 24 hours reads 1 day and 60 minutes 1 hour (`0x61aaad`, `0x61ab14`);
+/// seconds truncate.
+fn cooldown_text(lua: &Lua, ms: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("DAYS", 86_400_000), ("HOURS", 3_600_000), ("MIN", 60_000)];
+    let (unit, n) = match UNITS.iter().position(|&(_, d)| ms >= d) {
+        Some(i) => match ms.div_ceil(UNITS[i].1) {
+            n if i > 0 && n * UNITS[i].1 == UNITS[i - 1].1 => (UNITS[i - 1].0, 1),
+            n => (UNITS[i].0, n),
+        },
+        None => ("SEC", ms / 1000),
+    };
+    let key = format!("INT_SPELL_DURATION_{unit}");
+    let template = crate::strings::global(lua, &key).unwrap_or(key);
+    template.replacen("%d", &n.to_string(), 1)
+}
+
 /// The `difficulty` argument as native's 0-based index, `None` past `max`.
 fn difficulty(lua: &Lua, args: &MultiValue, usage: &str, max: u32) -> mlua::Result<Option<u32>> {
     let Some(n) = number(lua, &arg(args, 0)) else {
@@ -201,25 +249,35 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // the leader guid is inferred from SetDungeonDifficulty's `ERR_NOT_LEADER` gate on it.
     set(lua, "CanChangePlayerDifficulty", |lua, _| {
         let m = lua.app_data_ref::<Model>().expect("model app_data");
-        let raid_map = m
-            .wrath_state
-            .instance
-            .as_ref()
-            .is_some_and(|i| i.instance_type == 2 && i.is_dynamic);
-        let leader = m.party.leader_guid;
-        let may = raid_map && !m.party.raid.is_empty() && leader != 0 && leader == player_guid(&m);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let locked = m
-            .wrath_unit_popup
-            .state
-            .difficulty_locked_until
-            .is_some_and(|t| now < t);
         Ok(MultiValue::from_vec(vec![
-            Value::Boolean(may),
-            Value::Boolean(!locked),
+            Value::Boolean(may_change_difficulty(&m)),
+            Value::Boolean(difficulty_lock_left(&m).is_none()),
         ]))
+    })?;
+    // ChangePlayerDifficulty(difficulty) (`0x52e420`): `lua_isnumber` else 12340's usage line,
+    // which names SetPlayerDifficulty (`0xa08074`); nothing unless `0x52cbc0` passes and the
+    // truncated number, with no `- 1`, is 0 or 1; then `0x52d8d0`: while the lock lies ahead the
+    // cooldown error with the time left (`0x52d941`), else the send.
+    set(lua, "ChangePlayerDifficulty", |lua, args| {
+        let usage = r#"Usage: SetPlayerDifficulty("difficulty")"#;
+        let n = number(lua, &arg(&args, 0)).ok_or_else(|| mlua::Error::runtime(usage))?;
+        let difficulty = super::binding_abi::ftol(n) as u32;
+        let (may, left) = {
+            let m = lua.app_data_ref::<Model>().expect("model app_data");
+            (may_change_difficulty(&m), difficulty_lock_left(&m))
+        };
+        if !may || difficulty > 1 {
+            return none();
+        }
+        let Some(left) = left else {
+            push(lua, R::ChangePlayerDifficulty { difficulty });
+            return none();
+        };
+        let text = cooldown_text(lua, (left as u64).saturating_mul(1000));
+        let mut m = lua.app_data_mut::<Model>().expect("model app_data");
+        m.ui_errors_s
+            .push(("ERR_DIFFICULTY_CHANGE_COOLDOWN_S", text));
+        none()
     })?;
     set(lua, "SetDungeonDifficulty", |lua, args| {
         let Some(d) = difficulty(lua, &args, "Usage: SetDungeonDifficulty(difficulty)", 1)? else {
@@ -572,6 +630,14 @@ mod tests {
         assert!(s
             .eval::<bool>("return (CanChangePlayerDifficulty())")
             .unwrap());
+        // `0x52e420`: truncated with no `- 1`, and only 0 or 1 is sent.
+        s.run("ChangePlayerDifficulty(1.9) ChangePlayerDifficulty(2) ChangePlayerDifficulty(-1)")
+            .unwrap();
+        let err = s.run("ChangePlayerDifficulty()").unwrap_err().to_string();
+        assert!(
+            err.contains(r#"SetPlayerDifficulty("difficulty")"#),
+            "{err}"
+        );
         s.set_party(party(2));
         assert!(!s
             .eval::<bool>("return (CanChangePlayerDifficulty())")
@@ -593,6 +659,7 @@ mod tests {
                 R::SetDungeonDifficulty { difficulty: 1 },
                 R::SetRaidDifficulty { difficulty: 1 },
                 R::SetRaidDifficulty { difficulty: 3 },
+                R::ChangePlayerDifficulty { difficulty: 1 },
                 // `lua_toboolean` (`0x52cf0a`): 0 is true.
                 R::SetOptOutOfLoot { on: true },
             ]
@@ -618,6 +685,24 @@ mod tests {
         assert!(s
             .eval::<bool>("local a,b=CanChangePlayerDifficulty(); return a==false and b==false")
             .unwrap());
+        s.run("ChangePlayerDifficulty(0)").unwrap();
+        assert!(
+            s.take_wrath_unit_popup_requests().is_empty(),
+            "not the leader"
+        );
+        // The leader while locked: the cooldown error and no send; 3590 s ceils to 60 minutes,
+        // which reads 1 hour (`0x61ab14`).
+        s.set_party(party(1));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        s.set_wrath_unit_popup_state(WrathUnitPopupState {
+            difficulty_locked_until: Some(now.unwrap().as_secs() as i64 + 3590),
+            ..Default::default()
+        });
+        s.run("INT_SPELL_DURATION_HOURS = '%d hour' ChangePlayerDifficulty(0)")
+            .unwrap();
+        assert!(s.take_wrath_unit_popup_requests().is_empty());
+        let cooldown = ("ERR_DIFFICULTY_CHANGE_COOLDOWN_S", "1 hour".to_string());
+        assert_eq!(s.take_ui_errors_s(), [cooldown]);
     }
 
     #[test]

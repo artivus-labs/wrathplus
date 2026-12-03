@@ -51,6 +51,15 @@ impl super::UiScript {
         self.saved_variables_bytes_for(&self.saved_variable_names())
     }
 
+    /// [`UiScript::saved_variables_bytes`] over `RegisterForSavePerCharacter`'s names.
+    pub fn saved_variables_per_character_bytes(&self) -> Vec<u8> {
+        let names = self
+            .lua()
+            .app_data_ref::<PerCharacter>()
+            .map(|p| p.0.clone());
+        self.saved_variables_bytes_for(&names.unwrap_or_default())
+    }
+
     /// [`UiScript::saved_variables_bytes`] over an explicit name list, an addon's own
     /// `## SavedVariables` set.
     pub fn saved_variables_bytes_for(&self, names: &[String]) -> Vec<u8> {
@@ -195,8 +204,13 @@ fn table(t: &Table, depth: usize, seen: &mut HashSet<*const c_void>) -> Option<V
     Some(out)
 }
 
-/// Register `RegisterForSave`, with no taint gate: the reference refuses it outside Blizzard code
-/// (`0x4884e0`), and WrathPlus has no taint model.
+/// The names `RegisterForSavePerCharacter` declared, in order (`0x52aed0(name, 1)`, the record
+/// list at `0xbd0a78 + 0x28`).
+#[derive(Default)]
+struct PerCharacter(Vec<String>);
+
+/// Register `RegisterForSave` and `RegisterForSavePerCharacter`, with no taint gate: the reference
+/// refuses them outside Blizzard code (`0x4884e0`, `0x52b4e3`), and WrathPlus has no taint model.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "RegisterForSave",
@@ -204,6 +218,23 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let mut model = lua.app_data_mut::<Model>().expect("model app_data");
             if !model.saved_names.contains(&name) {
                 model.saved_names.push(name);
+            }
+            Ok(())
+        })?,
+    )?;
+    // RegisterForSavePerCharacter("variable") (`0x52b4e0`): `lua_isstring` else the usage line,
+    // then the name once (`0x617c50`). Labelled: no per-character file is read or written; the
+    // list waits for a writer, as `RegisterForSave`'s does.
+    lua.set_app_data(PerCharacter::default());
+    lua.globals().set(
+        "RegisterForSavePerCharacter",
+        lua.create_function(|lua, name: Value| {
+            let usage = r#"Usage: RegisterForSavePerCharacter("variable")"#;
+            let name = super::binding_abi::string_arg(lua, name, usage)?;
+            if let Some(mut names) = lua.app_data_mut::<PerCharacter>() {
+                if !names.0.contains(&name) {
+                    names.0.push(name);
+                }
             }
             Ok(())
         })?,
@@ -301,6 +332,13 @@ mod tests {
             "got:\n{text}"
         );
         assert!(s.take_warnings().is_empty(), "nothing was unserializable");
+        // `0x52b4e0`: the per-character twin keeps its own list, once per name.
+        s.run("RegisterForSavePerCharacter('OPACITY') RegisterForSavePerCharacter('OPACITY')")
+            .unwrap();
+        assert_eq!(s.saved_variables_per_character_bytes(), b"OPACITY = 0.5\n");
+        let err = s.run("RegisterForSavePerCharacter()").unwrap_err();
+        let usage = r#"Usage: RegisterForSavePerCharacter("variable")"#;
+        assert!(err.to_string().contains(usage), "{err}");
 
         let fresh = UiScript::new().unwrap();
         fresh.run(&text).unwrap();

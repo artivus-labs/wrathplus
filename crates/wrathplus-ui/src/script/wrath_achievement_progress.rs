@@ -83,6 +83,9 @@ pub(super) struct State {
     /// Oldest first (`[0xacfde8]`).
     pub(super) tracked: Vec<u32>,
     requests: Vec<WrathAchievementRequest>,
+    /// The most recently updated statistic criteria, mine (`[0xacfdac]`) and the compared
+    /// player's (`[0xacfdd0]`), newest first, at most six held ([`note_statistic`]).
+    latest: [Vec<u32>; 2],
 }
 
 impl UiScript {
@@ -98,6 +101,9 @@ impl UiScript {
     /// criterion's `TRACKED_ACHIEVEMENT_UPDATE`, then `CRITERIA_UPDATE` and
     /// `RECEIVED_ACHIEVEMENT_LIST` (`0x5b3471`, `0x5b347d`). `criteria` is `(id, elapsed)`.
     pub fn wrath_achievement_list_arrived(&mut self, criteria: &[(u32, u32)]) {
+        for &(id, _) in criteria {
+            note_statistic(&self.lua, id, false);
+        }
         for &(id, elapsed) in criteria {
             super::wrath_achievement_tracked::criteria_progress(&self.lua, id, elapsed, false);
         }
@@ -108,6 +114,7 @@ impl UiScript {
     /// `SMSG_CRITERIA_UPDATE` (`0x5b3160`): `CRITERIA_UPDATE` for every packet, then the tracked
     /// update its criterion calls for.
     pub fn wrath_criteria_updated(&mut self, criteria: u32, elapsed: u32) {
+        note_statistic(&self.lua, criteria, false);
         self.queue_event("CRITERIA_UPDATE", Vec::new());
         super::wrath_achievement_tracked::criteria_progress(&self.lua, criteria, elapsed, true);
     }
@@ -138,10 +145,17 @@ impl UiScript {
         guid: u64,
         progress: WrathAchievementProgress,
     ) {
-        if let Some(mut state) = self.lua.app_data_mut::<State>() {
-            if state.compared.as_ref().is_some_and(|(g, _)| *g == guid) {
+        let kept = match self.lua.app_data_mut::<State>() {
+            Some(mut state) if state.compared.as_ref().is_some_and(|(g, _)| *g == guid) => {
+                let ids: Vec<u32> = progress.criteria.keys().copied().collect();
                 state.compared = Some((guid, Some(progress)));
+                ids
             }
+            _ => Vec::new(),
+        };
+        // Labelled: the response's own order is not carried, so its criteria go in id order.
+        for id in kept {
+            note_statistic(&self.lua, id, true);
         }
         self.queue_event("INSPECT_ACHIEVEMENT_READY", Vec::new());
     }
@@ -209,6 +223,45 @@ pub(super) fn date(packed: u32) -> (i64, i64, i64) {
         i64::from((packed >> 14) & 0x3f) + 1,
         i64::from((packed >> 24) & 0x1f),
     )
+}
+
+/// `0x5b2520` (mine, `0x5b26d1`) and `0x5b2cb0` (theirs, `0x5b2e00`) for a criterion of an
+/// achievement under Statistics (`0x5b0de0`: its category chain reaches category 1): it goes to
+/// the head, then the first of the next five naming the same criterion, or for mine the same
+/// achievement, leaves; with none, a seventh is dropped (`0x5b2856`). Labelled: an update with
+/// flags bit 0, which 12340 deletes instead (`0x5b2632`), is listed too.
+fn note_statistic(lua: &Lua, criteria: u32, theirs: bool) {
+    let Some(model) = lua.app_data_ref::<super::Model>() else {
+        return;
+    };
+    let Some(meta) = model.wrath_achievements.as_ref() else {
+        return;
+    };
+    let owner = |c: u32| meta.criteria.get(&c).map(|r| r.achievement_id);
+    let category = |id: i32| meta.categories.iter().find(|c| c.id as i32 == id);
+    let first = owner(criteria)
+        .and_then(|a| meta.achievements.get(&a))
+        .and_then(|a| category(a.category_id as i32));
+    // Bounded by the table, against a parent cycle.
+    let chain = std::iter::successors(first, |c| category(c.parent_id));
+    if !chain
+        .take(meta.categories.len())
+        .any(|c| c.id == STATISTICS_ROOT)
+    {
+        return;
+    }
+    let Some(mut state) = lua.app_data_mut::<State>() else {
+        return;
+    };
+    let list = &mut state.latest[usize::from(theirs)];
+    list.insert(0, criteria);
+    let same = |&c: &u32| c == criteria || !theirs && owner(c) == owner(criteria);
+    match list[1..].iter().take(5).position(same) {
+        Some(i) => {
+            list.remove(i + 1);
+        }
+        None => list.truncate(6),
+    }
 }
 
 fn with<R>(lua: &Lua, f: impl FnOnce(&WrathAchievementMetadata, &State) -> R) -> Option<R> {
@@ -679,6 +732,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new());
             };
             if let Some(mut state) = lua.app_data_mut::<State>() {
+                // Recent comparison criteria belong to this GUID, not the previous inspect.
+                if state.compared.as_ref().is_none_or(|(old, _)| *old != guid) {
+                    state.latest[1].clear();
+                }
                 state.compared = Some((guid, None));
                 state
                     .requests
@@ -692,10 +749,31 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             if let Some(mut state) = lua.app_data_mut::<State>() {
                 state.compared = None;
+                // `0x5b4760` → `0x5b2fb0` frees their recent statistics too.
+                state.latest[1].clear();
             }
             Ok(())
         })?,
     )?;
+    // GetLatestUpdatedStats() / GetLatestUpdatedComparisonStats() (`0x5b1c90`, `0x5b1d60`): the
+    // list's first five criteria ids, one number each, no arguments read.
+    for (global, theirs) in [
+        ("GetLatestUpdatedStats", false),
+        ("GetLatestUpdatedComparisonStats", true),
+    ] {
+        g.set(
+            global,
+            lua.create_function(move |lua, ()| {
+                let state = lua.app_data_ref::<State>();
+                let ids = state
+                    .iter()
+                    .flat_map(|s| s.latest[usize::from(theirs)].iter());
+                Ok(MultiValue::from_vec(
+                    ids.take(5).map(|&id| Value::Integer(id.into())).collect(),
+                ))
+            })?,
+        )?;
+    }
     super::wrath_achievement_tracked::install(lua)
 }
 

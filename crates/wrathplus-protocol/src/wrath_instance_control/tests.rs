@@ -167,6 +167,10 @@ fn command_bodies_are_direction_specific_and_do_not_invent_authority() {
             },
             (0x292, vec![1, 2, 3, 4, 255, 255, 255, 255, 253]),
         ),
+        (
+            Command::ChangePlayerDifficulty { difficulty: 1 },
+            (0x1fd, vec![1, 0, 0, 0]),
+        ),
     ] {
         assert_eq!(encode(&command), expected);
     }

@@ -214,6 +214,23 @@ fn apply(
                 items,
             })
         }
+        // `0x5ade50`: the set keeps its guid, index and icon, and takes the new name and the worn
+        // items, as one save.
+        EquipmentSetRequest::Rename { old, new, ignored } => {
+            if by_name(sets, &new).is_some() {
+                return None;
+            }
+            let set = sets.sets.get_mut(&by_name(sets, &old)?)?;
+            set.name = new;
+            set.items = std::array::from_fn(|i| if ignored[i] { IGNORED } else { worn[i] });
+            Some(Command::EquipmentSetSave {
+                set_guid: set.set_guid,
+                index: set.index,
+                name: set.name.clone(),
+                icon: set.icon.clone(),
+                items: set.items,
+            })
+        }
         EquipmentSetRequest::Delete { name } => {
             let set = sets.sets.remove(&by_name(sets, &name)?)?;
             // A set the server has not numbered yet is deleted when its GUID arrives.

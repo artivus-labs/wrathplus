@@ -336,6 +336,37 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             })?,
         )?;
     }
+    // TargetDirectionEnemy / TargetDirectionFriend(facing [, width]) (`0x525c30`, `0x525cd0`):
+    // `lua_isnumber(1)` else the usage line, then `0x5252d0(facing, width, mode 1 or 3)`, which
+    // does nothing while a remembered candidate (`[0xbd07d8]`) stands, else picks the unit
+    // nearest the facing's ray through the camera's projection (callback `0x518f40`) and
+    // remembers it; TargetDirectionFinished (`0x515560`) forgets it. Labelled: the scan needs the
+    // camera and unit projection the VM lacks and is not built, so nothing is picked or
+    // remembered, and Finished has nothing to forget.
+    for (name, usage) in [
+        (
+            "TargetDirectionEnemy",
+            "Usage: TargetDirectionEnemy(facing)",
+        ),
+        (
+            "TargetDirectionFriend",
+            "Usage: TargetDirectionFriend(facing)",
+        ),
+    ] {
+        g.set(
+            name,
+            lua.create_function(move |lua, facing: Value| {
+                let facing = lua.coerce_number(facing)?;
+                facing
+                    .map(|_| ())
+                    .ok_or_else(|| mlua::Error::runtime(usage))
+            })?,
+        )?;
+    }
+    g.set(
+        "TargetDirectionFinished",
+        lua.create_function(|_, _: MultiValue| Ok(()))?,
+    )?;
     // `TargetLastTarget()` (`0x489b00`) and `AttackTarget()` (`0x489b50`) read no argument.
     g.set(
         "TargetLastTarget",
@@ -578,5 +609,13 @@ mod tests {
                 ScriptCall::ClearTarget,
             ]
         );
+        // `0x525c30`/`0x525cd0`: a number or the usage line; the unbuilt scan queues nothing.
+        for verb in ["TargetDirectionEnemy", "TargetDirectionFriend"] {
+            let err = s.run(&format!("{verb}('x')")).unwrap_err().to_string();
+            assert!(err.contains(&format!("Usage: {verb}(facing)")), "{err}");
+            s.run(&format!("{verb}('1.5', 0.4) TargetDirectionFinished()"))
+                .unwrap();
+        }
+        assert!(s.take_script_calls().is_empty() && s.take_binding_input().is_empty());
     }
 }

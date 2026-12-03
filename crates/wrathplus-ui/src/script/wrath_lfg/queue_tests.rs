@@ -172,6 +172,7 @@ fn getters_read_the_snapshot_in_native_shapes() {
         "select(6, GetLFGInfoServer())=='hi' and select(7, GetLFGInfoServer())==2",
         "GetLFGQueuedList()[7]==true and GetLFGQueuedList(nil)[9]==true",
         "IsListedInLFR()==true",
+        "select('#', GetLastQueueStatusIndex())==1 and GetLastQueueStatusIndex()==nil",
         "select('#', GetLFGTypes())==7 and select(7, GetLFGTypes())=='LFG_TYPE_RANDOM_DUNGEON'",
         "select(1, GetLFGRoleUpdate())==true and select(2, GetLFGRoleUpdate())==1 and select(3, GetLFGRoleUpdate())==2",
         "select(1, GetLFGRoleUpdateSlot(1))==1 and select(2, GetLFGRoleUpdateSlot(1))==7",
@@ -195,6 +196,17 @@ fn getters_read_the_snapshot_in_native_shapes() {
     ] {
         assert!(s.eval::<bool>(&format!("return {check}")).unwrap(), "{check}");
     }
+    // `0x559c40`: the first entry equal to the never-written `[0xbeaa0c]`, so a zero one.
+    let mut zero = snapshot();
+    let entries = &mut zero.player.as_mut().unwrap().dungeons;
+    entries.push(0);
+    let at = entries.len() as i64;
+    s.set_wrath_lfg_queue(Arc::new(zero));
+    assert_eq!(
+        s.eval::<i64>("return GetLastQueueStatusIndex()").unwrap(),
+        at
+    );
+    s.set_wrath_lfg_queue(Arc::new(snapshot()));
     // `0x554820`: the name-cache record's class wins over the unit's; a record with no class row
     // answers "".
     for (class, want) in [(Some(("Invented", "INVENTED")), "Invented"), (None, "")] {

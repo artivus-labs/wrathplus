@@ -4,8 +4,8 @@
 
 use mlua::{Lua, MultiValue, Value};
 
-use crate::script::binding_abi::{bool_or_default, flag};
-use crate::script::{Model, PartyRequest};
+use crate::script::binding_abi::{self, bool_or_default, flag};
+use crate::script::{Model, PartyRequest, WrathUnitPopupRequest};
 
 /// The local player leads: `[0xbd1968]` is non-zero and equals our guid (`0x52cce3`), no raid
 /// flag read.
@@ -224,6 +224,60 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             })?,
         )?;
     }
+    // SilenceMember(name) / UnSilenceMember(name) (`0x52d9c0`, `0x52daf0`): grouped and a string,
+    // else nothing; the member through `0x520190` (filter 6 in a raid, else 5, not exact), a miss
+    // ERR_TARGET_NOT_IN_GROUP_S (`0x51`); then in a raid our row must be an officer's or the
+    // leader's (`0x572740`), in a party ours the leader guid (`0x52daba`), for the send.
+    for (verb, silence) in [("SilenceMember", true), ("UnSilenceMember", false)] {
+        g.set(
+            verb,
+            lua.create_function(move |lua, args: MultiValue| {
+                let name = args
+                    .front()
+                    .and_then(|v| binding_abi::optional_string(lua, v));
+                let mut m = lua.app_data_mut::<Model>().expect("model");
+                let Some(name) = name.filter(|_| grouped(&m)) else {
+                    return Ok(());
+                };
+                let raid = !m.party.raid.is_empty();
+                let resolve = super::wrath_party_assignment::resolve_member;
+                let Some(guid) = resolve(&m, &name, raid, false) else {
+                    m.ui_errors_s.push(("ERR_TARGET_NOT_IN_GROUP_S", name));
+                    return Ok(());
+                };
+                let me = m.local_guid();
+                let in_raid = m.party.raid.iter().any(|r| r.guid == me);
+                if !(officer(&m) || leads(&m) && (!raid || in_raid)) {
+                    return Ok(());
+                }
+                // `0x572f50`: the current map's `InstanceType` is 3 or 4.
+                let instance = m.wrath_state.instance.as_ref();
+                let battleground = instance.is_some_and(|i| matches!(i.instance_type, 3 | 4));
+                drop(m);
+                let request = WrathUnitPopupRequest::SilenceMember {
+                    guid,
+                    silence,
+                    battleground,
+                };
+                super::super::wrath_unit_popup::push(lua, request);
+                Ok(())
+            })?,
+        )?;
+    }
+    // SetAllowLowLevelRaid([flag]) (`0x51d600`): with the player object, the flag by `0x815500`
+    // with default true, sent twice (`0x508`, `0x509`); no gate, no local state.
+    g.set(
+        "SetAllowLowLevelRaid",
+        lua.create_function(|lua, args: MultiValue| {
+            let has_player = lua.app_data_ref::<Model>().expect("model").local_guid() != 0;
+            if has_player {
+                let allow = bool_or_default(args.front(), true);
+                let request = WrathUnitPopupRequest::AllowLowLevelRaid { allow };
+                super::super::wrath_unit_popup::push(lua, request);
+            }
+            Ok(())
+        })?,
+    )?;
     // SetRaidRosterSelection(index) (`0x572bc0`): truncated; the guid of raid row `index`, or 0
     // past the roster (`0x572c3e`). GetRaidRosterSelection (`0x572c50`): that guid's row now, or 0.
     g.set(
