@@ -101,6 +101,28 @@ fn saves_deletes_and_uses_update_the_local_copy_and_name_the_packet() {
     };
     assert_eq!((set_guid, index), (10, 0));
     assert_eq!(sets.sets.len(), 2);
+    // A rename re-saves the set under its GUID, index and icon with the worn items (`0x5ade50`);
+    // a name another set holds sends nothing.
+    let rename = |old: &str, new: &str| EquipmentSetRequest::Rename {
+        old: old.into(),
+        new: new.into(),
+        ignored,
+    };
+    assert_eq!(
+        apply(&mut sets, rename("Heal", "PvP"), &worn, &carried),
+        None
+    );
+    assert_eq!(
+        apply(&mut sets, rename("Heal", "Mend"), &worn, &carried),
+        Some(Command::EquipmentSetSave {
+            set_guid: 10,
+            index: 0,
+            name: "Mend".into(),
+            icon: "INV_Misc_QuestionMark".into(),
+            items: std::array::from_fn(|i| if i == 4 { IGNORED } else { worn[i] }),
+        })
+    );
+    assert_eq!(sets.sets[&0].name, "Mend");
 
     // A use names each slot's item and where it is now.
     sets.sets.insert(0, set(0, 10, "Heal"));

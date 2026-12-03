@@ -1258,6 +1258,26 @@ mod tests {
         s.model_mut().player_req.level = 9;
         s.run("ConvertToRaid()").unwrap();
         assert!(s.take_party_requests().is_empty());
+        // `0x52d9c0`: the leader names a member by prefix; a miss is `0x51`, a non-string nothing.
+        // SetAllowLowLevelRaid's flag defaults to true (`0x51d634`).
+        s.run("SilenceMember('bo') UnSilenceMember('Zed') SilenceMember({}) SetAllowLowLevelRaid() SetAllowLowLevelRaid(0)").unwrap();
+        use crate::script::WrathUnitPopupRequest as R;
+        let silence = R::SilenceMember {
+            guid: 0xB0B,
+            silence: true,
+            battleground: false,
+        };
+        let allow = |allow| R::AllowLowLevelRaid { allow };
+        let sent = [silence, allow(true), allow(false)];
+        assert_eq!(s.take_wrath_unit_popup_requests(), sent);
+        let missed = ("ERR_TARGET_NOT_IN_GROUP_S", "Zed".to_string());
+        assert_eq!(s.take_ui_errors_s(), [missed]);
+        s.set_party(two_member_party());
+        s.run("SilenceMember('Bob')").unwrap();
+        assert!(
+            s.take_wrath_unit_popup_requests().is_empty(),
+            "not the leader"
+        );
     }
 
     /// `0x572bc0` keeps the row's guid and clears on a row the roster lacks (`0x572c3e`);

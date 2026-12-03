@@ -44,6 +44,13 @@ pub enum EquipmentSetRequest {
     Use {
         name: String,
     },
+    /// `RenameEquipmentSet(old, new)`: rename, then re-save the worn items under it (`0x5ade50`),
+    /// minus the slots ignored for save.
+    Rename {
+        old: String,
+        new: String,
+        ignored: [bool; EQUIPMENT_SET_SLOTS],
+    },
 }
 
 #[derive(Default)]
@@ -128,6 +135,15 @@ fn icon_name(lua: &Lua, index: i64) -> mlua::Result<String> {
     };
     let path = path.unwrap_or_else(|| texture("INV_Misc_QuestionMark"));
     Ok(path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string())
+}
+
+/// A set name through `0x7e1830(name, buf, 0x20, 0x80, 1)`: pipes dropped (`0x7e17f0`), and
+/// refused for invalid UTF-8 (`0x7e0ec0`), a CR, LF or `\n` (`0x7e1640`) or a 32nd code point
+/// (`0x7e189d`-`0x7e18b0`).
+fn set_name(raw: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(raw).ok()?.replace('|', "");
+    let broken = name.contains(['\r', '\n']) || name.contains("\\n");
+    (!broken && name.chars().count() < 32).then_some(name)
 }
 
 fn queue(lua: &Lua, request: EquipmentSetRequest) {
@@ -288,6 +304,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     ignored,
                 },
             );
+            Ok(())
+        })?,
+    )?;
+    // RenameEquipmentSet("oldName", "newName") (`0x5af910`): both `lua_isstring`, the new name
+    // valid (`0x5af968`), then `0x5af400`: nothing unless the old set exists and no set holds the
+    // new name. Labelled: the rename lands on the host's next feed with one
+    // EQUIPMENT_SETS_CHANGED, where 12340 renames at once and fires it twice (`0x5adfe7`,
+    // `0x5af44b`).
+    globals.set(
+        "RenameEquipmentSet",
+        lua.create_function(|lua, (old, new): (Value, Value)| {
+            let usage = r#"Usage: RenameEquipmentSet("oldName", "newName")"#;
+            let old = binding_abi::string_arg(lua, old, usage)?;
+            let raw = lua.coerce_string(new)?;
+            let raw = raw.ok_or_else(|| mlua::Error::runtime(usage))?;
+            let new = set_name(&raw.as_bytes())
+                .ok_or_else(|| mlua::Error::runtime("Invalid string for setName"))?;
+            if find(lua, &old).is_some() && find(lua, &new).is_none() {
+                let ignored = lua.app_data_ref::<State>().map(|s| s.ignored);
+                let ignored = ignored.unwrap_or_default();
+                queue(lua, EquipmentSetRequest::Rename { old, new, ignored });
+            }
             Ok(())
         })?,
     )?;
@@ -524,6 +562,15 @@ mod tests {
             end
             assert(EquipmentManagerIsSlotIgnoredForSave(5) and not EquipmentManagerIsSlotIgnoredForSave(19))
             SaveEquipmentSet('PvP', 1)
+            -- `0x5af910`: pipes dropped; a missing old set or a held new name sends nothing.
+            RenameEquipmentSet('Tank', 'Bul|wark')
+            RenameEquipmentSet('missing', string.rep('x', 31))
+            RenameEquipmentSet('Tank', 'Tank')
+            assert(not pcall(RenameEquipmentSet, 'Tank'))
+            for _, bad in ipairs({string.rep('x', 32), 'a\nb', 'a\\nb', '\255'}) do
+                local ok, err = pcall(RenameEquipmentSet, 'Tank', bad)
+                assert(not ok and err:find('Invalid string for setName', 1, true), err)
+            end
             EquipmentManagerClearIgnoredSlotsForSave()
             assert(not EquipmentManagerIsSlotIgnoredForSave(5))
             UseEquipmentSet('Tank')
@@ -555,6 +602,11 @@ mod tests {
         assert_eq!(
             requests[1..],
             [
+                EquipmentSetRequest::Rename {
+                    old: "Tank".into(),
+                    new: "Bulwark".into(),
+                    ignored,
+                },
                 EquipmentSetRequest::Use {
                     name: "Tank".into()
                 },
