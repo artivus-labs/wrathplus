@@ -256,7 +256,7 @@ fn grouped(m: &Model) -> bool {
 }
 
 /// The update record the getters read: the party's while grouped, else the player's.
-fn record(m: &Model) -> Option<&WrathLfgUpdate> {
+pub(super) fn record(m: &Model) -> Option<&WrathLfgUpdate> {
     let s = &m.wrath_lfg.queue.snapshot;
     if grouped(m) {
         s.party.as_ref()
