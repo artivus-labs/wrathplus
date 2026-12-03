@@ -170,10 +170,10 @@ pub(super) fn hide_walk(lua: &Lua, h: FrameHandle) {
     if leave {
         fire_recorded(lua, id, "OnLeave", vec![Value::Boolean(true)]);
     }
-    // `CSimpleButton`'s hide notify (`+0x34`, `0x7791e0`) un-presses it, unless disabled or
-    // locked, before the base notify visits children, so their callbacks see it released.
-    super::button::edge(&mut model_mut(lua), h, ButtonState::on_hide);
     walk_children(lua, h, hide_walk);
+    // 12340's hide walk calls the notify slot (+0x74) after the children (`0x4918dd`);
+    // Button's `0x96f410` releases an unlocked press before base OnHide (`0x490300`).
+    super::button::edge(&mut model_mut(lua), h, ButtonState::on_hide);
     fire_recorded(lua, id, "OnHide", Vec::new());
     super::editbox::visibility_focus(lua, h, false);
 }

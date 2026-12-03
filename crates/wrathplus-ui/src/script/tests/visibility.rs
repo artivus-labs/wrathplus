@@ -183,9 +183,9 @@ fn a_frame_reparented_out_mid_walk_does_not_derail_it() {
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
 
-/// The Button hide override (`0x7791e0`) releases before the base notify visits children.
+/// 12340's Button hide notify (`0x96f410`) releases after children, before its own OnHide.
 #[test]
-fn child_onhide_sees_its_parent_button_released() {
+fn child_onhide_precedes_its_parent_button_release() {
     let s = script();
     s.run(
         r#"
@@ -210,7 +210,7 @@ fn child_onhide_sees_its_parent_button_released() {
     assert_eq!(
         s.eval::<Vec<String>>("return log").unwrap(),
         [
-            "held:child:NORMAL",
+            "held:child:PUSHED",
             "held:parent:NORMAL",
             "locked:child:PUSHED",
             "locked:parent:PUSHED",
