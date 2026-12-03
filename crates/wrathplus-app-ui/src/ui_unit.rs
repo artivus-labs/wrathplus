@@ -1123,7 +1123,6 @@ pub(crate) fn fire_transitions(
 pub(crate) fn feed_units(
     script: Option<NonSendMut<UiScript>>,
     tables: SnapshotTables,
-
     self_q: Query<(&ObjectStore, &Guid), With<SelfPlayer>>,
     (selection, focus_unit): (Res<Selection>, Option<Res<FocusUnit>>),
     // `Option`, as `factions`, `interact` and `entered_world`: a UI-only harness lacks their
@@ -1199,6 +1198,7 @@ pub(crate) fn feed_units(
             || selection_changed
             || stores_changed
             || stores_removed
+            || memo.entered_world == self_q.is_empty()
             || group_changed
             || reps_changed
             || factions_changed
