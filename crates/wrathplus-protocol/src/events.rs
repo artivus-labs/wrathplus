@@ -366,6 +366,11 @@ pub enum SessionEvent {
         active: u8,
         groups: Vec<TalentGroup>,
     },
+    /// `SMSG_TALENTS_INVOLUNTARILY_RESET`: one byte, the pet's talents when non-zero (12340's
+    /// reader `0x526eb0` pushes it as a boolean).
+    TalentsInvoluntarilyReset {
+        pet: bool,
+    },
     LootOwners {
         guid: u64,
         master: u64,
