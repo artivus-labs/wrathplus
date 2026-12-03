@@ -108,72 +108,93 @@ pub(super) fn fire_size_changes(lua: &Lua) {
     }
 }
 
-/// Fire `OnShow`/`OnHide` for the frames whose effective visibility just changed, recording
-/// errors in [`Model::errors`]. A shown `toplevel` frame raises here, after the subtree has
-/// propagated and before its `OnShow` (`0x76ae10` at `0x76aee0`), so a show that does not come
-/// through Lua `Show` raises too.
-pub(super) fn fire_visibility_changes(lua: &Lua, changed: Vec<FrameHandle>) {
-    // Resolve (handle, id, now-visible?) under one short borrow, then fire with no borrow held.
-    let items: Vec<(FrameHandle, u32, bool)> = {
-        let mut model = lua.app_data_mut::<Model>().expect("model");
-        changed
-            .into_iter()
-            .filter_map(|h| {
-                let vis = model.arena.frame(h)?.effective_visible;
-                Some((h, model.frame_id(h), vis))
-            })
-            .collect()
+/// `Show`/`Hide` past the protection gate (12340 `0x48f660`/`0x48f620`): store the flag, then the
+/// walk, whose guards make a repeat a no-op.
+pub(super) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
+    if !model_mut(lua).arena.store_shown(h, shown) {
+        return;
+    }
+    if shown {
+        show_walk(lua, h);
+    } else {
+        hide_walk(lua, h);
+    }
+}
+
+/// The show walk (12340 `0x4918f0`): live guards, visible, the children, then a `toplevel` frame
+/// raises (`0x4919bc`-`0x4919cf`, the nearest-toplevel raise `0x4951a0`) and `OnShow` runs
+/// (`0x4919d6`), with no re-check after the children.
+pub(super) fn show_walk(lua: &Lua, h: FrameHandle) {
+    let id = {
+        let mut model = model_mut(lua);
+        if !model.arena.become_visible(h) {
+            return;
+        }
+        // A show arms the hover re-pick (`0x764b8d`).
+        model.hover_repick = true;
+        model.frame_id(h)
     };
-    // Hiding the hovered frame, directly or by an ancestor, fires its `OnLeave` inside the hide and
-    // before its `OnHide` (`0x764ba0`'s tail in `0x76ad50`, the leave at `0x764cce`), clears the
-    // hover and the drag-arm (`+0x100`/`+0x104`) and arms the re-pick; a show arms it too
-    // (`0x764b8d`). This leave is how a tooltip closes with its window; the reference has no other.
-    let left: Option<(FrameHandle, u32)> = {
-        let mut model = lua.app_data_mut::<Model>().expect("model");
-        let hidden_hover = model
-            .mouseover
-            .filter(|&m| items.iter().any(|&(h, _, vis)| h == m && !vis));
-        // The leave is a virtual call (`0x764cce`, `[vtable+0x50]`): a disabled Button's own
-        // `0x7794e0` skips its `OnLeave`, while the hover and the drag-arm still clear.
-        let notified = super::button::hover_notify_runs(&model, hidden_hover);
-        if let Some(m) = hidden_hover {
+    walk_children(lua, h, show_walk);
+    super::object::toplevel::raise_on_show(&mut model_mut(lua), h);
+    fire_recorded(lua, id, "OnShow", Vec::new());
+    // The EditBox show/hide overrides (`0x81c910` `+0x30`/`+0x34`) call the base notify first,
+    // so this runs after the `fire`: an `autoFocus` box takes a free focus, a hidden box
+    // releases its own.
+    super::editbox::visibility_focus(lua, h, true);
+}
+
+/// The hide walk (12340 `0x491830`): only a visible frame, hidden before its children, whose
+/// `OnHide` runs after theirs (`0x4918dd`).
+pub(super) fn hide_walk(lua: &Lua, h: FrameHandle) {
+    let (id, leave) = {
+        let mut model = model_mut(lua);
+        if !model.arena.become_hidden(h) {
+            return;
+        }
+        // Hiding the hovered frame, directly or by an ancestor, fires its `OnLeave` inside the
+        // hide and before its `OnHide` (`0x764ba0`'s tail in `0x76ad50`, the leave at
+        // `0x764cce`), clears the hover and the drag-arm and arms the re-pick. The leave is a
+        // virtual call (`[vtable+0x50]`): a disabled Button's own `0x7794e0` skips its `OnLeave`.
+        // This leave is how a tooltip closes with its window; the reference has no other.
+        let hovered = model.mouseover == Some(h);
+        let leave = hovered && super::button::hover_notify_runs(&model, Some(h));
+        if hovered {
             model.mouseover = None;
-            if model.drag.as_ref().is_some_and(|d| d.source == m) {
+            if model.drag.as_ref().is_some_and(|d| d.source == h) {
                 model.drag = None;
             }
+            model.hover_repick = true;
         }
-        model.hover_repick |= hidden_hover.is_some() || items.iter().any(|&(_, _, vis)| vis);
-        hidden_hover
-            .filter(|_| notified)
-            .map(|m| (m, model.frame_id(m)))
+        (model.frame_id(h), leave)
     };
-    if let Some((_, oid)) = left {
-        if let Err(e) = fire_widget_handler(lua, oid, "OnLeave", vec![Value::Boolean(true)]) {
-            lua.app_data_mut::<Model>()
-                .expect("model")
-                .record_script_error(&e);
-        }
+    if leave {
+        fire_recorded(lua, id, "OnLeave", vec![Value::Boolean(true)]);
     }
-    for (h, id, visible) in items {
-        if visible {
-            let mut model = lua.app_data_mut::<Model>().expect("model");
-            super::object::toplevel::raise_on_show(&mut model, h);
-        } else {
-            // `CSimpleButton`'s hide notify (`+0x34`, `0x7791e0`) un-presses it, unless disabled
-            // or locked, before the base notify, so a button hidden while held comes back unpushed.
-            let mut model = lua.app_data_mut::<Model>().expect("model");
-            super::button::edge(&mut model, h, ButtonState::on_hide);
-        }
-        let name = if visible { "OnShow" } else { "OnHide" };
-        if let Err(e) = fire(lua, id, name, None, Vec::new()) {
-            lua.app_data_mut::<Model>()
-                .expect("model")
-                .record_script_error(&e);
-        }
-        // The EditBox show/hide overrides (`0x81c910` `+0x30`/`+0x34`) call the base notify first,
-        // so this runs after the `fire`: an `autoFocus` box takes a free focus, a hidden box
-        // releases its own.
-        super::editbox::visibility_focus(lua, h, visible);
+    walk_children(lua, h, hide_walk);
+    // `CSimpleButton`'s hide notify (`+0x34`, `0x7791e0`) un-presses it, unless disabled or
+    // locked, before the base notify, so a button hidden while held comes back unpushed.
+    super::button::edge(&mut model_mut(lua), h, ButtonState::on_hide);
+    fire_recorded(lua, id, "OnHide", Vec::new());
+    super::editbox::visibility_focus(lua, h, false);
+}
+
+/// Visit `h`'s children in link order with no model borrow held across a visit.
+fn walk_children(lua: &Lua, h: FrameHandle, visit: fn(&Lua, FrameHandle)) {
+    let mut at = model_mut(lua).arena.next_child(h, None);
+    while let Some((i, c)) = at {
+        visit(lua, c);
+        at = model_mut(lua).arena.next_child(h, Some((i, c)));
+    }
+}
+
+fn model_mut(lua: &Lua) -> mlua::AppDataRefMut<'_, Model> {
+    lua.app_data_mut::<Model>().expect("model")
+}
+
+/// [`fire`] with no event name, a handler error recorded in [`Model::errors`].
+fn fire_recorded(lua: &Lua, id: u32, script: &str, extra: Vec<Value>) {
+    if let Err(e) = fire(lua, id, script, None, extra) {
+        model_mut(lua).record_script_error(&e);
     }
 }
 
