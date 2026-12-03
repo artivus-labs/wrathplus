@@ -373,6 +373,13 @@ impl LfgQueue {
                     out.push(Effect::Error("ERR_CLIENT_LOCKED_OUT"));
                 }
             }
+            // Its own handler, `0x5528d0`: no store, the id as `"%d"` (`0x81ad70`, signed).
+            P::Dungeon(wrath_lfg::dungeon::Packet::OpenFromGossip { dungeon }) => {
+                out.push(Effect::Event(
+                    "LFG_OPEN_FROM_GOSSIP",
+                    vec![V::Int(i64::from(*dungeon as i32))],
+                ));
+            }
             P::Dungeon(wrath_lfg::dungeon::Packet::Disabled) => {
                 *self = Self {
                     disabled: true,
