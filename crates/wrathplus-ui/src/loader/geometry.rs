@@ -122,9 +122,8 @@ impl Loader<'_> {
         if el.attr_bool("protected") {
             if let Ok(id) = crate::script::object::decode_id(wrapper) {
                 let mut model = self.model();
-                let h = model.id_to_frame.get(&id).copied();
-                if let Some(f) = h.and_then(|h| model.arena.frame_mut(h)) {
-                    f.protected = true;
+                if let Some(h) = model.id_to_frame.get(&id).copied() {
+                    model.protect_explicitly(h);
                 }
             }
         }

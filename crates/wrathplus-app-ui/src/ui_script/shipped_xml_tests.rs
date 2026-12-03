@@ -352,6 +352,12 @@ fn the_inheritable_reference_templates_confer_their_shape() {
         (Some(1), Some(1), Some(1)),
         "UIParent and the header are explicitly protected, and the wrapped OnShow ran"
     );
+    assert_eq!(
+        s.eval::<(Option<i64>, Option<i64>)>("return MainMenuBar:IsProtected()")
+            .unwrap(),
+        (Some(1), None),
+        "MainMenuBar is protected through its action buttons (12340 `0x491350`), not explicitly"
+    );
     assert!(s.errors().is_empty(), "no script errors: {:?}", s.errors());
 }
 
