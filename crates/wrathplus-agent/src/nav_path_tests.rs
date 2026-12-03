@@ -280,3 +280,40 @@ fn leaving_and_entering_the_world_again_forgets_what_was_held_and_asked() {
     assert_eq!(path(&rig, "150, 260, 31"), PENDING);
     assert_eq!(path(&rig, "90, 180, 30"), PENDING);
 }
+
+#[test]
+fn partial_and_distance_capped_paths_say_why_in_note() {
+    let rig = Rig::in_world();
+    // Past the realm's distance limit (HELLO advertises 1500 yd): realm routes a leg.
+    assert_eq!(path(&rig, "2200, 200, 30"), PENDING);
+    let sent = rig.realm(&[]);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].starts_with("P 1 n "), "leg request: {}", sent[0]);
+    rig.realm(&["r 1 1 1 c 1000,2000,300 13500,0,0"]);
+    let (complete, leg, note): (Option<bool>, Option<bool>, Option<String>) = rig
+        .lua
+        .load("local r = AgentPath(2200, 200, 30) return r.complete, r.leg, r.note")
+        .eval()
+        .unwrap();
+    assert_eq!((complete, leg), (Some(false), Some(true)));
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.contains("distance limit") && n.contains("AgentMoveTo")),
+        "{note:?}"
+    );
+    // Within range, a partial navmesh reply says partial and does not set leg.
+    rig.later(realm::SPACING);
+    assert_eq!(path(&rig, "150, 260, 31"), PENDING);
+    assert_eq!(rig.realm(&[]).len(), 1);
+    rig.realm(&["r 2 1 1 - 1000,2000,300 200,200,0"]);
+    let (complete, leg, note): (Option<bool>, Option<bool>, Option<String>) = rig
+        .lua
+        .load("local r = AgentPath(150, 260, 31) return r.complete, r.leg, r.note")
+        .eval()
+        .unwrap();
+    assert_eq!((complete, leg), (Some(false), None));
+    assert!(
+        note.as_deref().is_some_and(|n| n.contains("partial route")),
+        "{note:?}"
+    );
+}

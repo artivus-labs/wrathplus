@@ -95,7 +95,7 @@ fn a_walks_corners_and_the_routes_end_are_not_shown_under_a_contract() {
         [130.0, 200.0, 30.0],
         "the point asked for, not the end reached"
     );
-    let shown = api::route_table(&rig.lua, &route, true).unwrap();
+    let shown = api::route_table(&rig.lua, &route, true, false).unwrap();
     assert!(
         !shown.get::<bool>("complete").unwrap(),
         "path_incomplete is told"
@@ -107,7 +107,7 @@ fn a_walks_corners_and_the_routes_end_are_not_shown_under_a_contract() {
     let walk: Table = rig.lua.load("return AgentWalk()").eval().unwrap();
     assert_eq!(walk.get::<Table>("route").unwrap().raw_len(), 2);
     assert_eq!(goal(&rig), [110.0, 200.0, 30.0]);
-    let shown = api::route_table(&rig.lua, &route, false).unwrap();
+    let shown = api::route_table(&rig.lua, &route, false, false).unwrap();
     assert_eq!(shown.get::<Table>("points").unwrap().raw_len(), 3);
     assert_eq!(shown.get::<f64>("length").unwrap(), 10.0);
 }

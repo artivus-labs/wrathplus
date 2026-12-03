@@ -158,7 +158,7 @@ local G = {
   -- A quest hub a visit found nothing at (and every hub this many yards from it: the town) is
   -- not walked to again for `hub_wait` seconds.
   hub_radius = 100, hub_wait = 900,
-  failures = {}, current = nil, held = nil, after = nil,
+  failures = {}, noops = {}, current = nil, held = nil, after = nil,
 }
 
 local facts_fns, fact_order, fact_errors = {}, {}, {}
@@ -978,10 +978,50 @@ local function interrupted(why)
   return false
 end
 
+local function own_modules()
+  local out = {}
+  for name in pairs(__wp_loaded or {}) do
+    if not tostring(name):find("^wp%.") then out[#out + 1] = tostring(name) end
+  end
+  table.sort(out)
+  return table.concat(out, ", ")
+end
+
+-- Declared real-fact effects (skipping virtual goals like `progressed` absent from `facts`) that
+-- stayed unsatisfied when an action reported success; nil if any real effect matched or none exist.
+local function unmet_real_effects(action, facts)
+  local missed = {}
+  for k, want in pairs(action.effects or {}) do
+    if facts[k] ~= nil then
+      if facts[k] == want then return nil end
+      missed[#missed + 1] = k .. " = " .. tostring(want)
+    end
+  end
+  if #missed == 0 then return nil end
+  table.sort(missed)
+  return table.concat(missed, ", ")
+end
+
 local function ended(ok, why)
   local c = G.current
   G.current, dirty = nil, true
   local key = c.action.name .. (c.args.subject and (":" .. tostring(c.args.subject)) or "")
+  if ok then
+    local elapsed = now() - c.since
+    local missed = c.action.done ~= nil and elapsed < G.quick_fail and unmet_real_effects(c.action, G.facts()) or nil
+    if missed then
+      local n = (G.noops[key] or 0) + 1
+      G.noops[key] = n
+      if n >= 2 then
+        G.noops[key] = nil
+        ok = false
+        why = string.format("ended in %.1fs without achieving %s (no-op)", elapsed, missed)
+        signal("NOOP", "goal:" .. c.action.name, why, own_modules())
+      end
+    else
+      G.noops[key] = nil
+    end
+  end
   if ok then
     G.failures[key], G.failures[c.action.name] = nil, nil
     note("did " .. c.action.name .. " for " .. c.goal)

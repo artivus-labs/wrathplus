@@ -104,7 +104,7 @@ impl Plan {
     /// The route of a plan made from local mmaps.
     fn ready(self) -> Route {
         match self {
-            Plan::Ready(route) => route,
+            Plan::Ready(route, _) => route,
             Plan::Asked | Plan::Held(..) => panic!("asked the realm, with local mmaps set"),
         }
     }
