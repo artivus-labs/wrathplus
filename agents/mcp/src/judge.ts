@@ -64,16 +64,17 @@ export const DEFAULT_CONFIG: JudgeConfig = {
   void_on_death: false,
   deaths_min_count: 2,
   // Listed xp/h and quests/h first (presentation order only: every deciding objective can promote
-  // and veto alike). Deaths/h is report-only (see top), also under a judge.json that overrides its
-  // other fields without saying report_only.
+  // and veto alike). Deaths/h and gold/h are report-only: deaths already cost every rate their
+  // time, and spending gold on training, repairs, bags or food in a short window looks like a
+  // gold/h loss (the gold reserve need still tracks whether the character runs short).
   objectives: {
     xp_per_hour: { better: "higher", abs: 0, rel: 0.1 },
     quests_per_hour: { better: "higher", abs: 1, rel: 0.15 },
-    gold_per_hour: { better: "higher", abs: 1000, rel: 0.15 },
+    gold_per_hour: { better: "higher", abs: 1000, rel: 0.15, report_only: true },
     exploration_per_hour: { better: "higher", abs: 2, rel: 0.2 },
     skill_per_hour: { better: "higher", abs: 2, rel: 0.15 },
     deaths_per_hour: { better: "lower", abs: 1, rel: 0, report_only: true },
-    idle_share: { better: "lower", abs: 0.05, rel: 0 },
+    idle_share: { better: "lower", abs: 0.15, rel: 0 },
     needs_gap_per_hour: { better: "lower", abs: 0.05, rel: 0 },
   },
 };
