@@ -17,9 +17,9 @@ use crate::wire::read_cstring;
 use crate::SessionEvent;
 use std::io::{self, Cursor, Read};
 
-pub const OPCODES: [u16; 20] = [
+pub const OPCODES: [u16; 21] = [
     0x023d, 0x028c, 0x02d4, 0x02d6, 0x02e0, 0x02e4, 0x02e8, 0x02e9, 0x02ec, 0x02ed, 0x0349, 0x0357,
-    0x0376, 0x0377, 0x04c7, 0x04de, 0x04e0, 0x04e1, 0x04e4, 0x04e6,
+    0x0376, 0x0377, 0x04c7, 0x04de, 0x04e0, 0x04e1, 0x04e4, 0x04e5, 0x04e6,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +199,8 @@ pub enum Packet {
         logging_in: u8,
         warmup: u8,
     },
+    /// 04E5, which AzerothCore never sends: the build-12340 handler `0x54b750` reads these two.
+    BfEjectPending { battle_id: u32, remote: u8 },
     /// 04E6.
     BfEjected {
         battle_id: u32,
@@ -480,6 +482,10 @@ pub fn decode(opcode: u16, body: &[u8]) -> io::Result<SessionEvent> {
             accepted: u8_(r)?,
             logging_in: u8_(r)?,
             warmup: u8_(r)?,
+        }),
+        0x04e5 => capture(Packet::BfEjectPending {
+            battle_id: u32_(r)?,
+            remote: u8_(r)?,
         }),
         0x04e6 => capture(Packet::BfEjected {
             battle_id: u32_(r)?,

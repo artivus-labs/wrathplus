@@ -56,6 +56,10 @@ pub enum Roster {
 /// The group session mirror: `SMSG_GROUP_LIST` as sent plus its side state, reset on disconnect.
 #[derive(Resource, Default)]
 pub struct GroupState {
+    /// Per-native-list event receipts, retained across same-frame leave/rejoin.
+    pub wrath_list_events: Vec<Vec<&'static str>>,
+    /// Real party/raid state; battleground lists do not replace it.
+    pub wrath_real_group: (bool, bool),
     /// Authoritative native Wrath state, separate from the shared roster presentation.
     pub wrath_roster: Option<wrathplus_protocol::wrath_group::Roster>,
     pub wrath_stats: HashMap<u64, wrathplus_protocol::wrath_group::Stats>,
@@ -439,6 +443,8 @@ impl GroupState {
     /// not compile until it is sorted onto one side.
     pub fn leave_group(&mut self) {
         let GroupState {
+            wrath_list_events: _,
+            wrath_real_group,
             wrath_roster,
             wrath_stats,
             wrath_raid,
@@ -464,6 +470,7 @@ impl GroupState {
             ready_check_requests: _,
             ready_check_answers: _,
         } = self;
+        *wrath_real_group = (false, false);
         *wrath_roster = None;
         wrath_stats.clear();
         // Preserve ordered presentation edges across leave/rejoin in one tick.
@@ -620,6 +627,7 @@ impl GroupState {
         roster: wrathplus_protocol::wrath_group::Roster,
         me: Option<u64>,
     ) -> ListOutcome {
+        self.record_wrath_list(&roster);
         let members = roster
             .members
             .iter()
@@ -788,13 +796,5 @@ impl GroupState {
     }
 }
 
-/// The subgroup bits (0-2) of a member's flags byte; `0x80` is the assistant bit.
-pub const GROUP_MEMBER_SUBGROUP: u8 = 0x07;
-
-/// What one `SMSG_GROUP_LIST` shows: its lines, and whether it plays `igPlayerInviteAccept`
-/// (`0x5e6c83`-`0x5e6c8f`), the join's only sound, since `ERR_JOINED_GROUP_S`'s row has none.
-#[derive(Debug, Default, PartialEq)]
-pub struct ListOutcome {
-    pub lines: Vec<UiError>,
-    pub invite_accept: bool,
-}
+mod list_events;
+pub use list_events::{ListOutcome, GROUP_MEMBER_SUBGROUP};

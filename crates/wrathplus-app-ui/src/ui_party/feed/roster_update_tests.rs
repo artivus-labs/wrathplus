@@ -369,7 +369,8 @@ fn an_lfg_list_signals_its_lfg_events_and_feeds_the_lfg_getters() {
             r#"
             LFG = {}
             local f = CreateFrame("Frame")
-            for _, e in ipairs({"LFG_UPDATE", "PARTY_LFG_RESTRICTED", "PARTY_MEMBERS_CHANGED"}) do
+            for _, e in ipairs({"LFG_UPDATE", "PARTY_LFG_RESTRICTED", "PARTY_CONVERTED_TO_RAID",
+                    "PARTY_MEMBERS_CHANGED"}) do
                 f:RegisterEvent(e)
             end
             f:SetScript("OnEvent", function(_, e) LFG[#LFG + 1] = e end)
@@ -422,4 +423,34 @@ fn an_lfg_list_signals_its_lfg_events_and_feeds_the_lfg_getters() {
     );
     send(&mut app, 0, 0);
     assert_eq!(seen(&mut app, probe), "PARTY_MEMBERS_CHANGED false false");
+    // `0x6d8d57`: the party's first raid list converts it, once; a battleground's raid list
+    // (bit 0) neither converts nor moves the real group.
+    send(&mut app, 3, 0);
+    assert_eq!(seen(&mut app, probe), "PARTY_MEMBERS_CHANGED false false");
+    send(&mut app, 2, 0);
+    assert_eq!(
+        seen(&mut app, probe),
+        "PARTY_CONVERTED_TO_RAID PARTY_MEMBERS_CHANGED false false"
+    );
+    send(&mut app, 2, 0);
+    assert_eq!(seen(&mut app, probe), "PARTY_MEMBERS_CHANGED false false");
+    // Packet-time edges survive party -> raid -> party and a BG overlay in one UI frame.
+    send(&mut app, 0, 0);
+    seen(&mut app, probe);
+    send(&mut app, 2, 0);
+    send(&mut app, 3, 0);
+    send(&mut app, 0, 0);
+    send(&mut app, 2, 0);
+    send(&mut app, 0, 0);
+    assert_eq!(
+        seen(&mut app, probe),
+        "PARTY_CONVERTED_TO_RAID PARTY_MEMBERS_CHANGED PARTY_MEMBERS_CHANGED \
+         PARTY_MEMBERS_CHANGED PARTY_CONVERTED_TO_RAID PARTY_MEMBERS_CHANGED \
+         PARTY_MEMBERS_CHANGED false false"
+    );
+    assert_eq!(
+        seen(&mut app, probe),
+        " false false",
+        "receipts are forwarded once"
+    );
 }
