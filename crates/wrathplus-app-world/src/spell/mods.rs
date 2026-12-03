@@ -1,12 +1,11 @@
-//! The talent spell-modifier tables: two `i32[96][29]` tables (build 12340's 96-bit family mask;
-//! the 1.12 reference's were `[64][29]`) (`SPELLMOD_FLAT 0xcead60`,
-//! `SPELLMOD_PCT 0xcecb30`), filled by `HandleSetSpellModifier 0x6e9950` from
-//! `SMSG_SET_FLAT_SPELL_MODIFIER` / `SMSG_SET_PCT_SPELL_MODIFIER` and read by `GetSpellModifiers
-//! 0x6e6b30`.
+//! The talent spell-modifier tables: build 12340's two `i32[96][31]` tables, `0x2e80` bytes each
+//! (flat `0xd3c658`, pct `0xd397d8`, zeroed at `0x8102af`; 1.12's were `[64][29]`), filled from
+//! `SMSG_SET_FLAT_SPELL_MODIFIER` / `SMSG_SET_PCT_SPELL_MODIFIER` (writer `0x7fdca9`) and read by
+//! the reader `0x7fd970` (1.12's `GetSpellModifiers 0x6e6b30`, which the notes below cite).
 //!
-//! The cell index is `mask_bit * 29 + op` on both sides: the first wire byte is the
-//! `SpellFamilyFlags` bit (0..95, AzerothCore `Player::AddSpellMod` walks `flag96`), the second the SpellModOp (0..28) (writer `0x6e9993`, reader
-//! bound `cmp eax,0x40`; vmangos `Player::SendSpellMod`, `Player.cpp:17815`). A transposed index
+//! The cell index is `mask_bit * 31 + op` on both sides (the reader's rows are `0x7c` apart,
+//! `0x7fd9ed`/`0x7fda1c`): the first wire byte is the `SpellFamilyFlags` bit (0..95, AzerothCore
+//! `Player::AddSpellMod` walks `flag96`), the second the SpellModOp (0..30). A transposed index
 //! makes writer and reader touch disjoint cells, silently dropping every modifier. Each packet
 //! carries the absolute total for its cell: nothing accumulates or expires.
 //!
@@ -16,7 +15,7 @@
 //! boolean, so a bare `(flat, pct)` pair would zero every unmodified spell; hence
 //! [`SpellModifiers::modifiers`] returns `Option` and [`SpellMod`] is private.
 //!
-//! All 29 ops are stored. Op 24 is the one the client routes aura 65 (casting speed) to,
+//! All 31 ops are stored. Op 24 is the one the client routes aura 65 (casting speed) to,
 //! whatever vmangos names it.
 
 use bevy::prelude::*;
@@ -27,12 +26,12 @@ use crate::app_core::session::ObjectStore;
 use crate::app_core::session::SelfPlayer;
 use crate::chr_classes::ChrClassTable;
 
-/// SpellModOps per row: the index stride (`imul eax,eax,0x1d`; the reader's `add edx,0x74`).
-const OPS: usize = 29;
+/// SpellModOps per row: the index stride, 31 in build 12340 (`0x7c` bytes a row, `0x7fd9ed`).
+const OPS: usize = 31;
 /// `SpellFamilyFlags` bits: the row count. Build 12340's mask is AzerothCore's `flag96`
 /// (`SpellDisplay::has_family_bit`); the 1.12 reference bound it at 64 (`cmp eax,0x40`).
 const BITS: usize = 96;
-/// `0x740` dwords per table (`6e72ba: mov ecx,0x740` before each `rep stosd`).
+/// `0x2e80` bytes per table (the `push 0x2e80` before each clear, `0x8102af`).
 const CELLS: usize = BITS * OPS;
 
 /// `SPELLMOD_COST`, read by [`crate::spell::resolve::power_cost_at`] (`0x8012f0` at `0x801499`).
@@ -111,7 +110,7 @@ impl SpellModifiers {
         if usize::from(mask_bit) >= BITS || usize::from(op) >= OPS {
             warn!(
                 "spell_mods: dropping an out-of-range {} modifier — mask bit {mask_bit} \
-                 (0..=95), op {op} (0..=28), value {value}",
+                 (0..=95), op {op} (0..=30), value {value}",
                 if flat { "flat" } else { "pct" }
             );
             return;
@@ -338,11 +337,11 @@ mod tests {
 
     /// Uses the asymmetric pair (5, 14): a transposed index would serve bit 14's spell instead.
     #[test]
-    fn the_index_is_mask_bit_times_29_plus_op() {
-        assert_eq!(index(5, 14), 5 * 29 + 14);
+    fn the_index_is_mask_bit_times_31_plus_op() {
+        assert_eq!(index(5, 14), 5 * 31 + 14);
         assert_ne!(
             index(5, 14),
-            14 * 29 + 5,
+            14 * 31 + 5,
             "the transposed form is a different cell"
         );
 
@@ -442,6 +441,9 @@ mod tests {
         assert_eq!(mods.apply(&mage(&[71]), OP_COST, 200), 200);
         assert_eq!(mods.diff(&before).bits, 1u128 << 72);
         assert_eq!(mods.read_bits(&mage(&[3, 72])), 1 << 3 | 1u128 << 72);
+        // Op 30, 12340's last, in the last row.
+        mods.set(true, 95, 30, 7);
+        assert_eq!(mods.modifiers(&mage(&[95]), 30).map(|m| m.flat), Some(7));
     }
 
     #[test]
@@ -450,7 +452,7 @@ mod tests {
         // Past the 96 family bits.
         mods.set(true, 96, 19, 999);
         mods.set(true, 97, 23, 999);
-        mods.set(true, 0, 29, 999);
+        mods.set(true, 0, 31, 999);
         mods.set(true, 255, 255, 999);
 
         assert_eq!(mods.class_family, 3, "the class family is untouched");
