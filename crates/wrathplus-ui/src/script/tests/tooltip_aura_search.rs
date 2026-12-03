@@ -117,7 +117,7 @@ fn sibling_search_script() -> UiScript {
                 rank: Some(rank.into()),
                 helpful,
                 caster,
-                raid,
+                raid: raid.then_some(0),
                 cancelable,
                 ..Default::default()
             });

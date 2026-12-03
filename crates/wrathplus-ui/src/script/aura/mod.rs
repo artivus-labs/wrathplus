@@ -1,6 +1,6 @@
 //! The aura bindings, over the lists the app pushes in display order: the player's in the
 //! reference's insertion-ordered cache (`0xbc6040`), kept by `wrathplus::ui_aura`, every other unit's
-//! by guid, in ascending aura slot. A token resolves to its guid as the reference's resolver
+//! by guid, in display order (`0x72c510`). A token resolves to its guid as the reference's resolver
 //! `0x60abf0` does (`Model::resolve_token`), so `"mouseover"`, `"party1target"` and `"PLAYER"` read
 //! the list of the unit they name, and a token naming the player reads the player's list in cache
 //! order, where the reference's `UnitBuff("player", i)` reads by slot.
@@ -58,8 +58,11 @@ pub struct AuraState {
     pub rank: Option<String>,
     /// `AttributesEx7 & 0x10000000`, `shouldConsolidate` (`0x6149c1`).
     pub consolidate: bool,
-    /// In the `RAID` list (`0x72c8a1`): a buff the player can cast or a debuff it can dispel.
-    pub raid: bool,
+    /// The position in the `RAID` list (`0x72c8a1`), a buff the player can cast or a debuff it
+    /// can dispel, which keeps its own order; `None` when not in it.
+    pub raid: Option<u8>,
+    /// `isStealable` (`0x53d680`), the host's answer: the player could steal it now.
+    pub stealable: bool,
 }
 
 /// The player's active tracking aura, 12340's `[0xbeba68]`: an aura of one of the book's tracking
@@ -150,7 +153,7 @@ impl super::UiScript {
         self.model_mut().player_auras = auras;
     }
 
-    /// Push or clear a unit's aura list by guid, in ascending aura slot; any token naming the unit
+    /// Push or clear a unit's aura list by guid, in its display order; any token naming the unit
     /// reads it. The player's is [`Self::set_player_auras`].
     pub fn set_unit_auras(&mut self, guid: u64, auras: Option<Vec<AuraState>>) {
         let mut model = self.model_mut();
