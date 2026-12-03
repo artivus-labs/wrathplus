@@ -1,11 +1,18 @@
 //! Wrath animation objects. Groups schedule parallel animations by order; XML and Lua use
 //! the same constructors. State is private engine-owned Lua tables, not compatibility globals.
+//! Each kind's methods are one flat table that every object of the kind reaches as its
+//! metatable's `__index`, as 12340's registrars fill one table per class: the base four
+//! (`0x4a8190`), then AnimationGroup's (`0x4a4eb0`) or Animation's and the kind's own (`0x4a4c30`).
 use super::Model;
 use mlua::{Function, Lua, MultiValue, ObjectLike, Table, Value};
 #[path = "animation/lifecycle.rs"]
 mod lifecycle;
+#[path = "animation/path.rs"]
+mod path;
 pub(crate) mod transforms;
 const GROUPS: &str = "__wrathplus_animation_groups";
+/// Registry key of the per-kind metatables, each built on its kind's first object.
+const METAS: &str = "__wrathplus_animation_metas";
 
 fn fire(object: &Table, script: &str) -> mlua::Result<()> {
     let scripts: Table = object.raw_get("_scripts")?;
@@ -43,55 +50,107 @@ fn script_kind(t: &Table, name: &str) -> mlua::Result<Option<&'static str>> {
         .find(|k| k.eq_ignore_ascii_case(name)))
 }
 
+/// The object's name for an error line, `<unnamed>` without one (`0x9ea280`).
+fn owner(t: &Table) -> String {
+    let name = t.raw_get::<Option<String>>("_name").ok().flatten();
+    name.unwrap_or_else(|| "<unnamed>".to_string())
+}
+
 /// [`script_kind`], else the shared raise: `<name> doesn't have a "<script>" script`.
 fn required_script_kind(t: &Table, name: &str) -> mlua::Result<&'static str> {
     script_kind(t, name)?.ok_or_else(|| {
-        let owner = t
-            .raw_get::<Option<String>>("_name")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "<unnamed>".to_string());
+        let owner = owner(t);
         mlua::Error::RuntimeError(format!("{owner} doesn't have a \"{name}\" script"))
     })
 }
 
-fn common(
+/// A new object of `kind`, wearing its kind's metatable, with the state every kind keeps.
+fn new_object(
     lua: &Lua,
-    object: &Table,
     parent: &Table,
     name: Option<String>,
-    kind: &str,
-) -> mlua::Result<()> {
+    kind: &'static str,
+) -> mlua::Result<Table> {
+    let object = lua.create_table()?;
+    object.set_metatable(Some(kind_meta(lua, kind)?))?;
     object.raw_set("_parent", parent.clone())?;
     object.raw_set("_name", name.clone())?;
     object.raw_set("_kind", kind)?;
     object.raw_set("_scripts", lua.create_table()?)?;
-    object.set(
+    if let Some(name) = name {
+        lua.globals().set(name, object.clone())?;
+    }
+    Ok(object)
+}
+
+/// The metatable every object of `kind` wears, built once; its `__index` is the kind's table.
+fn kind_meta(lua: &Lua, kind: &'static str) -> mlua::Result<Table> {
+    let metas = match lua.named_registry_value::<Option<Table>>(METAS)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(METAS, t.clone())?;
+            t
+        }
+    };
+    if let Some(meta) = metas.raw_get::<Option<Table>>(kind)? {
+        return Ok(meta);
+    }
+    let m = lua.create_table()?;
+    base_methods(lua, &m)?;
+    match kind {
+        // The base four and its own five (`0x4a4da0`), no scripts and no playback.
+        "ControlPoint" => path::control_point_methods(lua, &m)?,
+        "AnimationGroup" => {
+            script_methods(lua, &m)?;
+            group_methods(lua, &m)?;
+        }
+        _ => {
+            script_methods(lua, &m)?;
+            animation_methods(lua, &m, kind)?;
+        }
+    }
+    let meta = lua.create_table()?;
+    meta.raw_set("__index", m)?;
+    metas.raw_set(kind, meta.clone())?;
+    Ok(meta)
+}
+
+/// The base four (`0xac1b68`) every kind lists.
+fn base_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
+    m.set(
         "GetParent",
         lua.create_function(|_, t: Table| t.raw_get::<Table>("_parent"))?,
     )?;
-    object.set(
+    m.set(
         "GetName",
         lua.create_function(|_, t: Table| t.raw_get::<Option<String>>("_name"))?,
     )?;
-    object.set(
+    m.set(
         "GetObjectType",
         lua.create_function(|_, t: Table| t.raw_get::<String>("_kind"))?,
     )?;
-    object.set(
+    m.set(
         "IsObjectType",
         lua.create_function(|_, (t, k): (Table, String)| {
-            Ok(k == t.raw_get::<String>("_kind")? || k == "Animation")
+            // A control point is no Animation (its IsA `0x498770`).
+            let kind = t.raw_get::<String>("_kind")?;
+            Ok(k == kind || (k == "Animation" && kind != "ControlPoint"))
         })?,
     )?;
-    object.set(
+    Ok(())
+}
+
+/// The script trio both AnimationGroup and Animation list.
+fn script_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
+    m.set(
         "SetScript",
         lua.create_function(|_, (t, k, f): (Table, String, Option<Function>)| {
             let kind = required_script_kind(&t, &k)?;
             t.raw_get::<Table>("_scripts")?.raw_set(kind, f)
         })?,
     )?;
-    object.set(
+    m.set(
         "GetScript",
         lua.create_function(|_, (t, k): (Table, String)| {
             let kind = required_script_kind(&t, &k)?;
@@ -99,19 +158,15 @@ fn common(
                 .raw_get::<Option<Function>>(kind)
         })?,
     )?;
-    object.set(
+    m.set(
         "HasScript",
         lua.create_function(|_, (t, k): (Table, String)| {
             Ok(super::binding_abi::flag(script_kind(&t, &k)?.is_some()))
         })?,
     )?;
-    if let Some(name) = name {
-        lua.globals().set(name, object.clone())?;
-    }
     Ok(())
 }
-fn scalar(lua: &Lua, t: &Table, key: &'static str, suffix: &str, initial: f64) -> mlua::Result<()> {
-    t.raw_set(key, initial)?;
+fn scalar(lua: &Lua, t: &Table, key: &'static str, suffix: &str) -> mlua::Result<()> {
     t.set(
         format!("Set{suffix}"),
         lua.create_function(move |_, (t, v): (Table, f64)| {
@@ -127,38 +182,42 @@ fn scalar(lua: &Lua, t: &Table, key: &'static str, suffix: &str, initial: f64) -
     )?;
     Ok(())
 }
-fn group(lua: &Lua, parent: Table, name: Option<String>) -> mlua::Result<Table> {
-    let t = lua.create_table()?;
-    common(lua, &t, &parent, name, "AnimationGroup")?;
-    t.raw_set("_animations", lua.create_table()?)?;
-    t.raw_set("_elapsed", 0.0)?;
-    t.raw_set("_playing", false)?;
-    t.raw_set("_paused", false)?;
-    t.raw_set("_looping", "NONE")?;
-    t.set(
+fn group_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
+    m.set(
         "CreateAnimation",
         lua.create_function(|lua, (t, kind, name): (Table, Value, Option<String>)| {
             animation(lua, t, animation_kind(&kind), name)
         })?,
     )?;
-    t.set(
+    m.set(
         "GetAnimations",
         lua.create_function(|_, t: Table| list(&t, "_animations"))?,
     )?;
-    t.set(
+    // SetLooping(type) (`0x4a7130`): `lua_isstring` or the usage line (`0x9eda90`), then a
+    // case-insensitive lookup (`0x8152a0`, `_strnicmp`) in `0xa440a4`, else `0x9eda60`; the
+    // canonical name is stored, which GetLooping answers (`0x8152f0`).
+    m.set(
         "SetLooping",
-        lua.create_function(|_, (t, v): (Table, String)| {
-            if !matches!(v.as_str(), "NONE" | "REPEAT" | "BOUNCE") {
-                return Err(mlua::Error::runtime("invalid looping type"));
-            }
-            t.raw_set("_looping", v)
+        lua.create_function(|lua, (t, v): (Table, Value)| {
+            let Some(v) = lua.coerce_string(v)?.map(|s| s.to_string_lossy()) else {
+                let usage = format!("Usage: {}:SetLooping(\"loopType\")", owner(&t));
+                return Err(mlua::Error::RuntimeError(usage));
+            };
+            let Some(kind) = ["NONE", "REPEAT", "BOUNCE"]
+                .into_iter()
+                .find(|k| k.eq_ignore_ascii_case(&v))
+            else {
+                let error = format!("{}:SetLooping(): Unknown loop type specified", owner(&t));
+                return Err(mlua::Error::RuntimeError(error));
+            };
+            t.raw_set("_looping", kind)
         })?,
     )?;
-    t.set(
+    m.set(
         "GetLooping",
         lua.create_function(|_, t: Table| t.raw_get::<String>("_looping"))?,
     )?;
-    t.set(
+    m.set(
         "GetDuration",
         lua.create_function(|_, g: Table| {
             let mut slots = std::collections::BTreeMap::<u32, f64>::new();
@@ -178,13 +237,21 @@ fn group(lua: &Lua, parent: Table, name: Option<String>) -> mlua::Result<Table> 
             Ok(slots.values().sum::<f64>())
         })?,
     )?;
-    t.set(
+    m.set(
         "IsDone",
         lua.create_function(|_, g: Table| {
             Ok(!g.raw_get::<bool>("_playing")? && !g.raw_get::<bool>("_paused")?)
         })?,
     )?;
-    install_controls(lua, &t)?;
+    install_controls(lua, m, true)
+}
+fn group(lua: &Lua, parent: Table, name: Option<String>) -> mlua::Result<Table> {
+    let t = new_object(lua, &parent, name, "AnimationGroup")?;
+    t.raw_set("_animations", lua.create_table()?)?;
+    t.raw_set("_elapsed", 0.0)?;
+    t.raw_set("_playing", false)?;
+    t.raw_set("_paused", false)?;
+    t.raw_set("_looping", "NONE")?;
     let groups: Table = match lua.named_registry_value(GROUPS) {
         Ok(t) => t,
         Err(_) => {
@@ -205,8 +272,12 @@ fn group(lua: &Lua, parent: Table, name: Option<String>) -> mlua::Result<Table> 
     owned.raw_set(owned.raw_len() + 1, t.clone())?;
     Ok(t)
 }
-fn install_controls(lua: &Lua, t: &Table) -> mlua::Result<()> {
-    for verb in ["Play", "Pause", "Stop", "Finish"] {
+/// Play, Pause, Stop and the state queries; `Finish` is the group's alone (`0xac1ab8`).
+fn install_controls(lua: &Lua, t: &Table, group: bool) -> mlua::Result<()> {
+    for verb in ["Play", "Pause", "Stop", "Finish"]
+        .into_iter()
+        .take(3 + usize::from(group))
+    {
         t.set(
             verb,
             lua.create_function(move |lua, t: Table| {
@@ -267,10 +338,16 @@ fn install_controls(lua: &Lua, t: &Table) -> mlua::Result<()> {
     Ok(())
 }
 /// `CreateAnimation`'s type (`0x4a7e00`), matched with `_strnicmp` (`0x76e780`); an unknown, nil or
-/// empty one makes the base Animation, no error. Gaps: `Path` with its control points, and arg 4,
-/// the inherits template.
+/// empty one makes the base Animation, no error. Gap: arg 4, the inherits template.
 fn animation_kind(kind: &Value) -> &'static str {
-    const KINDS: [&str; 5] = ["Animation", "Translation", "Rotation", "Scale", "Alpha"];
+    const KINDS: [&str; 6] = [
+        "Animation",
+        "Translation",
+        "Rotation",
+        "Scale",
+        "Path",
+        "Alpha",
+    ];
     let Value::String(s) = kind else {
         return "Animation";
     };
@@ -280,26 +357,25 @@ fn animation_kind(kind: &Value) -> &'static str {
         .find(|k| k.eq_ignore_ascii_case(&s))
         .unwrap_or("Animation")
 }
-fn animation(
-    lua: &Lua,
-    parent: Table,
-    kind: &'static str,
-    name: Option<String>,
-) -> mlua::Result<Table> {
-    let t = lua.create_table()?;
-    common(lua, &t, &parent, name, kind)?;
-    for (key, suffix, initial) in [
-        ("_duration", "Duration", 0.0),
-        ("_start_delay", "StartDelay", 0.0),
-        ("_end_delay", "EndDelay", 0.0),
-        ("_order", "Order", 1.0),
-        ("_change", "Change", 0.0),
-        ("_progress", "Progress", 0.0),
-    ] {
-        scalar(lua, &t, key, suffix, initial)?;
+/// The scalar pairs every animation kind lists (`0xac18e0`), with their ctor values.
+const SCALARS: [(&str, &str, f64); 4] = [
+    ("_duration", "Duration", 0.0),
+    ("_start_delay", "StartDelay", 0.0),
+    ("_end_delay", "EndDelay", 0.0),
+    ("_order", "Order", 1.0),
+];
+fn animation_methods(lua: &Lua, t: &Table, kind: &str) -> mlua::Result<()> {
+    for (key, suffix, _) in SCALARS {
+        scalar(lua, t, key, suffix)?;
     }
-    t.raw_set("_smoothing", "NONE")?;
-    t.raw_set("_smooth_progress", 0.0)?;
+    // Alpha's own pair (`0xac1aa0`).
+    if kind == "Alpha" {
+        scalar(lua, t, "_change", "Change")?;
+    }
+    t.set(
+        "GetProgress",
+        lua.create_function(|_, t: Table| t.raw_get::<f64>("_progress"))?,
+    )?;
     t.set(
         "GetSmoothProgress",
         lua.create_function(|_, t: Table| t.raw_get::<f64>("_smooth_progress"))?,
@@ -313,8 +389,6 @@ fn animation(
         lua.create_function(|_, t: Table| t.raw_get::<String>("_smoothing"))?,
     )?;
     if kind == "Translation" {
-        t.raw_set("_x", 0.0)?;
-        t.raw_set("_y", 0.0)?;
         t.set(
             "SetOffset",
             lua.create_function(|_, (t, x, y): (Table, f64, f64)| {
@@ -337,8 +411,30 @@ fn animation(
                 .raw_get::<Option<Table>>("_parent")
         })?,
     )?;
-    transforms::install(lua, &t, kind)?;
-    install_controls(lua, &t)?;
+    transforms::methods(lua, t, kind)?;
+    if kind == "Path" {
+        path::path_methods(lua, t)?;
+    }
+    install_controls(lua, t, false)
+}
+fn animation(
+    lua: &Lua,
+    parent: Table,
+    kind: &'static str,
+    name: Option<String>,
+) -> mlua::Result<Table> {
+    let t = new_object(lua, &parent, name, kind)?;
+    for (key, _, initial) in SCALARS {
+        t.raw_set(key, initial)?;
+    }
+    for key in ["_change", "_progress", "_smooth_progress", "_x", "_y"] {
+        t.raw_set(key, 0.0)?;
+    }
+    t.raw_set("_smoothing", "NONE")?;
+    transforms::init(&t, kind)?;
+    if kind == "Path" {
+        path::init(lua, &t)?;
+    }
     let children: Table = parent.raw_get("_animations")?;
     children.raw_set(children.raw_len() + 1, t.clone())?;
     Ok(t)
@@ -544,11 +640,14 @@ mod tests {
     #[test]
     fn alpha_bounce_pause_and_stop_restore_owner() {
         let mut s = UiScript::new().unwrap();
-        s.run(r#"f=CreateFrame('Frame','AnimationTest'); g=f:CreateAnimationGroup(); g:SetLooping('BOUNCE'); a=g:CreateAnimation('ALPHA'); a:SetChange(-0.7); a:SetDuration(1); a:Play()"#).unwrap();
+        s.run(r#"f=CreateFrame('Frame','AnimationTest'); g=f:CreateAnimationGroup(); g:SetLooping('bounce'); a=g:CreateAnimation('ALPHA'); a:SetChange(-0.7); a:SetDuration(1); a:Play()"#).unwrap();
         assert_eq!(
             s.eval::<String>("local h = f:CreateAnimationGroup() return a:GetObjectType()..h:CreateAnimation('Spin'):GetObjectType()..h:CreateAnimation(''):GetObjectType()").unwrap(),
             "AlphaAnimationAnimation"
         );
+        s.run(r#"assert(g:GetLooping() == 'BOUNCE')
+            assert(select(2, pcall(g.SetLooping, g, 'x')):find('<unnamed>:SetLooping(): Unknown loop type specified', 1, true))
+            assert(select(2, pcall(g.SetLooping, g)):find('Usage: <unnamed>:SetLooping("loopType")', 1, true))"#).unwrap();
         s.tick(0.5);
         assert!((s.eval::<f64>("return f:GetAlpha()").unwrap() - 165.0 / 255.0).abs() < 1e-9);
         s.run("a:Pause()").unwrap();
@@ -559,5 +658,18 @@ mod tests {
         assert!((s.eval::<f64>("return f:GetAlpha()").unwrap() - 165.0 / 255.0).abs() < 1e-9);
         s.run("a:Stop()").unwrap();
         assert_eq!(s.eval::<f64>("return f:GetAlpha()").unwrap(), 1.0);
+        // One table per kind (`0x4a4eb0`, `0x4a4e50`), shared: a write or a hook reaches objects
+        // made before it, and Alpha's own SetChange (`0xac1aa0`) is not Translation's.
+        s.run(
+            r#"local g2, i = f:CreateAnimationGroup(), getmetatable(a).__index
+            local t = g2:CreateAnimation('Translation')
+            assert(getmetatable(g2) == getmetatable(g) and rawget(g, 'Play') == nil)
+            assert(i.SetChange and getmetatable(t).__index.SetChange == nil and t.Finish == nil)
+            i.Twice = function(self) return self:GetDuration() * 2 end
+            assert(g2:CreateAnimation('Alpha'):Twice() == 0 and a:Twice() == 2)
+            hooksecurefunc(getmetatable(g2).__index, 'Play', function(self) hooked = self end)
+            g:Play() assert(hooked == g)"#,
+        )
+        .unwrap();
     }
 }

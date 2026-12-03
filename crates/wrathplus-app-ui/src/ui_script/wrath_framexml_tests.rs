@@ -674,7 +674,15 @@ fn missing_surface(
             for _, kind in ipairs(kinds) do
                 local ok, frame = pcall(CreateFrame, kind)
                 if ok and frame then
-                    for _, object in ipairs({ frame, frame:CreateTexture(), frame:CreateFontString() }) do
+                    local objects = { frame, frame:CreateTexture(), frame:CreateFontString() }
+                    if kind == "Frame" then
+                        local group = frame:CreateAnimationGroup()
+                        objects[#objects + 1] = group
+                        for _, k in ipairs({ "Animation", "Alpha", "Translation", "Scale", "Rotation" }) do
+                            objects[#objects + 1] = group:CreateAnimation(k)
+                        end
+                    end
+                    for _, object in ipairs(objects) do
                         local mt = getmetatable(object)
                         local index = mt and mt.__index
                         while type(index) == "table" do
@@ -685,20 +693,6 @@ fn missing_surface(
                     end
                 else
                     out[#out + 1] = "KIND:" .. kind
-                end
-            end
-            -- Animation groups and animations keep their methods on the object itself.
-            local frame = CreateFrame("Frame")
-            if frame.CreateAnimationGroup then
-                local group = frame:CreateAnimationGroup()
-                local objects = { group }
-                for _, kind in ipairs({ "Animation", "Alpha", "Translation", "Scale", "Rotation" }) do
-                    objects[#objects + 1] = group:CreateAnimation(kind)
-                end
-                for _, object in ipairs(objects) do
-                    for name, value in pairs(object) do
-                        if type(name) == "string" and type(value) == "function" then has[name] = true end
-                    end
                 end
             end
             for name in pairs(has) do out[#out + 1] = name end

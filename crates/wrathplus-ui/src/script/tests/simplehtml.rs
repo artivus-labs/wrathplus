@@ -610,41 +610,24 @@ fn without_a_size_oracle_an_unsized_image_does_not_resolve() {
 
 // ── The Lua table ──
 
-/// The 19 names of `.data 0x87ba80`, and only those: there is no `GetText`.
+/// The names of 12340's `0xb2d150` but `Set/GetIndentedWordWrap`, and no `GetText`; the link flag
+/// starts on (`0x96c911`), no argument enables and nil disables (`0x815500`).
 #[test]
-fn the_method_table_is_the_nineteen_names() {
+fn the_method_table_is_the_reference_names() {
     let s = script();
-    s.run(r#"H = CreateFrame("SimpleHTML")"#).unwrap();
-    for name in [
-        "SetFontObject",
-        "GetFontObject",
-        "SetFont",
-        "GetFont",
-        "SetTextColor",
-        "GetTextColor",
-        "SetShadowColor",
-        "GetShadowColor",
-        "SetShadowOffset",
-        "GetShadowOffset",
-        "SetSpacing",
-        "GetSpacing",
-        "SetJustifyH",
-        "GetJustifyH",
-        "SetJustifyV",
-        "GetJustifyV",
-        "SetText",
-        "SetHyperlinkFormat",
-        "GetHyperlinkFormat",
-    ] {
-        assert!(
-            s.eval::<bool>(&format!("return H.{name} ~= nil")).unwrap(),
-            "SimpleHTML:{name} is missing"
-        );
-    }
-    assert!(
-        !s.eval::<bool>("return H.GetText ~= nil").unwrap(),
-        "1.12.1's SimpleHTML table has no GetText"
-    );
+    s.run(
+        r#"H = CreateFrame("SimpleHTML")
+        for _, n in ipairs({"SetFontObject", "GetFontObject", "SetFont", "GetFont", "SetTextColor",
+            "GetTextColor", "SetShadowColor", "GetShadowColor", "SetShadowOffset", "GetShadowOffset",
+            "SetSpacing", "GetSpacing", "SetJustifyH", "GetJustifyH", "SetJustifyV", "GetJustifyV",
+            "SetText", "SetHyperlinkFormat", "GetHyperlinkFormat", "SetHyperlinksEnabled",
+            "GetHyperlinksEnabled"}) do assert(H[n], n) end
+        assert(H.GetText == nil and H:GetHyperlinksEnabled() == 1)
+        H:SetHyperlinksEnabled(nil) assert(H:GetHyperlinksEnabled() == nil)
+        H:SetHyperlinksEnabled() assert(H:GetHyperlinksEnabled() == 1)
+        H:SetHyperlinksEnabled(false) assert(H:GetHyperlinksEnabled() == nil)"#,
+    )
+    .unwrap();
     // The names are the SimpleHTML's own: a Frame does not answer them.
     s.run(r#"F = CreateFrame("Frame")"#).unwrap();
     assert!(!s
