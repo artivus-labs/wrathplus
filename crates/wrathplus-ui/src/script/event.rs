@@ -198,6 +198,23 @@ fn fire_recorded(lua: &Lua, id: u32, script: &str, extra: Vec<Value>) {
     }
 }
 
+/// The post-load's show (12340 `0x490563`-`0x49058b`): a frame visible after its `OnLoad` runs
+/// its `OnShow` slot alone, without the show notify's raise or focus.
+pub(crate) fn fire_post_load_show(lua: &Lua, wrapper: &Table) -> mlua::Result<()> {
+    let id = super::object::decode_id(wrapper)?;
+    let visible = {
+        let model = lua.app_data_ref::<Model>().expect("model");
+        let h = model.id_to_frame.get(&id).copied();
+        h.and_then(|h| model.arena.frame(h))
+            .is_some_and(|f| f.effective_visible)
+    };
+    if visible {
+        fire(lua, id, "OnShow", None, Vec::new())
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether a handler is bound under `script`, without firing it: the keyboard walk consumes on
 /// the slot's presence (`0x76b7d0`). A failed lookup reads absent, so the gate never raises.
 pub(super) fn has_widget_handler(lua: &Lua, id: u32, script: &str) -> bool {

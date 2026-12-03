@@ -155,6 +155,17 @@ impl Loader<'_> {
         }
     }
 
+    /// The post-load's scripts (12340 `0x490410`): the `OnLoad` (`0x49055e`), then `OnShow` once
+    /// if the frame is visible then (`0x49058b`); both record, never propagate, an error.
+    pub(super) fn post_load(&mut self, wrapper: &Table, onload: Option<Function>, dbg: &str) {
+        if let Some(func) = onload {
+            self.fire_onload(wrapper, &func, dbg);
+        }
+        if let Err(e) = crate::script::event::fire_post_load_show(self.lua(), wrapper) {
+            self.report.errors.push(format!("{dbg}: OnShow: {e}"));
+        }
+    }
+
     /// Fire a captured `OnLoad` under the event path's convention, `this` set and restored
     /// (`0x704d50`); an error is recorded, never propagated.
     pub(super) fn fire_onload(&mut self, wrapper: &Table, func: &Function, dbg: &str) {
