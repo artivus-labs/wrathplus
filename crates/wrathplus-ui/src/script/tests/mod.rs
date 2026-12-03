@@ -196,6 +196,11 @@ fn a_chosen_error_handler_hears_engine_caught_errors_and_none_leaves_the_host_ch
         1,
         "one error, once: {errors:?}"
     );
+    // The host text is mlua's own, as `Function::call` left it: no frame of the engine's call.
+    let host = "runtime error: [string \"(chunk)\"]:1: boom from a handler\nstack traceback:\n\t\
+                [C]: in ?\n\t[C]: in function 'error'\n\t[string \"(chunk)\"]:1: in function \
+                <[string \"(chunk)\"]:1>";
+    assert!(errors.iter().any(|e| e == host), "{errors:?}");
 
     // A chosen handler gets the message, and the host channel still records it.
     s.run(
@@ -288,6 +293,15 @@ fn a_widget_handler_error_reaches_the_chosen_error_handler() {
             " | UNKNOWN ERROR | [string \"(chunk)\"]:1: Usage: seterrorhandler(errfunc)"
         ),
         "heard at the raise, before any drain: {caught}"
+    );
+    let errors = s.take_errors();
+    let usage = errors
+        .iter()
+        .find(|e| e.contains("Usage: seterrorhandler"))
+        .unwrap();
+    assert!(
+        usage.contains(":1: in function <[string \"(chunk)\"]:1>\n\t[C]: in method 'Click'"),
+        "{usage}"
     );
 }
 

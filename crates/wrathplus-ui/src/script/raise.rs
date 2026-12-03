@@ -100,17 +100,39 @@ pub(super) fn in_handler(lua: &Lua) -> bool {
 /// The stack levels, from the caller's own frame up, that the reference has: each
 /// [`protected_call`] C frame left out, as 12340's C callers of Lua leave none on the stack.
 pub(super) fn reference_levels(lua: &Lua) -> Vec<usize> {
+    let entries = entry_frames(lua);
+    (0..entries.len()).filter(|&l| !entries[l]).collect()
+}
+
+/// Per stack level from the caller's own frame up: whether it is [`protected_call`]'s C frame.
+fn entry_frames(lua: &Lua) -> Vec<bool> {
     let entry = lua.app_data_ref::<Raise>().map(|r| r.entry.clone());
     let is_entry = |d: &mlua::Debug| d.source().what == "C" && Some(d.function()) == entry;
     let mut levels = Vec::new();
-    let mut level = 0;
-    while let Some(ours) = lua.inspect_stack(level, is_entry) {
-        if !ours {
-            levels.push(level);
-        }
-        level += 1;
+    while let Some(ours) = lua.inspect_stack(levels.len(), is_entry) {
+        levels.push(ours);
     }
     levels
+}
+
+/// An mlua traceback without the [`protected_call`] frames, whose lines read `\t[C]: in ?`, so a
+/// host's text is what `Function::call` left; `first` is the level of its first frame. A tail
+/// `luaL_traceback` elided keeps them.
+fn without_entries(traceback: &str, entries: &[bool], first: usize) -> String {
+    let Some(at) = traceback.rfind("stack traceback:") else {
+        return traceback.to_owned();
+    };
+    if traceback[at..].contains("\n\t...") {
+        return traceback.to_owned();
+    }
+    let mut out = traceback[..at + "stack traceback:".len()].to_owned();
+    for (k, line) in traceback[at..].split('\n').skip(1).enumerate() {
+        if line != "\t[C]: in ?" || entries.get(first + k) != Some(&true) {
+            out.push('\n');
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Call the `seterrorhandler` function with `[0xd3f79c]` set around it (`0x8197d4`-`0x8197f8`);
@@ -210,7 +232,17 @@ fn handle(lua: &Lua) -> bool {
     let (host, text) = match &raised {
         // A raise that already reached the handler, carried up through a verb that propagated it.
         Value::Error(e) if is_dispatched(e) => return false,
-        Value::Error(e) => ((**e).clone(), super::stdlib::stock_message(e)),
+        // A verb's raise: its traceback was taken in the verb's own frame, level 1 from here.
+        Value::Error(e) => match &**e {
+            mlua::Error::CallbackError { traceback, cause } => (
+                mlua::Error::CallbackError {
+                    traceback: without_entries(traceback, &entry_frames(lua), 1),
+                    cause: cause.clone(),
+                },
+                super::stdlib::stock_message(e),
+            ),
+            other => (other.clone(), super::stdlib::stock_message(e)),
+        },
         other => {
             // What mlua's own message handler leaves for `Function::call`: the value's `tostring`
             // and the traceback from this frame, the host text consumers read.
@@ -220,6 +252,7 @@ fn handle(lua: &Lua) -> bool {
                 v => v.to_string().unwrap_or_else(|_| v.type_name().to_owned()),
             };
             let traceback = lua.traceback(Some(&s), 0).map(|t| t.to_string_lossy());
+            let traceback = traceback.map(|t| without_entries(&t, &entry_frames(lua), 0));
             let host = mlua::Error::RuntimeError(traceback.unwrap_or_else(|_| s.clone()));
             // `lua_isstring` (`0x81973b`) passes a string or a number; anything else reads
             // `UNKNOWN ERROR` (`0x819747`). Labelled: the `*:` chunk-name rewrite (`0x819771`) is
