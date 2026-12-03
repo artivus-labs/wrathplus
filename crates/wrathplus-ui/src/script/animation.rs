@@ -7,12 +7,13 @@ mod lifecycle;
 pub(crate) mod transforms;
 const GROUPS: &str = "__wrathplus_animation_groups";
 
-fn fire(object: &Table, script: &str) -> mlua::Result<()> {
+/// An animation's script, through the engine's protected call: a raise reaches the error handler.
+fn fire(lua: &Lua, object: &Table, script: &str) -> mlua::Result<()> {
     let scripts: Table = object.raw_get("_scripts")?;
-    if let Some(f) = scripts.raw_get::<Option<Function>>(script)? {
-        f.call::<()>(object.clone())?;
+    match scripts.raw_get::<Option<Function>>(script)? {
+        Some(f) => super::raise::protected_call(lua, &f, object),
+        None => Ok(()),
     }
-    Ok(())
 }
 fn list(object: &Table, key: &str) -> mlua::Result<MultiValue> {
     Ok(object
@@ -240,6 +241,7 @@ fn install_controls(lua: &Lua, t: &Table) -> mlua::Result<()> {
                     return Ok(());
                 }
                 fire(
+                    lua,
                     &t,
                     match verb {
                         "Play" => "OnPlay",
@@ -440,7 +442,16 @@ pub(super) fn tick(lua: &Lua, elapsed: f32) -> mlua::Result<()> {
                 phase = duration - phase;
             }
         }
-        lifecycle::advance(&g, &animations, &slots, duration, previous, time, &looping)?;
+        lifecycle::advance(
+            lua,
+            &g,
+            &animations,
+            &slots,
+            duration,
+            previous,
+            time,
+            &looping,
+        )?;
         if !g.raw_get::<bool>("_playing")? {
             continue;
         }
@@ -448,7 +459,7 @@ pub(super) fn tick(lua: &Lua, elapsed: f32) -> mlua::Result<()> {
             .raw_get::<Table>("_scripts")?
             .raw_get::<Option<Function>>("OnUpdate")?
         {
-            f.call::<()>((g.clone(), elapsed))?;
+            super::raise::protected_call(lua, &f, (&g, elapsed))?;
         }
         let owner: Table = g.raw_get("_parent")?;
         let base = match g.raw_get::<Option<f64>>("_base_alpha")? {
@@ -532,7 +543,7 @@ pub(super) fn tick(lua: &Lua, elapsed: f32) -> mlua::Result<()> {
         if time >= duration && looping == "NONE" {
             g.raw_set("_playing", false)?;
             restore(lua, &g)?;
-            fire(&g, "OnFinished")?;
+            fire(lua, &g, "OnFinished")?;
         }
     }
     Ok(())

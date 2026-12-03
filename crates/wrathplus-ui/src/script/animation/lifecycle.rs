@@ -1,9 +1,10 @@
 //! Traverse crossed animation boundaries, including ticks spanning multiple loop legs.
 use super::fire;
-use mlua::Table;
+use mlua::{Lua, Table};
 use std::collections::BTreeMap;
 
 pub(super) fn advance(
+    lua: &Lua,
     g: &Table,
     animations: &[Table],
     slots: &BTreeMap<u32, f64>,
@@ -52,14 +53,14 @@ pub(super) fn advance(
             {
                 continue;
             }
-            fire(&animations[i], event)?;
+            fire(lua, &animations[i], event)?;
             if !g.raw_get::<bool>("_playing")? {
                 return Ok(());
             }
         }
         let boundary = origin + duration;
         if looping != "NONE" && duration > 0.0 && boundary > previous && boundary <= time {
-            fire(g, "OnLoop")?;
+            fire(lua, g, "OnLoop")?;
             if !g.raw_get::<bool>("_playing")? {
                 return Ok(());
             }
@@ -124,5 +125,9 @@ mod tests {
         s.run("f=CreateFrame('Frame');g=f:CreateAnimationGroup();a=g:CreateAnimation();a:SetDuration(1);b=g:CreateAnimation();b:SetOrder(2);b:SetDuration(1);events='';a:SetScript('OnFinished',function() events=events..'a';g:Stop() end);b:SetScript('OnPlay',function() events=events..'b' end);g:SetScript('OnFinished',function() events=events..'g' end);g:Play()").unwrap();
         s.tick(3.0);
         assert_eq!(s.eval::<String>("return events").unwrap(), "a");
+        // An animation script's raise reaches the error handler, not only the host's log.
+        s.run("Heard=0 seterrorhandler(function() Heard=Heard+1 end) g:SetScript('OnUpdate',function() error('x') end) g:Play()").unwrap();
+        s.tick(0.1);
+        assert_eq!(s.eval::<i64>("return Heard").unwrap(), 1);
     }
 }
