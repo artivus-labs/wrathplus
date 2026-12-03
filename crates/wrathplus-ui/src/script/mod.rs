@@ -164,6 +164,7 @@ mod pointer;
 mod pvp;
 mod quest;
 mod quest_log;
+mod raise;
 pub(crate) mod region;
 mod region_map;
 mod reputation;
@@ -702,6 +703,7 @@ impl UiScript {
                 move |_, _| budget.charge(),
             )?;
             stdlib::install_wrath_budget_guards(&lua, instruction_budget.clone())?;
+            raise::install(&lua, instruction_budget.clone())?;
         }
         lua.set_app_data(Model::new());
         // Before anything can fire a handler and while no app-data borrow is held, as the
@@ -1517,7 +1519,7 @@ impl UiScript {
             return;
         };
         for msg in pending {
-            if let Err(e) = handler.call::<()>(msg) {
+            if let Err(e) = raise::call_handler(&self.lua, &handler, msg) {
                 self.model_mut()
                     .errors
                     .push(format!("error handler itself failed: {e}"));

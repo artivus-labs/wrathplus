@@ -212,10 +212,11 @@ fn fire(
     // when the guard drops, unwinds included.
     let _fire =
         super::handler_prof::armed().then(|| super::handler_prof::Fire::open(lua, id, script));
-    invoke_handler(lua, wrapper, &func, event_name, extra)
+    invoke_with_arguments(lua, wrapper, &func, event_name, extra, true)
 }
 
-/// Invoke one engine handler with build 12340's ABI.
+/// Invoke one engine handler with build 12340's ABI, for the loader's `OnLoad`: its error rides
+/// the load report's text to the deferred dispatch, so the handler does not hear it at the raise.
 pub(crate) fn invoke_handler(
     lua: &Lua,
     wrapper: Table,
@@ -223,7 +224,7 @@ pub(crate) fn invoke_handler(
     event_name: Option<&str>,
     extra: Vec<Value>,
 ) -> mlua::Result<()> {
-    invoke_with_arguments(lua, wrapper, func, event_name, extra)
+    invoke_with_arguments(lua, wrapper, func, event_name, extra, false)
 }
 
 /// Build 12340's handler ABI (`0x819ea0`): `self`, then the event name for `OnEvent`, then the
@@ -237,6 +238,7 @@ fn invoke_with_arguments(
     func: &Function,
     event_name: Option<&str>,
     extra: Vec<Value>,
+    at_raise: bool,
 ) -> mlua::Result<()> {
     let g = lua.globals();
     let saved_this: Value = g.get("this")?;
@@ -268,7 +270,10 @@ fn invoke_with_arguments(
         args.push_back(v);
     }
     args.extend(extra);
-    let outcome = func.call::<()>(args);
+    let outcome = match at_raise {
+        true => super::raise::protected_call(lua, func, args),
+        false => func.call::<()>(args),
+    };
 
     g.set("this", saved_this)?;
     if let Some(v) = saved_event {

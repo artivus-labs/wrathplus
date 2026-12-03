@@ -196,10 +196,37 @@ fn a_chosen_error_handler_hears_engine_caught_errors_and_none_leaves_the_host_ch
     );
 
     // A chosen handler gets the message, and the host channel still records it.
-    s.run("caught = {} seterrorhandler(function(msg) table.insert(caught, msg) end)")
-        .unwrap();
+    s.run(
+        "caught = {} seterrorhandler(function(msg) table.insert(caught, msg) \
+         Stack2, Stack3, Stack4 = debugstack(2), debugstack(3), debugstack(4) end)",
+    )
+    .unwrap();
     s.fire_event("ERROR_PROBE", vec![]);
+    // It runs at the raise, as `0x819730` is the engine pcall's `errfunc`: 2 that closure, 3 the
+    // raiser (`error`), 4 the script, as stock `DEBUGLOCALS_LEVEL = 4` counts from a nested handler.
+    assert_eq!(
+        s.eval::<i64>("return #caught").unwrap(),
+        1,
+        "heard before any drain"
+    );
+    let (s2, s3, s4): (String, String, String) = s.eval("return Stack2, Stack3, Stack4").unwrap();
+    assert!(s2.starts_with("[C]: ?\n[C]: in function `error'\n"), "{s2}");
+    assert!(s3.starts_with("[C]: in function `error'"), "{s3}");
+    assert!(
+        s4.starts_with("[string \"(chunk)\"]:1: in function <[string \"(chunk)\"]:1>\n"),
+        "{s4}"
+    );
+    // A coroutine's error is its `resume`'s business; the handler hears nothing.
+    s.run(
+        "local co = coroutine.create(function() error('in a coroutine') end) coroutine.resume(co)",
+    )
+    .unwrap();
     s.dispatch_script_errors_to_handler();
+    assert_eq!(
+        s.eval::<i64>("return #caught").unwrap(),
+        1,
+        "once: the drain adds none"
+    );
     assert_eq!(
         s.eval::<String>("return caught[1]").unwrap(),
         "[string \"(chunk)\"]:1: boom from a handler",
@@ -230,12 +257,24 @@ fn a_widget_handler_error_reaches_the_chosen_error_handler() {
          sl:SetValue(5)",
     )
     .unwrap();
-    s.dispatch_script_errors_to_handler();
+    // A non-string value reads `UNKNOWN ERROR` (`0x819747`); a verb's raise is its string.
+    s.run(
+        "local t = CreateFrame('Button') t:SetScript('OnClick', function() error({}) end) t:Click() \
+         local u = CreateFrame('Button') u:SetScript('OnClick', function() seterrorhandler(1) end) \
+         u:Click()",
+    )
+    .unwrap();
     let caught = s
         .eval::<String>("return table.concat(caught, ' | ')")
         .unwrap();
     assert!(caught.contains("click boom"), "OnClick: {caught}");
     assert!(caught.contains("slide boom"), "OnValueChanged: {caught}");
+    assert!(
+        caught.ends_with(
+            " | UNKNOWN ERROR | [string \"(chunk)\"]:1: Usage: seterrorhandler(errfunc)"
+        ),
+        "heard at the raise, before any drain: {caught}"
+    );
 }
 
 /// `fire_global` carries `UPDATE_FACTION` from the faction-header verbs.
@@ -260,7 +299,7 @@ fn an_error_handler_that_errors_does_not_recurse() {
     let mut s = crate::script::UiScript::new().unwrap();
     s.set_screen_size(1024.0, 768.0);
     s.run(
-        "seterrorhandler(function() error('the handler is broken too') end) \
+        "Count = 0 seterrorhandler(function() Count = Count + 1 error('the handler is broken too') end) \
          local f = CreateFrame('Frame') \
          f:RegisterEvent('ERROR_PROBE') \
          f:SetScript('OnEvent', function() error('original fault') end)",
@@ -268,6 +307,11 @@ fn an_error_handler_that_errors_does_not_recurse() {
     .unwrap();
     s.fire_event("ERROR_PROBE", vec![]);
     s.dispatch_script_errors_to_handler();
+    assert_eq!(
+        s.eval::<i64>("return Count").unwrap(),
+        1,
+        "run once, not to the C-stack limit"
+    );
     let errors = s.take_errors();
     assert!(
         errors.iter().any(|e| e.contains("original fault")),
@@ -283,5 +327,36 @@ fn an_error_handler_that_errors_does_not_recurse() {
     assert!(
         s.take_errors().is_empty(),
         "nothing recurses: the queue drained and the handler failure did not re-enter it"
+    );
+    s.fire_event("ERROR_PROBE", vec![]);
+    assert_eq!(
+        s.eval::<i64>("return Count").unwrap(),
+        2,
+        "and the next error still reaches it"
+    );
+}
+
+/// A Rust panic under an engine call stays a panic: the message handler never feeds it to Lua.
+#[test]
+fn a_rust_panic_under_a_handler_still_panics() {
+    let mut s = crate::script::UiScript::new().unwrap();
+    let boom = s
+        .lua()
+        .create_function(|_, ()| -> mlua::Result<()> { panic!("verb bug") });
+    s.lua().globals().set("PanicProbe", boom.unwrap()).unwrap();
+    s.run(
+        "Heard = 0 seterrorhandler(function() Heard = Heard + 1 end) \
+         local f = CreateFrame('Frame') f:RegisterEvent('ERROR_PROBE') \
+         f:SetScript('OnEvent', function() PanicProbe() end)",
+    )
+    .unwrap();
+    let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.fire_event("ERROR_PROBE", vec![])
+    }));
+    assert!(fired.is_err(), "the panic propagates");
+    assert_eq!(
+        s.eval::<i64>("return Heard").unwrap(),
+        0,
+        "and no handler heard it"
     );
 }

@@ -123,6 +123,14 @@ fn error_message_is_the_installed_handler_and_the_host_channel_stays_sighted() {
     s.run("BrokenProbe = CreateFrame('Frame') BrokenProbe:RegisterEvent('ERROR_PROBE') BrokenProbe:SetScript('OnEvent', function() error('fault') end)")
         .unwrap();
     s.fire_event("ERROR_PROBE", vec![]);
+    // Filed at the raise, the stack from `DEBUGLOCALS_LEVEL = 4` on: the raiser, then the script.
+    let filed = "return #ScriptErrorsFrame.order, ScriptErrorsFrame.order[2]";
+    let (n, stack): (i64, String) = s.eval(filed).unwrap();
+    assert_eq!(n, 2, "filed before any drain");
+    assert!(
+        stack.starts_with("[C]: in function `error'\n[string \"(chunk)\"]:1: in function <"),
+        "{stack}"
+    );
     assert!(
         s.errors().iter().any(|e| e.contains("fault")),
         "engine-caught errors stay on the host channel: {:?}",
@@ -132,9 +140,13 @@ fn error_message_is_the_installed_handler_and_the_host_channel_stays_sighted() {
     s.tick(0.016);
     assert_eq!(
         // The frame's own table: `_ScriptErrorsFrame` is a file local (`Blizzard_DebugTools.lua:369`).
-        s.eval::<i64>("return #ScriptErrorsFrame.order").unwrap(),
-        2,
-        "and the dispatch files it beside the first report"
+        s.eval::<i64>(
+            "local n = 0 for i, m in ipairs(ScriptErrorsFrame.messages) do \
+             if m:find('fault', 1, true) then n = n + ScriptErrorsFrame.count[i] end end return n"
+        )
+        .unwrap(),
+        1,
+        "and neither the drain nor the next frame files it again"
     );
 }
 

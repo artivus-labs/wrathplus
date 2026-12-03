@@ -19,12 +19,12 @@ mod strings;
 #[path = "stdlib_time.rs"]
 mod time;
 
-pub(super) use guards::{install_wrath_budget_guards, record_load_raise};
+pub(super) use guards::{install_wrath_budget_guards, record_load_raise, stock_message};
 
 /// An mlua error's bare Lua message, as `loadstring` returns it: without the `syntax error: ` or
 /// `runtime error: ` word mlua's `Display` adds and the reference never does.
 pub(super) fn lua_message(e: &mlua::Error) -> String {
-    match e {
+    match super::raise::untagged(e) {
         mlua::Error::SyntaxError { message, .. } => message.clone(),
         mlua::Error::RuntimeError(m) => m.clone(),
         other => other.to_string(),
@@ -467,31 +467,28 @@ fn traceback_frame(d: &mlua::Debug) -> String {
 /// Frames print while the level is `<= start + count1` (`0x703857`, `jbe`); then a failed
 /// `getstack(level + count2)` probe prints that level as an ordinary frame, else `"...\n"` and
 /// the last `count2` follow. So `count1 = 1` gives two frames on a two-deep stack, not one.
+/// Levels count as the reference's do ([`super::raise::reference_levels`]).
 fn traceback_frames(lua: &Lua, start: usize, count1: usize, count2: usize) -> String {
+    let levels = super::raise::reference_levels(lua);
+    let exists = |level: usize| level < levels.len();
     let mut out = String::new();
     let mut level = start;
     let mut first_part = true;
-    while lua.inspect_stack(level, |_| ()).is_some() {
+    while exists(level) {
         level = level.saturating_add(1);
         if level > start.saturating_add(count1) && first_part {
             first_part = false;
-            if lua
-                .inspect_stack(level.saturating_add(count2), |_| ())
-                .is_none()
-            {
+            if !exists(level.saturating_add(count2)) {
                 level = level.saturating_sub(1); // nothing to elide: print this level after all
             } else {
                 out.push_str("...\n");
-                while lua
-                    .inspect_stack(level.saturating_add(count2), |_| ())
-                    .is_some()
-                {
+                while exists(level.saturating_add(count2)) {
                     level = level.saturating_add(1);
                 }
             }
             continue;
         }
-        if let Some(f) = lua.inspect_stack(level.saturating_sub(1), traceback_frame) {
+        if let Some(f) = lua.inspect_stack(levels[level - 1], traceback_frame) {
             out.push_str(&f);
             out.push('\n');
         }

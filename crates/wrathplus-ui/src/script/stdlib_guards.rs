@@ -106,7 +106,9 @@ impl crate::script::Model {
     pub(crate) fn record_script_error_as(&mut self, host: String, e: &mlua::Error) {
         use crate::script::diagnostics::DiagnosticKind;
         self.diagnostics.record(DiagnosticKind::Error, &host);
-        self.pending_error_dispatch.push(stock_message(e));
+        if !crate::script::raise::is_dispatched(e) {
+            self.pending_error_dispatch.push(stock_message(e));
+        }
         self.errors.push(host);
     }
 }
@@ -117,8 +119,10 @@ impl crate::script::Model {
 /// `"@%s"` chunk name (`0x818c55`) reads `Interface\AddOns\<Name>\<file>:<line>: `.
 pub(crate) fn record_load_raise(lua: &Lua, host: &str, e: &mlua::Error) {
     crate::script::diagnostics::record_load_failure(lua, host);
-    let mut model = lua.app_data_mut::<crate::script::Model>().expect("model");
-    model.pending_error_dispatch.push(stock_message(e));
+    if !crate::script::raise::is_dispatched(e) {
+        let mut model = lua.app_data_mut::<crate::script::Model>().expect("model");
+        model.pending_error_dispatch.push(stock_message(e));
+    }
 }
 
 impl crate::script::UiScript {
@@ -130,16 +134,16 @@ impl crate::script::UiScript {
 
 /// An mlua error as the string the reference's raise would have left: the root cause's bare
 /// message, positioned at the verb's caller as `luaL_where(L, 1)` would.
-fn stock_message(e: &mlua::Error) -> String {
+pub(in crate::script) fn stock_message(e: &mlua::Error) -> String {
     // Nested callback errors: a verb's raise under a Lua call another verb made. The innermost
     // traceback is the raising verb's own.
-    let (mut root, mut traceback) = (e, "");
+    let (mut root, mut traceback) = (crate::script::raise::untagged(e), "");
     while let mlua::Error::CallbackError {
         cause,
         traceback: t,
     } = root
     {
-        root = cause;
+        root = crate::script::raise::untagged(cause);
         traceback = t;
     }
     match root {
