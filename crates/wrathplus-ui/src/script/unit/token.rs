@@ -187,9 +187,8 @@ impl Model {
         } else if has_prefix(s, "raid") {
             numbered(4, &g.raid)
         } else if has_prefix(s, "boss") {
-            // `0x5ed710`'s table (`[0xc24300]`) is the encounter feed's, which is not built: every
-            // `bossN` names nobody.
-            numbered(4, &[])
+            // `0x5ed710`: the encounter list's slot, within its capacity.
+            numbered(4, &g.boss)
         } else if has_prefix(s, "arenapet") {
             numbered(8, &g.arena_pets)
         } else if has_prefix(s, "arena") {

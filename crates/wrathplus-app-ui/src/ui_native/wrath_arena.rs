@@ -85,6 +85,38 @@ pub(crate) struct SnapshotInputs<'w, 's> {
     stores: Query<'w, 's, &'static ObjectStore>,
 }
 
+impl<'w, 's> SnapshotInputs<'w, 's> {
+    /// The guid-to-object join a [`HeldUnits`]'s relations read.
+    pub(crate) fn lookup(&self) -> crate::target::GuidStores<'_, 'w, 's, 'static> {
+        crate::target::GuidStores {
+            index: self.index.as_deref(),
+            stores: &self.stores,
+        }
+    }
+
+    /// The held-unit snapshotter over these inputs.
+    pub(crate) fn held<'a>(&'a self, lookup: &'a dyn crate::target::StoreLookup) -> HeldUnits<'a> {
+        HeldUnits {
+            names: &self.names,
+            commands: &self.commands,
+            factions: self.factions.as_deref(),
+            reputations: &self.reputations,
+            group: &self.group,
+            self_store: self.me.iter().next(),
+            classes: self.tables.classes(),
+            types: self.tables.types(&self.names),
+            families: self.tables.families(),
+            relations: crate::target::RelationContext::new(Some(&self.names), lookup),
+        }
+    }
+
+    /// The guid's held object.
+    pub(crate) fn store_of(&self, guid: u64) -> Option<&ObjectStore> {
+        let entity = *self.index.as_deref()?.0.get(&guid)?;
+        self.stores.get(entity).ok()
+    }
+}
+
 /// The objects streamed in since the feed last ran, other than us.
 type Created<'w, 's> =
     Query<'w, 's, (&'static ObjectStore, &'static Guid), (Added<ObjectStore>, Without<SelfPlayer>)>;
@@ -127,22 +159,8 @@ fn feed_arena(
     }
     feed.in_arena = in_arena;
 
-    let lookup = crate::target::GuidStores {
-        index: inputs.index.as_deref(),
-        stores: &inputs.stores,
-    };
-    let held = HeldUnits {
-        names: &inputs.names,
-        commands: &inputs.commands,
-        factions: inputs.factions.as_deref(),
-        reputations: &inputs.reputations,
-        group: &inputs.group,
-        self_store: inputs.me.iter().next(),
-        classes: inputs.tables.classes(),
-        types: inputs.tables.types(&inputs.names),
-        families: inputs.tables.families(),
-        relations: crate::target::RelationContext::new(Some(&inputs.names), &lookup),
-    };
+    let lookup = inputs.lookup();
+    let held = inputs.held(&lookup);
 
     if in_arena {
         for (store, guid) in &created {
@@ -212,10 +230,6 @@ fn feed_arena(
     }
 
     let feed = &mut *feed;
-    let store_of = |guid: u64| {
-        let entity = *inputs.index.as_deref()?.0.get(&guid)?;
-        inputs.stores.get(entity).ok()
-    };
     for (prefix, guids, slots) in [
         ("arena", table.arena, &mut feed.opponents),
         ("arenapet", table.pets, &mut feed.pets),
@@ -225,7 +239,7 @@ fn feed_arena(
                 slots.cache[slot] = None;
                 continue;
             }
-            match store_of(guid) {
+            match inputs.store_of(guid) {
                 Some(store) => {
                     slots.streamed[slot] = true;
                     slots.cache[slot] = Some(held.state(store, guid));

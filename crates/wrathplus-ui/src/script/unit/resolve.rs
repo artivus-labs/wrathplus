@@ -36,6 +36,9 @@ pub struct UnitGuids {
     pub arena: [u64; 5],
     /// `arenapetN`'s stored pet, slot N-1 (`0xbe9ef8`), the arena feed's too.
     pub arena_pets: [u64; 5],
+    /// `bossN`'s guid, slot N-1 of the encounter list (`[0xc24300]`, `0x5ed710`): 16 slots while
+    /// it is allocated, none once freed; the encounter feed's, not this push.
+    pub boss: Vec<u64>,
     /// Whether [`parse_unit_token_in`]'s text parse takes Wrath's bases. The VM sets it; the
     /// app's pushes leave it alone.
     pub wrath: bool,
@@ -48,9 +51,9 @@ pub struct UnitGuids {
 impl UnitGuids {
     /// Every token naming `guid`, in the order build 12340's unit-event fan-out lists them
     /// (`0x60bb70`, which `0x60bf60`/`0x60bf10` walk for each `UNIT_*` event): `player`, `pet`,
-    /// the first `partyN`/`partypetN` match, the first `raidN`/`raidpetN` match, `target`, `focus`,
-    /// `mouseover`. Not built (labelled): `vehicle`, `arenaN`/`arenapetN` and `bossN`, which these
-    /// inputs do not carry. A zero guid names nothing.
+    /// the first `partyN`/`partypetN` match, the first `raidN`/`raidpetN` match, the arena slots,
+    /// the first `bossN` match, `target`, `focus`, `mouseover`. Not built (labelled): `vehicle`,
+    /// which these inputs do not carry. A zero guid names nothing.
     pub fn event_tokens(&self, guid: u64) -> Vec<String> {
         let mut out = Vec::new();
         if guid == 0 {
@@ -98,6 +101,10 @@ impl UnitGuids {
                 break;
             }
         }
+        // `0x60be1d`: the encounter slots, over the list's capacity.
+        if let Some(i) = self.boss.iter().position(|&b| b == guid) {
+            out.push(format!("boss{}", i + 1));
+        }
         for (token, slot) in [
             ("target", self.target),
             ("focus", self.focus),
@@ -122,6 +129,14 @@ impl crate::script::UiScript {
         let mut model = self.model_mut();
         model.unit_guids.arena = arena;
         model.unit_guids.arena_pets = pets;
+    }
+
+    /// The encounter feed's list: `bossN`, slot N-1, 0 for an empty slot.
+    pub fn set_boss_units(&mut self, slots: &[u64]) {
+        let mut model = self.model_mut();
+        if model.unit_guids.boss != slots {
+            model.unit_guids.boss = slots.to_vec();
+        }
     }
 }
 
@@ -368,12 +383,13 @@ impl UnitGuids {
     }
 
     /// `next`, keeping what neither the app's unit push nor its zero default may move: the VM's
-    /// dialect flag and the arena feed's slots.
+    /// dialect flag and the arena and encounter feeds' slots.
     pub(crate) fn with_kept(&self, next: &UnitGuids) -> UnitGuids {
         UnitGuids {
             wrath: self.wrath,
             arena: self.arena,
             arena_pets: self.arena_pets,
+            boss: self.boss.clone(),
             ..next.clone()
         }
     }
