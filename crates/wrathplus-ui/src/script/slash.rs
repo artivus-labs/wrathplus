@@ -14,7 +14,7 @@ impl super::UiScript {
         };
         // The rest of the line after the alias and one space, spaces intact: the reference's
         // `strsub(text, strlen(cmdString) + 2)`.
-        if let Err(e) = handler.call::<()>(args.to_string()) {
+        if let Err(e) = super::raise::protected_call(&self.lua, &handler, args) {
             self.model_mut()
                 .record_script_error_as(format!("/{cmd}: {e}"), &e);
         }
@@ -148,6 +148,17 @@ mod tests {
             s.errors().iter().any(|e| e.contains("/boom")),
             "the failure surfaces where every other script error does"
         );
+        s.dispatch_script_errors_to_handler();
+        s.run("Heard = 0 seterrorhandler(function() Heard = Heard + 1 end)")
+            .unwrap();
+        s.run_slash_command("boom", "");
+        assert_eq!(
+            s.eval::<i64>("return Heard").unwrap(),
+            1,
+            "heard at the raise"
+        );
+        s.dispatch_script_errors_to_handler();
+        assert_eq!(s.eval::<i64>("return Heard").unwrap(), 1, "and only then");
     }
 
     /// A host row is an ordinary `SlashCmdList` row that queues its line for the host.

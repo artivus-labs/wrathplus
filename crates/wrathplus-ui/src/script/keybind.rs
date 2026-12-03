@@ -555,7 +555,8 @@ pub(crate) fn run_command(lua: &Lua, command: &str, down: bool) -> mlua::Result<
         .load(body.as_str())
         .set_name(name)
         .set_mode(mlua::ChunkMode::Text)
-        .exec();
+        .into_function()
+        .and_then(|f| super::raise::protected_call(lua, &f, ()));
     g.set("keystate", Value::Nil)?;
     ran.map(|()| true)
 }
@@ -903,6 +904,11 @@ mod tests {
             s.eval::<String>(r#"return GetBindingAction("H")"#).unwrap(),
             "PROBEHIDDEN"
         );
+        // Its body raises (`Hidden` is nil): the error handler hears it at the raise.
+        s.run("Heard = 0 seterrorhandler(function() Heard = Heard + 1 end)")
+            .unwrap();
+        assert!(s.execute_binding("PROBEHIDDEN", true).is_err());
+        assert_eq!(s.eval::<i64>("return Heard").unwrap(), 1);
 
         // A duplicate's header is never read (`0x4b70f1`-`0x4b717e`); a header already in the
         // list is refused and the row files under the open one (`0x4b71c9`-`0x4b7258`); a hidden

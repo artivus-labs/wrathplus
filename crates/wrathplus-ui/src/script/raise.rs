@@ -77,6 +77,20 @@ pub(crate) fn protected_call(lua: &Lua, f: &Function, args: impl IntoLuaMulti) -
     }
 }
 
+/// [`protected_call`] when `at_raise`, else mlua's own call: for a caller whose error reaches the
+/// handler later, as load-report text (the loader) or not at all (a saved-variables file).
+pub(crate) fn call(
+    lua: &Lua,
+    f: &Function,
+    args: impl IntoLuaMulti,
+    at_raise: bool,
+) -> mlua::Result<()> {
+    match at_raise {
+        true => protected_call(lua, f, args),
+        false => f.call(args),
+    }
+}
+
 /// The stack levels, from the caller's own frame up, that the reference has: each
 /// [`protected_call`] C frame left out, as 12340's C callers of Lua leave none on the stack.
 pub(super) fn reference_levels(lua: &Lua) -> Vec<usize> {

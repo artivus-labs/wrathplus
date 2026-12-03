@@ -1065,17 +1065,26 @@ impl UiScript {
     /// [`UiScript::run`] over a file's bytes: the reference hands the file (`0x704bc0`) to
     /// `luaL_loadbuffer` (`0x6f5690`) unconverted, so a cp1252 file's literals keep their bytes.
     /// Its compiler's UTF-8 BOM strip and `#`-line skip apply here ([`crate::source::chunk`]).
+    /// The host's own chunk: a raise is returned, not heard by the error handler.
     pub fn run_chunk(&self, chunk: &[u8]) -> mlua::Result<()> {
-        self.run_chunk_named(chunk, "(chunk)")
+        self.lua
+            .load(crate::source::chunk(chunk))
+            .set_name("(chunk)")
+            .set_mode(mlua::ChunkMode::Text)
+            .exec()
     }
 
-    /// Run a chunk under the name the 1.12 client gives it ([`addon_chunk_name`] for addon files).
+    /// Run a file under the name the client gives it ([`addon_chunk_name`] for addon files), as
+    /// the file loader `0x818c40` does: a raise reaches the error handler at once (`0x818d6c`), a
+    /// compile failure is the caller's to report.
     pub fn run_chunk_named(&self, chunk: &[u8], name: &str) -> mlua::Result<()> {
-        self.lua
+        let f = self
+            .lua
             .load(crate::source::chunk(chunk))
             .set_name(name)
             .set_mode(mlua::ChunkMode::Text)
-            .exec()
+            .into_function()?;
+        raise::protected_call(&self.lua, &f, ())
     }
 
     /// Run an addon file with the selected client build's chunk arguments.
@@ -1088,7 +1097,7 @@ impl UiScript {
         chunk: &[u8],
         name: &str,
     ) -> mlua::Result<()> {
-        addon::run_addon_chunk(self.lua(), addon_name, chunk, name)
+        addon::run_addon_chunk(self.lua(), addon_name, chunk, name, true)
     }
 
     /// Load and evaluate a Lua chunk, returning its result: for tests and one-shot queries.

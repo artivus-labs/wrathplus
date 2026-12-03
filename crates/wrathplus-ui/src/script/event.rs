@@ -270,10 +270,7 @@ fn invoke_with_arguments(
         args.push_back(v);
     }
     args.extend(extra);
-    let outcome = match at_raise {
-        true => super::raise::protected_call(lua, func, args),
-        false => func.call::<()>(args),
-    };
+    let outcome = super::raise::call(lua, func, args, at_raise);
 
     g.set("this", saved_this)?;
     if let Some(v) = saved_event {
