@@ -182,3 +182,41 @@ fn a_frame_reparented_out_mid_walk_does_not_derail_it() {
     assert_eq!(log, ["MoveA", "MoveB", "MoveC"]);
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
+
+/// The Button hide override (`0x7791e0`) releases before the base notify visits children.
+#[test]
+fn child_onhide_sees_its_parent_button_released() {
+    let s = script();
+    s.run(
+        r#"
+        log = {}
+        for _, mode in ipairs({"held", "locked", "disabled"}) do
+            local p = CreateFrame("Button")
+            local c = CreateFrame("Frame", nil, p)
+            p:SetButtonState("PUSHED", mode == "locked" and 1 or 0)
+            if mode == "disabled" then p:Disable() end
+            c:SetScript("OnHide", function()
+                table.insert(log, mode .. ":child:" .. p:GetButtonState())
+                assert(not p:IsVisible())
+            end)
+            p:SetScript("OnHide", function()
+                table.insert(log, mode .. ":parent:" .. p:GetButtonState())
+            end)
+            p:Hide()
+        end
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        s.eval::<Vec<String>>("return log").unwrap(),
+        [
+            "held:child:NORMAL",
+            "held:parent:NORMAL",
+            "locked:child:PUSHED",
+            "locked:parent:PUSHED",
+            "disabled:child:DISABLED",
+            "disabled:parent:DISABLED",
+        ]
+    );
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
