@@ -175,7 +175,6 @@ impl Plugin for NetPlugin {
             .add_message::<TeleportMessage>()
             .add_message::<FieldChanged>()
             .add_message::<FieldWritten>()
-            .init_resource::<PetUsabilityWrites>()
             .add_message::<StandingChanged>()
             .add_message::<MemberDeactivated>()
             .add_message::<SelfMoveMessage>()

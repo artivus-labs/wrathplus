@@ -53,7 +53,8 @@ fn gameobject_despawn_anim(guid: u64, commands: &mut Commands, index: &GuidIndex
 /// `crate::motion`, registered after these.
 pub(super) fn register(app: &mut App) {
     use SessionEventKind as K;
-    app.net_handler(K::ObjectCreate, on_object_create)
+    app.init_resource::<super::PetUsabilityWrites>()
+        .net_handler(K::ObjectCreate, on_object_create)
         .net_handler(K::ItemCreate, on_item)
         .net_handler(K::ItemTemplate, on_item)
         .net_handler(K::ItemTime, on_item)
