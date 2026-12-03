@@ -53,6 +53,9 @@ pub(crate) struct State {
     player: Option<(f32, f32)>,
     /// Each logged quest's quest-log header zone, walked up to its top `AreaTable` zone.
     zones: Vec<(u32, u32)>,
+    /// The icon overlap and push distances (`0xad1014`, `0xad1018`), `None` at their 12 and 18.
+    /// Labelled: the icons here are not pushed apart, so nothing reads them.
+    overlap: (Option<f32>, Option<f32>),
 }
 
 impl super::UiScript {
@@ -304,6 +307,29 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // QuestPOIUpdateIcons() (`0x5e5740` → `0x5e2eb0`, labelled: unread): the icons are computed
     // on read here.
     set(lua, "QuestPOIUpdateIcons", |_, _| Ok(MultiValue::new()))?;
+    // QuestPOIUpdateTexture binds the shared `xor eax, eax; ret` (`0x8e5250`).
+    set(lua, "QuestPOIUpdateTexture", |_, _| Ok(MultiValue::new()))?;
+    // SetPOIIconOverlapDistance(n) (`0x5dfb00`) stores n as a float; the push distance
+    // (`0x5dfb40`) stores only an n at or past it (`0x5dfb7e`), so not a NaN.
+    for (name, push) in [
+        ("SetPOIIconOverlapDistance", false),
+        ("SetPOIIconOverlapPushDistance", true),
+    ] {
+        let usage = format!("Usage: {name}(index)");
+        set(lua, name, move |lua, args| {
+            let Some(n) = lua.coerce_number(arg(&args, 0))? else {
+                return Err(mlua::Error::runtime(usage.clone()));
+            };
+            let mut m = lua.app_data_mut::<Model>().expect("model app_data");
+            let overlap = &mut m.wrath_quest_poi.overlap;
+            if !push {
+                overlap.0 = Some(n as f32);
+            } else if n >= f64::from(overlap.0.unwrap_or(12.0)) {
+                overlap.1 = Some(n as f32);
+            }
+            Ok(MultiValue::new())
+        })?;
+    }
     // GetQuestPOILeaderBoard(objective, questIndex) (`0x5e6650`) → text, type, finished (1/nil);
     // three nils for a header or a miss.
     set(lua, "GetQuestPOILeaderBoard", |lua, args| {
@@ -528,12 +554,30 @@ mod tests {
             "select(1, GetQuestPOILeaderBoard(1, 2)) == 'Wolves: 2/5' and select(3, GetQuestPOILeaderBoard(2, 2)) == 1",
             "select('#', GetQuestPOILeaderBoard(1, 1)) == 3 and GetQuestPOILeaderBoard(1, 1) == nil",
             "SortQuestWatches() == false and select('#', QuestPOIUpdateIcons()) == 0",
+            "select('#', QuestPOIUpdateTexture()) == 0",
+            "select('#', SetPOIIconOverlapDistance(20)) == 0",
+            "select('#', SetPOIIconOverlapPushDistance(19)) == 0",
         ] {
             assert!(s.eval::<bool>(&format!("return {check}")).unwrap(), "{check}");
         }
+        assert_eq!(
+            s.model_mut().wrath_quest_poi.overlap,
+            (Some(20.0), None),
+            "19 < 20"
+        );
+        s.run("SetPOIIconOverlapPushDistance(20)").unwrap();
+        assert_eq!(
+            s.model_mut().wrath_quest_poi.overlap.1,
+            Some(20.0),
+            "equal stores"
+        );
         assert!(
             s.run("QuestPOIGetIconInfo()").is_err() && s.run("GetQuestPOILeaderBoard()").is_err()
         );
+        let e = s.run("SetPOIIconOverlapPushDistance()").unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("Usage: SetPOIIconOverlapPushDistance(index)"));
     }
 
     #[test]

@@ -607,65 +607,7 @@ pub(in crate::script) fn install_wrath(lua: &Lua) -> mlua::Result<()> {
             })
         })?,
     )?;
-    // SetTradeSkillItemLevelFilter(minLevel, maxLevel) (`0x5dd090` → `0x5dd030`): a change
-    // rebuilds the list and fires `TRADE_SKILL_UPDATE`.
-    g.set(
-        "SetTradeSkillItemLevelFilter",
-        lua.create_function(|lua, args: MultiValue| {
-            let num = |i: usize| {
-                args.get(i)
-                    .and_then(|v| lua.coerce_integer(v.clone()).ok().flatten())
-            };
-            let (Some(min), Some(max)) = (num(0), num(1)) else {
-                return Err(mlua::Error::runtime(
-                    "Usage: SetTradeSkillItemLevelFilter(minLevel, maxLevel)",
-                ));
-            };
-            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            if model.trade_skill_level_filter != (min, max) {
-                model.trade_skill_level_filter = (min, max);
-                model.trade_skill_touched = true;
-            }
-            Ok(())
-        })?,
-    )?;
-    // SetTradeSkillItemNameFilter(text) (`0x5dd070` → `0x5dcf60`): nil or "" clears; a change
-    // fires `TRADE_SKILL_FILTER_UPDATE`.
-    g.set(
-        "SetTradeSkillItemNameFilter",
-        lua.create_function(|lua, args: MultiValue| {
-            let text = match args.front() {
-                Some(Value::String(s)) => Some(s.to_string_lossy()),
-                Some(v @ (Value::Integer(_) | Value::Number(_))) => lua
-                    .coerce_string(v.clone())
-                    .ok()
-                    .flatten()
-                    .map(|s| s.to_string_lossy()),
-                _ => None,
-            }
-            .filter(|t| !t.is_empty())
-            .map(|t| t.to_lowercase());
-            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            if model.trade_skill_name_filter != text {
-                model.trade_skill_name_filter = text;
-                model.trade_skill_filter_touched = true;
-            }
-            Ok(())
-        })?,
-    )?;
-    // TradeSkillOnlyShowMakeable(flag) (`0x5dd3e0`).
-    g.set(
-        "TradeSkillOnlyShowMakeable",
-        lua.create_function(|lua, args: MultiValue| {
-            let on = binding_abi::bool_or_default(args.front(), false);
-            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-            if model.trade_skill_only_makeable != on {
-                model.trade_skill_only_makeable = on;
-                model.trade_skill_touched = true;
-            }
-            Ok(())
-        })?,
-    )?;
+    super::filters::install(lua)?;
     g.set(
         "StopTradeSkillRepeat",
         lua.create_function(|lua, ()| {

@@ -28,6 +28,7 @@ pub(crate) fn feed_targeting_to_vm(
         let last = last.get(&script);
         script.set_spell_targeting(targeting.active());
         script.set_item_pick_armed(targeting.wants(TargetingWants::Item));
+        script.set_glyph_pick_armed(targeting.glyph_wait().is_some());
         // `SpellCanTargetUnit(unit)`: the VM resolves the token to a guid (`0x6e6d3a`), and
         // `0x6e6460`'s unit leg answers for that guid. The units to ask are the held ones the
         // resolver's inputs list, the `target` chains' included.

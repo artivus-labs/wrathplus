@@ -2,8 +2,8 @@
 //! FrameXML dependencies and fed a synthetic service list.
 
 use wrathplus_ui::script::{
-    ExtractedQuad, QuadContent, ScriptValue, SoundRequest, TrainerAbilityReq, TrainerService,
-    TrainerServiceCategory, TrainerSkillReq, TrainerState, UiScript,
+    ExtractedQuad, QuadContent, ScriptValue, SoundRequest, TrainerAbilityReq, TrainerIntent,
+    TrainerService, TrainerServiceCategory, TrainerSkillReq, TrainerState, UiScript,
 };
 
 use super::test_ui::load_ui as load_xml;
@@ -261,8 +261,8 @@ fn shipped_trainer_frame_drives_end_to_end() {
 
     s.run("BuyTrainerService(GetTrainerSelectionIndex())")
         .unwrap();
-    assert_eq!(s.take_trainer_buys(), vec![78]);
-    assert!(s.take_trainer_buys().is_empty(), "drained");
+    assert_eq!(s.take_trainer_intents(), vec![TrainerIntent::Buy(78)]);
+    assert!(s.take_trainer_intents().is_empty(), "drained");
 
     // Thunder Clap (row 6) is available but unaffordable: Train disables and the cost reddens.
     s.run("ClassTrainerSkillButton_OnClick(ClassTrainerSkill6, 'LeftButton')")
@@ -992,8 +992,8 @@ fn learning_a_spell_takes_the_detail_pane_with_it_instead_of_stranding_the_last_
     );
     s.run("ClassTrainerTrainButton:Click()").unwrap();
     assert_eq!(
-        s.take_trainer_buys(),
-        vec![78],
+        s.take_trainer_intents(),
+        vec![TrainerIntent::Buy(78)],
         "the Train button bought the selected row"
     );
 

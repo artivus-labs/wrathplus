@@ -5,7 +5,7 @@
 //! keeps a service when `mask & 1 << state` is set, with the state as [`TrainerServiceCategory`]'s
 //! filter slot. The setter (`0x595ec0`) is the CVar's only writer, and no list packet resets it.
 
-use mlua::{Lua, Value};
+use mlua::{Lua, MultiValue, Value};
 
 use super::super::cvars::{set_from_engine, sstr_to_int, CvarSlot};
 use super::super::{binding_abi, Model};
@@ -111,7 +111,69 @@ pub(super) fn register(lua: &Lua, g: &mlua::Table) -> mlua::Result<()> {
             },
         )?,
     )?;
+    // The skill-line filter (`0xc0e4ac`), a plain mask by line index that each list resets.
+    // GetTrainerSkillLineFilter(index) (`0x593eb0`): `<= 0` asks whether every line shows.
+    g.set(
+        "GetTrainerSkillLineFilter",
+        lua.create_function(|lua, index: Value| {
+            let usage = "Usage: GetTrainerSkillLineFilter(index)";
+            let i = binding_abi::ftol_arg(lua, index, usage)?.wrapping_sub(1);
+            let (mask, lines) = line_mask(&lua.app_data_ref::<Model>().expect("model app_data"));
+            let on = |b: i32| mask & 1u32.wrapping_shl(b as u32) != 0;
+            if i >= lines {
+                return Err(mlua::Error::runtime(
+                    "Bad skill line in GetTrainerSkillLineFilter",
+                ));
+            }
+            Ok(binding_abi::flag(if i < 0 {
+                (0..lines).all(on)
+            } else {
+                on(i)
+            }))
+        })?,
+    )?;
+    // SetTrainerSkillLineFilter(index [, on, exclusive]) (`0x596010`): `<= 0` shows every line;
+    // else `on` must be a number, and a non-zero numeric `exclusive` shows the line alone.
+    g.set(
+        "SetTrainerSkillLineFilter",
+        lua.create_function(|lua, args: MultiValue| {
+            let arg = |n: usize| args.get(n).cloned().unwrap_or(Value::Nil);
+            let usage = "Usage: SetTrainerSkillLineFilter(index [, on\\off, exclusive])";
+            let i = binding_abi::ftol_arg(lua, arg(0), usage)?.wrapping_sub(1);
+            let (mask, lines) = line_mask(&lua.app_data_ref::<Model>().expect("model app_data"));
+            let new = if i < 0 {
+                u32::MAX
+            } else if i >= lines {
+                return Err(mlua::Error::runtime(
+                    "Bad skill line in SetTrainerSkillLineFilter",
+                ));
+            } else {
+                let missing = "Missing on//off parameter in SetTrainerSkillLineFilter";
+                let bit = 1u32.wrapping_shl(i as u32);
+                if binding_abi::ftol_arg(lua, arg(1), missing)? == 0 {
+                    mask & !bit
+                } else if lua
+                    .coerce_number(arg(2))?
+                    .is_some_and(|n| binding_abi::ftol(n) != 0)
+                {
+                    bit
+                } else {
+                    mask | bit
+                }
+            };
+            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+            model.trainer_line_mask = new;
+            queue_trainer_update(&mut model);
+            Ok(())
+        })?,
+    )?;
     Ok(())
+}
+
+/// The skill-line mask and the open trainer's line count (`0xc0e4a4`).
+fn line_mask(model: &Model) -> (u32, i32) {
+    let lines = model.trainer.as_ref().map_or(0, |t| t.groups.len());
+    (model.trainer_line_mask, lines as i32)
 }
 
 #[cfg(test)]

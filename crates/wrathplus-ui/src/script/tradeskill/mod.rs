@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 mod api;
+mod filters;
 mod view;
 
 #[cfg(test)]
@@ -144,6 +145,10 @@ impl super::UiScript {
             }
             Some(s) => {
                 if model.trade_skill_last_line != s.line {
+                    // `0x5de28e`: the name, level and makeable filters clear; skill-ups is kept.
+                    model.trade_skill_name_filter = None;
+                    model.trade_skill_level_filter = (0, 0);
+                    model.trade_skill_only.0 = false;
                     model.trade_skill_collapsed.clear();
                     model.trade_skill_subclass_hidden.clear();
                     model.trade_skill_invslot_mask = u32::MAX;
@@ -183,9 +188,9 @@ impl super::UiScript {
     }
 
     /// Whether a filter or fold changed since the last drain. The reference re-sorts and fires
-    /// `TRADE_SKILL_UPDATE` (event `0x13a`) inside the call (`0x4fd710`, `0x4fd730`, `0x4fd750`);
-    /// the app fires it the same frame, and the stock filter and collapse-all clicks repaint only
-    /// off that event.
+    /// `TRADE_SKILL_UPDATE` (event `0x12c`) inside the call (`0x5dcc40`, then `0x81b530`, as
+    /// `0x5dd3e0` does); the app fires it the same frame, and the stock filter and collapse-all
+    /// clicks repaint only off that event.
     pub fn take_trade_skill_touched(&mut self) -> bool {
         std::mem::take(&mut self.model_mut().trade_skill_touched)
     }

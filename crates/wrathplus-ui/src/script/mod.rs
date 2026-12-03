@@ -297,6 +297,7 @@ mod wrath_skills;
 mod wrath_spellbook;
 mod wrath_totems;
 mod wrath_vehicle;
+mod wrath_vehicle_power;
 pub use wrath_arena::{
     ArenaMemberView, ArenaTeamInfoView, ArenaTeamStatsView, ArenaTeamView, InspectArenaTeamView,
 };
@@ -465,8 +466,8 @@ pub use tooltip_spell::SpellTooltipView;
 pub use trade::{TradeSideState, TradeSlotItem, TradeState, TRADE_SLOTS};
 pub use tradeskill::{TradeSkillDifficulty, TradeSkillReagent, TradeSkillRecipe, TradeSkillState};
 pub use trainer::{
-    TrainerAbilityReq, TrainerGroup, TrainerService, TrainerServiceCategory, TrainerSkillReq,
-    TrainerState, TrainerTooltip,
+    TrainerAbilityReq, TrainerGroup, TrainerIntent, TrainerService, TrainerServiceCategory,
+    TrainerSkillReq, TrainerState, TrainerTooltip,
 };
 pub use types::{
     BlendMode, EditAction, EditBoxAdvanceRequest, EditBoxTextUi, EditOutcome, EditUnit,
@@ -818,6 +819,7 @@ impl UiScript {
             wrath_raid_units::install(&lua)?;
             wrath_arena::install(&lua)?;
             wrath_vehicle::install(&lua)?;
+            wrath_vehicle_power::install(&lua)?;
             wrath_pet_stable::install(&lua)?;
             tabard::install_wrath(&lua)?;
             battlefield_queue::install_wrath(&lua)?;

@@ -34,7 +34,8 @@ fn the_flag_readers_read_their_descriptor_bits() {
              and IsXPUserDisabled() == true and UnitIsTappedByAllThreatList('target') == 1 \
              and UnitIsTappedByAllThreatList('player') == nil \
              and IsReferAFriendLinked('target') == nil and UnitIsSameServer('player', 'target') == 1 \
-             and UnitIsPossessed('target') == 1 and UnitIsPossessed('player') == nil"
+             and UnitIsPossessed('target') == 1 and UnitIsPossessed('player') == nil \
+             and GetAllowLowLevelRaid() == nil and GetTaxiBenchmarkMode() == nil"
         )
         .unwrap());
     assert!(s
@@ -43,6 +44,20 @@ fn the_flag_readers_read_their_descriptor_bits() {
         )
         .unwrap());
     assert!(s.run("UnitIsAFK()").is_err());
+    s.set_unit(
+        "player",
+        Some(UnitState {
+            exists: true,
+            has_object: true,
+            is_player: true,
+            player_flags: 0x1_0000,
+            guid: 1,
+            ..Default::default()
+        }),
+    );
+    assert!(s
+        .eval::<bool>("return GetAllowLowLevelRaid() == 1 and GetTaxiBenchmarkMode() == nil")
+        .unwrap());
     // An attackable AFK player reads nil (`0x60cccd`); DND has no such gate.
     let enemy = UnitState {
         exists: true,

@@ -190,6 +190,21 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             })
         })?,
     )?;
+    // GetAllowLowLevelRaid (`0x51d5a0`) and GetTaxiBenchmarkMode (`0x51d100`): the player's
+    // `PLAYER_FLAGS` bits `0x10000` and `0x20000`, 1 or nil, nil without a player.
+    for (name, bit) in [
+        ("GetAllowLowLevelRaid", 0x1_0000),
+        ("GetTaxiBenchmarkMode", 0x2_0000),
+    ] {
+        g.set(
+            name,
+            lua.create_function(move |lua, ()| {
+                let model = lua.app_data_ref::<Model>().expect("model app_data");
+                let player = model.unit("player").filter(|u| u.has_object);
+                Ok(flag(player.is_some_and(|u| u.player_flags & bit != 0)))
+            })?,
+        )?;
+    }
     g.set(
         "UnitIsTappedByAllThreatList",
         lua.create_function(|lua, token: Value| {

@@ -300,6 +300,26 @@ pub(super) fn item(
 /// Unlike GetInboxItem, unavailable links return no Lua values (not one nil).
 pub(in crate::script) fn install(lua: &mlua::Lua) -> mlua::Result<()> {
     install_family(lua)?;
+    // GetSendMailItemLink([index]) (`0x56e3a0`): a non-number is slot 0, a number less one
+    // truncates through `ftol`, unlike `GetSendMailItem`'s rounding, so NaN or anything outside
+    // `i32` misses; a miss answers no values. Labelled: the link is the pickup's, where 12340
+    // builds it from the live item object (`0x61e3a0`).
+    lua.globals().set(
+        "GetSendMailItemLink",
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let n = lua.coerce_number(args.front().cloned().unwrap_or(mlua::Value::Nil))?;
+            let slot = match n {
+                None => Some(0),
+                Some(n) => usize::try_from(super::super::binding_abi::ftol(n - 1.0)).ok(),
+            };
+            let model = lua.app_data_ref::<super::Model>().expect("model");
+            let link = slot.and_then(|slot| model.mail_send_items.get(slot).cloned().flatten());
+            Ok(link
+                .and_then(|it| it.link)
+                .into_iter()
+                .collect::<mlua::Variadic<_>>())
+        })?,
+    )?;
     lua.globals().set(
         "GetInboxItemLink",
         lua.create_function(|lua, args: mlua::MultiValue| {
@@ -428,6 +448,55 @@ mod tests {
             assert!(error
                 .to_string()
                 .contains("Usage: GetInboxItemLink(messageIndex, attachIndex)"));
+        }
+        // The send slots' twin truncates where `GetSendMailItem` rounds (`0x56e3dc`).
+        script.model_mut().mail_send_items[1] = Some(crate::script::CursorItem {
+            bag: 0,
+            slot: 1,
+            item_id: 2589,
+            texture: None,
+            link: Some("sent".into()),
+            count: None,
+            quality: None,
+            equip_slots: Vec::new(),
+            bar_placeable: true,
+        });
+        for (args, n) in [
+            ("2", 1),
+            ("2.9", 1),
+            ("3", 0),
+            ("1", 0),
+            ("0", 0),
+            ("'x'", 0),
+        ] {
+            let values: mlua::MultiValue = script
+                .lua()
+                .load(format!("return GetSendMailItemLink({args})"))
+                .eval()
+                .unwrap();
+            assert_eq!(values.len(), n, "{args}");
+        }
+        // With slot 0 populated, only a non-number or an index truncating to 1 reaches it: `ftol`
+        // makes NaN and anything outside `i32` a miss rather than an alias of slot 0.
+        let first = script.model_mut().mail_send_items[1].clone();
+        script.model_mut().mail_send_items[0] = first;
+        for (args, n) in [
+            ("0/0", 0),
+            ("4294967297", 0),
+            ("'1e300'", 0),
+            ("-1e300", 0),
+            ("", 1),
+            ("'x'", 1),
+            ("1.9", 1),
+            ("0.5", 1),
+            ("-0.5", 0),
+        ] {
+            let values: mlua::MultiValue = script
+                .lua()
+                .load(format!("return GetSendMailItemLink({args})"))
+                .eval()
+                .unwrap();
+            assert_eq!(values.len(), n, "slot 0 populated: {args}");
         }
         script.set_wrath_mail(None);
         assert!(script
