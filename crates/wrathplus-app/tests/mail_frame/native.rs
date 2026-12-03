@@ -11,22 +11,28 @@ pub fn native(state: MailState) -> wrathplus_ui::script::WrathMailInbox {
         rows: state
             .inbox
             .into_iter()
-            .map(|header| WrathMailRow {
-                attachments: (header.item_id != 0)
-                    .then(|| WrathMailAttachment {
-                        slot: 0,
-                        entry: header.item_id,
-                        count: header.item_count,
-                        name: header.item_name.clone(),
-                        texture: header.item_texture.clone(),
-                        quality: header.item_quality,
-                        ..Default::default()
-                    })
-                    .into_iter()
-                    .collect(),
-                header,
-                kind: 0,
-                sender_guid: 0,
+            .map(|mut header| {
+                // An invoice is an auction notice, whose text the app's snapshot nils (`0x570c6d`).
+                if header.is_invoice {
+                    header.body = None;
+                }
+                WrathMailRow {
+                    attachments: (header.item_id != 0)
+                        .then(|| WrathMailAttachment {
+                            slot: 0,
+                            entry: header.item_id,
+                            count: header.item_count,
+                            name: header.item_name.clone(),
+                            texture: header.item_texture.clone(),
+                            quality: header.item_quality,
+                            ..Default::default()
+                        })
+                        .into_iter()
+                        .collect(),
+                    header,
+                    kind: 0,
+                    sender_guid: 0,
+                }
             })
             .collect(),
     }
@@ -49,10 +55,10 @@ pub fn row(sender: &str, subject: &str, was_read: bool, item_id: u32, cod: u32) 
         can_reply: true,
         is_gm: false,
         body: Some("body".into()),
-        stationery_texture: "STATIONERYTEST".into(),
+        stationery_texture: Some("STATIONERYTEST".into()),
         is_invoice: false,
         invoice: None,
-        has_body: true,
+        is_takeable: true,
         item_id,
         item_name: (item_id != 0).then(|| "Linen Cloth".to_string()),
         item_texture: (item_id != 0).then(|| "Interface\\Icons\\INV_Fabric_Linen_01".to_string()),

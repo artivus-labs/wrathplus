@@ -11,8 +11,8 @@ pub mod mail_message_type {
     pub const CREATURE: u8 = 3;
     /// A GameObject: the sender field is a u32 GameObject entry.
     pub const GAMEOBJECT: u8 = 4;
-    /// A pre-made item mail (a GM or starter mail): no sender field at all.
-    pub const ITEM: u8 = 5;
+    /// A calendar notice: the sender field is a u32 event id; the remover's guid leads the subject.
+    pub const CALENDAR: u8 = 5;
 }
 
 /// `SMSG_SEND_MAIL_RESULT`'s `action` (vmangos `Mail.h` `MailResponseType`).

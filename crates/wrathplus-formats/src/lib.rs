@@ -130,10 +130,10 @@ mod page_text_material;
 pub use page_text_material::{load_page_text_material_catalog, PageTextMaterialCatalog};
 mod packages;
 pub use packages::{load_packages, PackageRow};
+mod mail_template;
+pub use mail_template::{load_mail_templates, MailTemplate, MailTemplateCatalog};
 mod stationery;
-pub use stationery::{
-    load_stationery_catalog, StationeryCatalog, StationeryRow, STATIONERY_DEFAULT,
-};
+pub use stationery::{load_stationery_catalog, StationeryCatalog, StationeryRow};
 mod lock;
 pub use lock::{
     load_lock_catalog, LockCatalog, LockSlot, GO_STATE_ACTIVE, GO_STATE_ACTIVE_ALTERNATIVE,

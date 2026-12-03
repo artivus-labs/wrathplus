@@ -669,11 +669,11 @@ mod family_tests {
             "nil,nil,nil,nil,0,0,0,nil,nil,nil,nil,nil,nil,nil"
         );
         assert_eq!(shape(&s, "GetInboxInvoiceInfo(99)"), "nil,nil,nil,0,0,0,0");
-        let usage = s.run("GetInboxHeaderInfo()").unwrap_err().to_string();
-        assert!(
-            usage.contains("Usage: GetInboxHeaderInfo(index)"),
-            "{usage}"
-        );
+        assert_eq!(shape(&s, "GetInboxText(99)"), "nil,nil,nil,nil");
+        for verb in ["GetInboxHeaderInfo", "GetInboxText"] {
+            let usage = s.run(&format!("{verb}()")).unwrap_err().to_string();
+            assert!(usage.contains(&format!("Usage: {verb}(index)")), "{usage}");
+        }
         let att = |count| Attachment {
             entry: 2589,
             count,
@@ -687,14 +687,25 @@ mod family_tests {
             attachments,
             ..Default::default()
         };
+        // A GM letter whose one stack follows a ghost slot (entry 0, its item row gone).
+        let mut gm = row(vec![Attachment::default(), att(4)]);
+        gm.header.item_count = 1;
+        gm.header.is_gm = true;
+        gm.header.package_icon = Some("NOTE".into());
         s.set_wrath_mail(Some(Inbox {
-            total_count: 2,
-            rows: vec![row(vec![att(5), att(7)]), row(vec![att(3)])],
+            total_count: 3,
+            rows: vec![row(vec![att(5), att(7)]), row(vec![att(3)]), gm],
         }));
         let quantity = |i: u32| {
             s.eval::<Option<i64>>(&format!("return select(14, GetInboxHeaderInfo({i}))"))
                 .unwrap()
         };
-        assert_eq!((quantity(1), quantity(2)), (None, Some(3)));
+        assert_eq!(
+            (quantity(1), quantity(2), quantity(3)),
+            (None, Some(3), Some(4))
+        );
+        // `0x56e5a2` has no stationery test: the GM row's package icon is stock's to drop.
+        let icon = s.eval::<Option<String>>("return (GetInboxHeaderInfo(3))");
+        assert_eq!(icon.unwrap().as_deref(), Some("NOTE"));
     }
 }
