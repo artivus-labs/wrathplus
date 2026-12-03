@@ -113,6 +113,7 @@ fn published_progress_answers_the_achievement_window() {
     ui.run(
         r#"
         assert(CanShowAchievementUI() == false and HasCompletedAnyAchievement() == false)
+        assert(select('#', GetLatestUpdatedStats()) == 0)
         seen = {}
         local f = CreateFrame('Frame')
         for _, e in ipairs({'CRITERIA_UPDATE', 'ACHIEVEMENT_EARNED', 'TRACKED_ACHIEVEMENT_UPDATE', 'RECEIVED_ACHIEVEMENT_LIST'}) do f:RegisterEvent(e) end
@@ -131,6 +132,7 @@ fn published_progress_answers_the_achievement_window() {
         assert(#seen == 4 and is(1, 'TRACKED_ACHIEVEMENT_UPDATE', 40, 401, 7, 60), 'a timed criterion')
         assert(is(2, 'CRITERIA_UPDATE') and is(3, 'RECEIVED_ACHIEVEMENT_LIST') and is(4, 'ACHIEVEMENT_EARNED', 10))
         assert(CanShowAchievementUI() == true and HasCompletedAnyAchievement() == true)
+        assert(GetLatestUpdatedStats() == 401 and select('#', GetLatestUpdatedStats()) == 1)
         local cats = GetCategoryList()
         assert(#cats == 2 and cats[1] == 92 and cats[2] == 81, #cats)
         local into = {}
@@ -203,6 +205,13 @@ fn published_progress_answers_the_achievement_window() {
     "#,
     )
     .unwrap();
+    // `0x5b26d1`: statistics only (category 130 under 1, not 92), newest first, and 400 drops
+    // 401 and 431 drops 430: one per achievement.
+    for id in [420, 100, 430, 431] {
+        ui.wrath_criteria_updated(id, 0);
+    }
+    ui.run("local a, b, c, d = GetLatestUpdatedStats() assert(a == 431 and b == 420 and c == 400 and d == nil)")
+        .unwrap();
 }
 
 #[test]
@@ -245,6 +254,7 @@ fn a_compared_player_joins_the_listing_and_answers_comparisons() {
         assert(GetLatestCompletedComparisonAchievements() == 11)
         assert(GetComparisonCategoryNumAchievements(92) == 1)
         assert(GetComparisonStatistic(40) == '10')
+        assert(GetLatestUpdatedComparisonStats() == 400 and GetLatestUpdatedStats() == nil)
         local order = {}
         for i = 1, 5 do order[i] = GetAchievementInfo(92, i) or 0 end
         assert(table.concat(order, ',') == '10,11,21,12,0', table.concat(order, ','))
@@ -283,8 +293,22 @@ fn a_compared_player_joins_the_listing_and_answers_comparisons() {
     ui.run(
         r#"
         assert(GetComparisonCategoryNumAchievements(92) == 0)
+    "#,
+    )
+    .unwrap();
+    // `0x5b2e00`: theirs keep one per criterion, so 401 stays beside 400; Lua sees five of six.
+    let all = [400, 401, 420, 421, 430, 431].map(|id| (id, 1.into()));
+    let theirs = WrathAchievementProgress {
+        criteria: BTreeMap::from(all),
+        ..Default::default()
+    };
+    ui.set_wrath_achievement_comparison(0x42, theirs);
+    ui.run(
+        r#"
+        assert(table.concat({GetLatestUpdatedComparisonStats()}, ',') == '431,430,421,420,401')
         ClearAchievementComparisonUnit()
         assert(GetComparisonAchievementPoints() == 0)
+        assert(select('#', GetLatestUpdatedComparisonStats()) == 0, 'cleared with the unit')
     "#,
     )
     .unwrap();
