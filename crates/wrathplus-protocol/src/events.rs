@@ -292,6 +292,8 @@ pub enum SessionEvent {
         zone: u32,
         delay_ms: u32,
     },
+    /// `SMSG_SUMMON_CANCEL`, an empty body (build 12340's reader `0x6cbcf0` reads nothing).
+    SummonCancel,
     /// `MSG_TALENT_WIPE_CONFIRM`, `cost` in copper; accepting echoes it, declining sends nothing.
     TalentWipeConfirm {
         trainer: u64,

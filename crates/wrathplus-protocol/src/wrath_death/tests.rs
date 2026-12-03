@@ -53,6 +53,7 @@ fn fixtures() -> Vec<(u16, Vec<u8>, SessionEvent)> {
                 position: [0.0; 3],
             }),
         ),
+        (0x424, vec![], SessionEvent::SummonCancel),
         (0x494, vec![0x01, 0x09], c(Packet::PreResurrect { guid: 9 })),
         (
             0x4b7,

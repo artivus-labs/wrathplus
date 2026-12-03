@@ -12,6 +12,8 @@
 //!   (`0x55f1fa`); the popup re-reads it every frame (`StaticPopup.lua:1746`) until it lands.
 //! - `ConfirmSummon()` (`0x48b770`) checks no deadline, so two Accepts are two packets; vmangos
 //!   ignores the guid and checks its own `m_summon_expire`.
+//! - `CANCEL_SUMMON` (no arguments) fires from four handlers ([`net::on_cancel`]) that leave the
+//!   latch as it is; stock `UIParent.lua` hides the popup on it.
 //!
 //! Deviation: the latch is dropped at session end and an Accept with nothing latched sends
 //! nothing, so no stale or zero guid reaches the server. The reference never clears the guid or
@@ -39,6 +41,9 @@ pub(crate) struct SummonState {
     expires_at: Option<f64>,
     /// A dialog still owed, set per packet: the same warlock summoning twice is two dialogs.
     ask: bool,
+    /// `CANCEL_SUMMON`s owed, one per packet that fires it ([`net::on_cancel`]); none of those
+    /// handlers touches the latch.
+    cancels: u32,
 }
 
 impl SummonState {
@@ -67,8 +72,8 @@ impl SummonState {
     }
 }
 
-/// Push the three getters' answers every frame, and fire `CONFIRM_SUMMON` (no arguments) for an
-/// owed question.
+/// Push the three getters' answers every frame, fire `CONFIRM_SUMMON` (no arguments) for an
+/// owed question, then each owed `CANCEL_SUMMON` (no arguments): a cancel follows its request.
 fn feed_summon(
     script: Option<NonSendMut<UiScript>>,
     mut summon: ResMut<SummonState>,
@@ -81,7 +86,28 @@ fn feed_summon(
     let Some(mut script) = script else {
         return;
     };
+    let cancels = std::mem::take(&mut summon.cancels);
+    feed_question(
+        &mut script,
+        &mut summon,
+        &names,
+        &commands,
+        areas.as_deref(),
+        &time,
+    );
+    for _ in 0..cancels {
+        script.fire_event("CANCEL_SUMMON", Vec::new());
+    }
+}
 
+fn feed_question(
+    script: &mut UiScript,
+    summon: &mut SummonState,
+    names: &NameCache,
+    commands: &NetCommands,
+    areas: Option<&AreaTableRes>,
+    time: &Time<Real>,
+) {
     // The getters' defaults already answer a zeroed bank. Not `pending()`: a zero-guid request
     // still latches and fires in the reference, and must not leave `ask` owed.
     if summon.summoner == 0 && !summon.ask {
@@ -91,14 +117,14 @@ fn feed_summon(
     // A miss asks and reports `""` this frame; a zero guid names nobody and is never asked about.
     let summoner_name = match summon.pending() {
         Some(guid) => names
-            .resolve(guid, &commands)
+            .resolve(guid, commands)
             .unwrap_or_default()
             .to_string(),
         None => String::new(),
     };
     script.set_summon_confirm(SummonConfirmUiState {
         summoner: summoner_name,
-        area: area_name(summon.zone, areas.as_deref()),
+        area: area_name(summon.zone, areas),
         time_left_ms: summon.time_left_ms(time.elapsed_secs_f64()),
     });
 
@@ -186,7 +212,32 @@ pub(crate) mod net {
     use crate::net::NetHandlerApp;
 
     pub(super) fn register(app: &mut App) {
-        app.net_handler(SessionEventKind::SummonRequest, on_request);
+        app.net_handler(SessionEventKind::SummonRequest, on_request)
+            .net_handler(SessionEventKind::SummonCancel, on_cancel)
+            .net_handler(SessionEventKind::WrathGroup, on_cancel)
+            .net_handler(SessionEventKind::GroupDestroyed, on_cancel);
+    }
+
+    /// The four handlers that fire `CANCEL_SUMMON` and leave the latch alone: `SMSG_SUMMON_CANCEL`
+    /// (`0x6cbcf0`), `SMSG_GROUP_UNINVITE` (`0x6cbe10`), `SMSG_GROUP_DESTROYED` (`0x6cbe40`) and
+    /// `SMSG_PARTY_COMMAND_RESULT` for our own leave, operation 2 with result 0 (`0x6cbf27`).
+    pub(super) fn on_cancel(In(ev): In<SessionEvent>, mut summon: ResMut<SummonState>) {
+        use wrathplus_protocol::types::{party_operation::LEAVE, party_result::OK};
+        use wrathplus_protocol::wrath_group::{raid::Packet as Raid, Packet};
+        let fires = match ev {
+            SessionEvent::SummonCancel | SessionEvent::GroupDestroyed => true,
+            SessionEvent::WrathGroup { packet } => matches!(
+                *packet,
+                Packet::Uninvite
+                    | Packet::Raid(Raid::CommandResult {
+                        operation: LEAVE,
+                        result: OK,
+                        ..
+                    })
+            ),
+            _ => false,
+        };
+        summon.cancels += u32::from(fires);
     }
 
     /// `0x605f30` over the self object, not `unit_reads_dead` (`0x605f90`). An unstreamed self
@@ -345,6 +396,72 @@ mod tests {
         assert_eq!(area_name(186, Some(&areas)), "Dolanaar");
         assert_eq!(area_name(0xffff, Some(&areas)), "", "no row, no name");
         assert_eq!(area_name(1519, None), "", "no catalog, no name");
+    }
+
+    /// Each cancelling packet owes one argless `CANCEL_SUMMON`, latched or not, fired after the
+    /// question; a frame with nothing owed fires nothing, and an invite ack is no cancel.
+    #[test]
+    fn the_cancelling_packets_each_fire_cancel_summon_once() {
+        use bevy::ecs::system::RunSystemOnce;
+        use wrathplus_protocol::wrath_group::{raid::Packet as Raid, Packet};
+        use wrathplus_protocol::SessionEvent as E;
+        let mut app = App::new();
+        net::register(&mut app);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        app.init_resource::<SummonState>()
+            .init_resource::<NameCache>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<crate::app_core::session::SelfGuid>()
+            .init_resource::<crate::net::GuidIndex>()
+            .insert_resource(NetCommands(tx));
+        let script = UiScript::new().unwrap();
+        script
+            .run(
+                "seen = {} local f = CreateFrame('Frame') f:RegisterEvent('CANCEL_SUMMON') \
+                 f:RegisterEvent('CONFIRM_SUMMON') \
+                 f:SetScript('OnEvent', function(_, e, a) seen[#seen+1] = e .. ':' .. tostring(a) end)",
+            )
+            .unwrap();
+        app.insert_non_send_resource(script);
+        let frame = |app: &mut App, events: Vec<E>| {
+            crate::net::handlers::dispatch(app.world_mut(), events);
+            app.world_mut().run_system_once(feed_summon).unwrap();
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<String>("local out = table.concat(seen, ' ') seen = {} return out")
+                .unwrap()
+        };
+        let result = |operation| E::WrathGroup {
+            packet: Box::new(Packet::Raid(Raid::CommandResult {
+                operation,
+                member: String::new(),
+                result: 0,
+                value: 0,
+            })),
+        };
+        let cancel = "CANCEL_SUMMON:nil";
+        assert_eq!(frame(&mut app, vec![E::SummonCancel]), cancel);
+        assert_eq!(frame(&mut app, vec![]), "", "nothing owed, nothing fired");
+        assert_eq!(frame(&mut app, vec![result(2)]), cancel, "our leave's ack");
+        assert_eq!(frame(&mut app, vec![result(0)]), "", "an invite ack");
+        let uninvite = E::WrathGroup {
+            packet: Box::new(Packet::Uninvite),
+        };
+        assert_eq!(frame(&mut app, vec![uninvite]), cancel);
+        let asked = E::SummonRequest {
+            summoner: 0x2a,
+            zone: 1519,
+            delay_ms: 120_000,
+        };
+        assert_eq!(
+            frame(&mut app, vec![asked, E::GroupDestroyed]),
+            "CONFIRM_SUMMON:nil CANCEL_SUMMON:nil"
+        );
+        assert_eq!(
+            app.world().resource::<SummonState>().pending(),
+            Some(0x2a),
+            "the cancel leaves the latch"
+        );
     }
 
     /// The module's deviation: an Accept with nothing latched has nothing to send.

@@ -4,7 +4,8 @@
 //! (`SendCorpseReclaimDelay`, `SMSG_DEATH_RELEASE_LOC`, `SMSG_PRE_RESURRECT`), SpellEffects.cpp
 //! (`SMSG_SUMMON_REQUEST`), MiscHandler.cpp (`HandleRepopRequestOpcode`, `HandleReclaimCorpseOpcode`,
 //! `HandleHearthAndResurrect`), MovementHandler.cpp (`HandleSummonResponseOpcode`), SpellHandler.cpp
-//! (`HandleSelfResOpcode`), QueryPackets.cpp. Strict framing.
+//! (`HandleSelfResOpcode`), QueryPackets.cpp. Strict framing. `SMSG_SUMMON_CANCEL` has no AC send
+//! site; its layout is the 12340 reader's, `0x6cbcf0`, which reads nothing.
 //!
 //! The corpse query, reclaim delay and summon request mean what 1.12's do and feed the shared
 //! events (the corpse reply's trailing word is framed and dropped). Release location,
@@ -13,7 +14,7 @@ use crate::wire::read_packed_guid;
 use crate::SessionEvent;
 use std::io::{self, Cursor, Read};
 
-pub const OPCODES: [u16; 6] = [0x0216, 0x0269, 0x02ab, 0x0378, 0x0494, 0x04b7];
+pub const OPCODES: [u16; 7] = [0x0216, 0x0269, 0x02ab, 0x0378, 0x0424, 0x0494, 0x04b7];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Packet {
@@ -82,6 +83,7 @@ pub fn decode(opcode: u16, body: &[u8]) -> io::Result<SessionEvent> {
             zone: u32_(r)?,
             delay_ms: u32_(r)?,
         },
+        0x0424 => SessionEvent::SummonCancel,
         0x0378 => capture(Packet::ReleaseLocation {
             map: u32_(r)? as i32,
             position: [f32_(r)?, f32_(r)?, f32_(r)?],
