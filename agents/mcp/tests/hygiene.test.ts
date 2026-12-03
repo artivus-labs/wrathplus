@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { builtInFacts, code, overrideLines, overridesInFolder, overridesInSource } from "../src/hygiene.ts";
+import { builtInFacts, code, moduleInventory, overrideLines, overridesInFolder, overridesInSource } from "../src/hygiene.ts";
 import { scratch } from "./fixtures.ts";
 
 const H = 3_600_000;
@@ -121,5 +121,17 @@ describe("the review's override lines", () => {
     const many = Array.from({ length: 4 }, (_, i) => ({ module: `m.${i}`, what: ["turns Revive off"], since: NOW - i * H, fromRule: false }));
     const lines = overrideLines(many, NOW, 2);
     expect(lines).toEqual(["m.3: turns Revive off; no rule line; unchanged for 3.0 h", "m.2: turns Revive off; no rule line; unchanged for 2.0 h", "… and 2 more"]);
+  });
+});
+
+describe("module inventory", () => {
+  test("stays quiet when tidy and flags unreferenced modules or sprawl", () => {
+    const folder = scratch();
+    mkdirSync(join(folder, "mage"), { recursive: true });
+    writeFileSync(join(folder, "autoexec.lua"), 'require("mage.rotation")\n-- require("mage.old")\n');
+    writeFileSync(join(folder, "mage", "rotation.lua"), "return {}");
+    expect(moduleInventory(folder)).toBeUndefined();
+    writeFileSync(join(folder, "mage", "old.lua"), "return {}");
+    expect(moduleInventory(folder)).toContain("2 custom modules on disk; 1 not in autoexec.lua (mage.old)");
   });
 });

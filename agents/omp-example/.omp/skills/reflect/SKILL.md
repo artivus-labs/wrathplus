@@ -31,10 +31,13 @@ description: Review how the character is doing from the scorecard, needs and the
    more quests (pick up, accept by default, move to a zone with quests at your level), idle time (a
    goal that keeps blocking), a need (a profession not trained, gear not upgraded). Prefer tuning
    named thresholds over rewriting logic, and removing a module over adding one on top.
-5. **Propose.** `propose_file(path, content, claim)` per change, with a claim the scorecard can
-   check ("more quests per hour", "xp/h up"). The judge decides on xp/h, quests/h and the other
-   progress objectives; deaths/h is reported but does not decide, since a death already costs
-   every rate its time. One trial runs at a time; others queue.
+5. **Propose (or recommend retiring).** Use `propose_file(path, content, claim)` for continuous
+   play-tuning (rotations, pull rules, combat/grinding) with a claim the scorecard can check ("more
+   quests per hour", "xp/h up"). The judge decides on xp/h, quests/h, exploration/h, skill/h, idle
+   share and needs gap; deaths/h and gold/h are reported but do not decide. For retiring obsolete
+   modules or fixing one-off/rare-event bugs that 12-minute ABBA windows cannot measure cleanly,
+   recommend the direct edit or deletion in your report for the planner to apply. One trial runs at
+   a time; others queue.
 6. **Record.** A dated entry in `notes/journal.md`: what you saw (numbers), what you proposed and
    why. If you learnt a procedure, write or improve a skill.
 7. **Report** in a few lines: the weakest objectives, the evidence, what you proposed, and what

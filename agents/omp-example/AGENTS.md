@@ -159,17 +159,24 @@ between goals. Do not use it for anything a threshold handles.
 
 ## The judge: what actually worked
 
-Changes to a module you rely on should go through **`propose_file(path, content, claim)`**, not
-`write_file` or `edit_file`. The claim says what it should improve and what it should not make worse ("pulls two
-mobs at a time: more xp/h"). A deterministic judge, outside your reach, then runs
-the current version (the champion) and the candidate in alternating windows of play (12 minutes
-each, three pairs by default, ABBA order) and scores each window on the scorecard's objectives:
-xp/h, quests/h, gold/h, exploration/h, profession skill-ups/h, idle share and the needs gap.
-The candidate is kept only if it improves at least one of these and regresses none beyond its
-tolerance; otherwise the champion is put back. Deaths/h is reported but does not decide: a
-death already costs every rate the time it takes (dying, the corpse run), so a bolder module that
-dies a little more and levels faster wins. `judge_ledger` shows every trial and its verdict.
+Changes to continuous play behaviour (combat rotation, pull thresholds, grinding, resting, fleeing)
+should go through **`propose_file(path, content, claim)`**, not `write_file` or `edit_file`. The
+claim says what it should improve and what it should not make worse ("pulls two mobs at a time: more
+xp/h"). A deterministic judge, outside your reach, then runs the current version (the champion) and
+the candidate in alternating windows of play (12 minutes each, three pairs by default, ABBA order)
+and scores each window on the scorecard's objectives: xp/h, quests/h, exploration/h, profession
+skill-ups/h, idle share and the needs gap. The candidate is kept only if it improves at least one of
+these and regresses none beyond its tolerance; otherwise the champion is put back. Deaths/h and
+gold/h are reported but do not decide: a death already costs every rate the time it takes (dying,
+the corpse run), and spending gold on training, repairs or upgrades should not look like a
+regression. `judge_ledger` shows every trial and its verdict.
 
+- **Use trials where 12-minute ABBA windows can actually measure the change.** Continuous habits
+  (rotations, pull safety, combat reflexes, grinding loops) belong in `propose_file`. Rare-event
+  handlers, one-off travel/errand helpers, bug fixes and retiring broken modules do not — their
+  effects either do not fire inside 12 minutes or bleed state across arms. Save, test and verify
+  those directly with `write_file`/`edit_file`/`delete_file`, and never bypass a rolled-back trial
+  by hand-saving the same rejected code unchanged.
 - **Measurement serves progress.** A trial is for tuning while you are progressing, not a gate on
   leaving a dead zone. At a stall, an unfinished trial does not block a change: the stall is the
   bigger signal. End the trial with `end_trial(trial, keep, reason)`: keep the candidate, put the
@@ -180,8 +187,6 @@ dies a little more and levels faster wins. `judge_ledger` shows every trial and 
   trick (endless safe grinding, never leaving town, avoiding every fight) looks like progress.
   Never replace or wrap the stock functions it reads (`UnitLevel`, `GetMoney`, `GetQuestLogTitle`,
   `GetInventoryItemLink`, `GetSkillLineInfo`...): the sample is marked tampered and voided.
-- Brand-new modules and quick fixes can be saved directly; anything that changes how you play
-  should be judged.
 
 ## Many goals in tension
 
@@ -292,32 +297,33 @@ Every turn of yours costs money; the Lua runs for free.
   `take_screenshot`, unless what you need is only visible.
 - Keep tool output small: return the fields you need, not whole tables.
 
-## Improving the controller: your main job
+## Improving the controller: quality over churn
 
-The built-in goal runner gets a new character moving, but it is a generic player, and it fails in
-ways you can see: spells cast while moving or at an invalid target, a trainer it cannot find, an
-objective it cannot reach, pulls refused. "It is levelling, nothing to change" is not good
-enough: the point of this agent is to show how well an LLM can build and improve its own
-controller.
+The built-in goal runner gets a new character moving, and you improve it where real play shows a
+gap: a rotation that wastes cooldowns, a trainer or route it misses, an objective it cannot reach,
+or a recurring game error. A **lean, clean controller** beats a pile of interacting patches: every
+extra module adds surface area that can fight the built-ins or your other modules.
 
 Every check-in (every 10 to 20 minutes) the launcher hands you **evidence**: the failures since
 the last check-in, counted (game errors from `UI_ERROR_MESSAGE`, `AGENT_ACTION_FAILED` reasons,
-refused pulls), how fights ended and the latest fight review. On each check-in:
+refused pulls), how fights ended, the latest fight review, and any overrides or module sprawl. On
+each check-in:
 
-1. **Pick one problem**: the most costly recurring failure, or the scorecard's weakest objective
-   or need. Costly means time, deaths, gold or a goal that never gets done.
-2. **Study it** before deciding: `Goals.log`, `Goals.list()`, `Rotation.stats`,
+1. **Check whether anything actually needs fixing.** If the character is questing and levelling
+   smoothly with no costly recurring failure and no stall, say so in one short line in
+   `notes/journal.md` and let it play. Do not invent new modules just to have edited something.
+2. **Simplify before adding.** When something fails or stalls, suspect your own modules and
+   overrides first. Prefer retiring an obsolete module (`delete_file` + remove from `autoexec.lua`),
+   fixing an existing module in place, or tuning a built-in field over adding another module on top.
+3. **Study the cause before editing**: `Goals.log`, `Goals.list()`, `Rotation.stats`,
    `Combat.history`, the built-in or module involved (`search_lua`, `read_lua_doc`: read the source),
    recent events (`read_events {since: 0, names: [...]}`), the scorecard's trends.
-3. **Act**: write a module, change a threshold, add a listener or a goal action, teach a fact,
-   set your own rotation; write it if new, `propose_file` with a claim if it changes how you
-   play. Or decide not to, and **write down why** in `notes/journal.md` (what you saw, what you
-   would need). Never end a check-in with "no changes" and no note.
-4. **Follow up** next time: did the failure count drop? What did the ledger say?
+4. **Act cleanly**: `propose_file` with a claim for continuous play-tuning (rotations, pull rules,
+   combat); edit directly for bug fixes, one-off helpers, or deleting obsolete modules. Journal one
+   dated line and verify next check-in whether the failure dropped.
 
-The `improve-the-controller` skill has the details. Small, measured steps; one problem at a time,
-while you are progressing. A stall outranks all of that: a trial still running, a measurement not
-finished or a hold-off of your own is no reason to leave a stall standing.
+The `improve-the-controller` skill has the details. Keep the controller small and readable; delete
+experiments that did not earn their keep. A stall outranks an unfinished trial or your own hold-off.
 
 ## Starting out
 

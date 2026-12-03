@@ -146,6 +146,19 @@ describe("score", () => {
     const s = score([sample(0, { deaths: 3 }), sample(MIN / 2, { deaths: 1 }), sample(MIN, { deaths: 0 })], [], opts);
     expect(s.deaths).toBe(1);
   });
+
+  test("levelling up during a window does not register as a needs_gap_per_hour regression", () => {
+    const profs = { "First Aid": { rank: 75, max: 150 } };
+    const start = sample(0, { level: 21, xp: 9900, money: 10_000, gear: { average: 14, items: 10, empty: 7, uncached: 0 }, professions: profs });
+    const end = sample(MIN, { level: 22, xp: 200, money: 10_000, gear: { average: 14, items: 10, empty: 7, uncached: 0 }, professions: profs });
+    const s = score([start, end], [], opts);
+    expect(s.levels).toBe(1);
+    expect(s.needs_end!).toBeGreaterThan(s.needs_start!);
+    expect(s.rates.needs_gap_per_hour).toBe(0);
+    // Genuine gear improvement still lowers needs_gap_per_hour even across a level-up.
+    const upgraded = sample(MIN, { level: 22, xp: 200, money: 10_000, gear: { average: 18, items: 10, empty: 7, uncached: 0 }, professions: profs });
+    expect(score([start, upgraded], [], opts).rates.needs_gap_per_hour!).toBeLessThan(0);
+  });
 });
 
 describe("needs", () => {
