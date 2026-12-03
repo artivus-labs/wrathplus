@@ -117,6 +117,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 (!d.anchors.is_empty()).then(|| d.anchors.iter().map(|a| a.relative_to).collect());
             d.anchors.clear();
             if let Some(old) = old {
+                model.retarget_protection(crate::widget::Guarded::Region(rh), &old, &[]);
                 model.touch_layout_retarget_region(rh, &old, &[]);
             }
             Ok(())

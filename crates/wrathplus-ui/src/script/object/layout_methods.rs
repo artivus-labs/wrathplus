@@ -5,7 +5,7 @@ use mlua::{Lua, MultiValue, Table, Value};
 use crate::layout::{Anchor, Point};
 use crate::script::region_map::{set_shared, Side};
 use crate::script::{Model, SCREEN};
-use crate::widget::FrameHandle;
+use crate::widget::{FrameHandle, Guarded};
 
 use super::anchor_args::{parse_set_all_points, parse_set_point, resolve_rel_target, UNNAMED};
 use super::{frame_handle_of, frame_parent_token_base, frame_wrapper, point_name};
@@ -46,6 +46,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             _ => None,
         };
         if let Some(old) = old {
+            model.retarget_protection(Guarded::Frame(h), &old, &[]);
             model.touch_layout_retarget_frame(h, &old, &[]);
         }
         Ok(())
@@ -126,6 +127,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let old: Vec<u32> = input.anchors.iter().map(|a| a.relative_to).collect();
                 input.anchors.clear();
                 input.anchors.extend_from_slice(&pair);
+                model.retarget_protection(Guarded::Frame(h), &old, &[rel_id]);
                 model.touch_layout_retarget_frame(h, &old, &[rel_id, rel_id]);
             }
             Ok(())
@@ -319,6 +321,7 @@ fn set_point(lua: &Lua, this: &Table, args: &MultiValue) -> mlua::Result<()> {
                     .iter()
                     .map(|a| a.relative_to)
                     .collect();
+                model.retarget_protection(Guarded::Frame(h), &old, &new_targets);
                 model.touch_layout_retarget_frame(h, &old, &new_targets);
             }
         }

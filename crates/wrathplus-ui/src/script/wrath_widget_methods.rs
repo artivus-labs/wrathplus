@@ -14,6 +14,9 @@ use super::{
 use crate::layout::Rect;
 use crate::widget::FrameHandle;
 
+#[path = "protection.rs"]
+mod protection;
+
 fn one(on: bool) -> Option<i64> {
     on.then_some(1)
 }
@@ -112,17 +115,13 @@ fn union_bounds(model: &Model, h: FrameHandle, acc: &mut Rect) {
     }
 }
 
-/// `IsProtected` (`0x49cad0`): protected (`0x489bb0`), then explicitly protected (`+0x60 &
-/// 0x10000`), each 1 or nil. Labelled: the first is the explicit bit too, without `0x489bb0`'s
-/// implicit half (a parent of a protected child, `0x491350`, or an object a protected one is
-/// anchored to, `0x489b50`). Only the Frame loader reads `protected`, so a region answers nil.
+/// `IsProtected` (`0x49cad0`): protected (`0x489bb0`, explicit or implicit), then explicitly
+/// protected (`+0x60 & 0x10000`), each 1 or nil. A region is only ever implicit.
 fn is_protected(lua: &Lua, this: Table) -> mlua::Result<(Option<i64>, Option<i64>)> {
     let id = decode_id(&this)?;
-    let model = lua.app_data_ref::<Model>().expect("model");
-    let on = (model.id_to_frame.get(&id))
-        .and_then(|&h| model.arena.frame(h))
-        .is_some_and(|f| f.protected);
-    Ok((one(on), one(on)))
+    let mut model = lua.app_data_mut::<Model>().expect("model");
+    let (any, explicit) = (model.guarded_of(id)).map_or((false, false), |o| model.protection_of(o));
+    Ok((one(any), one(explicit)))
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {

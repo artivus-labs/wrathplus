@@ -346,7 +346,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             event::fire_visibility_changes(lua, hidden);
             let shown = {
                 let mut model = lua.app_data_mut::<Model>().expect("model");
-                let shown = model.arena.reparent_finish(h, new_parent, true);
+                let shown = model.relink_parent(h, new_parent, true);
                 // A reparent moves the subtree's effective scale, a layout input and part of every
                 // descendant FontString's measure key.
                 model.touch_layout_reparent(h);

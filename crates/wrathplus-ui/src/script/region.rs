@@ -13,7 +13,7 @@ use super::{
     REG_TEXTURE_META, REG_TEXTURE_METHODS, REG_TITLE_META, REG_TITLE_METHODS, REG_WRAPPERS, SCREEN,
 };
 use crate::layout::Anchor;
-use crate::widget::{RegionHandle, RegionKind};
+use crate::widget::{Guarded, RegionHandle, RegionKind};
 
 /// Resolve `self` (a region wrapper) to its live [`RegionHandle`].
 pub(super) fn region_handle_of(lua: &Lua, this: &Table) -> mlua::Result<RegionHandle> {
@@ -647,6 +647,7 @@ pub(super) fn region_set_point(lua: &Lua, this: &Table, args: &MultiValue) -> ml
                     .iter()
                     .map(|a| a.relative_to)
                     .collect();
+                model.retarget_protection(Guarded::Region(rh), &old, &new_targets);
                 model.touch_layout_retarget_region(rh, &old, &new_targets);
             }
         }

@@ -144,6 +144,7 @@ impl Model {
             .get(&rh)
             .map(|d| d.anchors.iter().map(|a| a.relative_to).collect())
             .unwrap_or_default();
+        self.retarget_protection(crate::widget::Guarded::Region(rh), old, &new);
         self.touch_layout_retarget_region(rh, old, &new);
     }
 

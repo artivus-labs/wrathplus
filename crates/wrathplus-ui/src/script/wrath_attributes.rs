@@ -117,7 +117,12 @@ mod tests {
                 <OnAttributeChanged>SEEN = name .. "=" .. tostring(value)</OnAttributeChanged>
             </Scripts></Button><Frame name="Guarded" protected="true"/>
             <Frame name="GuardT" protected="true" virtual="true"/>
-            <Frame name="Heir" inherits="GuardT"/></Ui>"#,
+            <Frame name="Heir" inherits="GuardT"/>
+            <Frame name="Holder"><Frames><Frame name="Mid"><Frames>
+                <Frame name="Kid" inherits="GuardT"/><Frame name="Kid2" inherits="GuardT"/>
+            </Frames></Frame></Frames></Frame><Frame name="Other"/><Frame name="TexOwner"/>
+            <Frame name="Target"/><Frame name="Far"/><Frame name="Far2"/>
+            </Ui>"#,
         )
         .unwrap();
         let report = crate::loader::load(&script, &doc, &|_| None);
@@ -140,6 +145,28 @@ mod tests {
                     and Guarded:CreateTexture():IsProtected() == nil"
             )
             .unwrap());
+        // Implicit (`0x489bb0`): up the parents (`0x48e9f0`) and onto anchor targets (`0x489190`),
+        // hidden or not; a region's own parent is never marked (`0x632050`). Unlinking marks stale
+        // (`0x489a40`, `0x489d70`) and the query re-walks children and dependents.
+        let bad: String = script
+            .eval(
+                "local bad = {} \
+                 local function want(tag, p, t) for n, f in pairs(t) do local a, b = f:IsProtected() \
+                     if a ~= p or b ~= nil then bad[#bad + 1] = tag .. n end end end \
+                 local tex = TexOwner:CreateTexture() Kid:Hide() Target:SetPoint('LEFT', Far) \
+                 Guarded:SetPoint('TOP', Target) Guarded:SetPoint('BOTTOM', tex) \
+                 tex:SetPoint('CENTER', Far2) Heir:SetPoint('RIGHT', Target) \
+                 want('', 1, { Mid = Mid, Holder = Holder, Target = Target, Far = Far, tex = tex, \
+                     Far2 = Far2 }) want('', nil, { TexOwner = TexOwner, Other = Other }) \
+                 Kid:SetParent(Other) Guarded:ClearAllPoints() \
+                 want('kept ', 1, { Mid = Mid, Holder = Holder, Other = Other, Target = Target, \
+                     Far = Far }) want('cleared ', nil, { tex = tex, Far2 = Far2 }) \
+                 Kid2:SetParent(nil) Heir:ClearAllPoints() \
+                 want('cleared ', nil, { Mid = Mid, Holder = Holder, Target = Target, Far = Far }) \
+                 table.sort(bad) return table.concat(bad, ' ')",
+            )
+            .unwrap();
+        assert_eq!(bad, "", "IsProtected disagrees with 12340's implicit half");
     }
 
     /// Names fold, a stand-in sharing `[0]` reaches the store, and the handler runs on the frame.
