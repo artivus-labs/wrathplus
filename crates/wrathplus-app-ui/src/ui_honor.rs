@@ -10,6 +10,9 @@
 //! `PLAYER_PVP_KILLS_CHANGED`, which stock `PVPFrame.lua` answers with `PVPHonor_Update`; honor
 //! moves repaint through `HONOR_CURRENCY_UPDATE`, which the currency feed fires.
 //!
+//! The local player's level moving fires `PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE` (no arguments), which
+//! stock `PVPBattlegroundFrame.lua` answers by refreshing the battleground list.
+//!
 //! Unresolved, labelled: the 12340 field watch behind `PLAYER_PVP_KILLS_CHANGED` and
 //! `PLAYER_PVP_RANK_CHANGED` is untraced, so we watch the kills word and fire no rank event.
 
@@ -19,9 +22,9 @@ use wrathplus_ui::script::{HonorState, InspectHonorData, ScriptValue, UiScript};
 
 use crate::app_core::schedule::UiFeed;
 use crate::app_core::session::ObjectStore;
-use crate::app_core::session::SelfPlayer;
+use crate::app_core::session::{SelfGuid, SelfPlayer};
 use crate::app_core::vm_memo::VmMemo;
-use crate::net::{ClientCommand, NetCommands};
+use crate::net::{ClientCommand, FieldChanged, NetCommands};
 
 /// Build 12340's `MSG_INSPECT_HONOR_STATS` reply (`0x5e7a50`), filled by the native battleground
 /// drain ([`crate::ui_battlefield`]).
@@ -81,7 +84,33 @@ impl Plugin for UiHonorPlugin {
         net::register(app);
         app.init_resource::<InspectHonor>()
             .init_resource::<HonorFeedState>()
-            .add_systems(Update, feed_honor.in_set(UiFeed));
+            .add_systems(Update, feed_honor.in_set(UiFeed))
+            .add_systems(
+                Update,
+                feed_level_watch
+                    .in_set(UiFeed)
+                    .run_if(crate::app_core::ui_state::ingame_ui_up),
+            );
+    }
+}
+
+/// 12340's `UNIT_FIELD_LEVEL` watch (`0x730050`, registered at `0x741d2f`) skips an equal value and,
+/// for the active player alone (`0x6d66e0`), fires `PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE` (`0x6d6715`)
+/// once per moved value; a create notifies nothing, and none comes as a [`FieldChanged`].
+fn feed_level_watch(
+    script: Option<NonSendMut<UiScript>>,
+    self_guid: Res<SelfGuid>,
+    mut edges: MessageReader<FieldChanged>,
+) {
+    let Some(mut script) = script else {
+        return;
+    };
+    for edge in edges.read() {
+        if Some(edge.guid) == self_guid.0
+            && edge.named_field(wrathplus_protocol::types::Field::UnitLevel)
+        {
+            script.fire_event("PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE", vec![]);
+        }
     }
 }
 
@@ -256,6 +285,47 @@ mod tests {
             mutate(&mut quiet);
             assert!(!kills_changed(Some(&base), &quiet), "{quiet:?}");
         }
+    }
+
+    /// Our level moving fires the event once per edge; another unit's level, another of our
+    /// fields, or a frame with no edge fires nothing.
+    #[test]
+    fn our_level_moving_fires_pvpqueue_anywhere_update_available() {
+        use wrathplus_protocol::types::ObjectType;
+        let mut app = App::new();
+        app.add_message::<FieldChanged>()
+            .insert_resource(SelfGuid(Some(7)))
+            .add_systems(Update, feed_level_watch);
+        let script = UiScript::new().unwrap();
+        script
+            .run(
+                "seen = 0 local f = CreateFrame('Frame') \
+                 f:RegisterEvent('PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE') \
+                 f:SetScript('OnEvent', function() seen = seen + 1 end)",
+            )
+            .unwrap();
+        app.insert_non_send_resource(script);
+        let mut frame = |edges: &[(u64, Field)]| {
+            for &(guid, field) in edges {
+                app.world_mut().write_message(FieldChanged {
+                    entity: Entity::PLACEHOLDER,
+                    guid,
+                    kind: ObjectType::Player,
+                    field,
+                    offset: 0,
+                    old: 1,
+                    new: 2,
+                });
+            }
+            app.update();
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<i64>("local n = seen seen = 0 return n")
+                .unwrap()
+        };
+        assert_eq!(frame(&[(7, Field::UnitLevel)]), 1);
+        assert_eq!(frame(&[]), 0, "no edge, nothing");
+        assert_eq!(frame(&[(8, Field::UnitLevel), (7, Field::UnitHealth)]), 0);
     }
 
     /// Otherwise a pane whose numbers arrived before it existed would never paint.
