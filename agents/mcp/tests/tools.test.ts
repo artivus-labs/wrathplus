@@ -387,6 +387,10 @@ function modulesPort(files: Map<string, string>, loaded = new Set<string>(), fai
     if (req.path === "/lua") {
       const name = /__wp_loaded\["([^"]+)"\]/.exec(req.body)?.[1] ?? "";
       if (!loaded.has(name)) return Response.json({ ok: true, values: ["not loaded"], output: [] });
+      if (req.body.includes('"unloaded"')) {
+        loaded.delete(name);
+        return Response.json({ ok: true, values: ["unloaded"], output: [] });
+      }
       return Response.json(failReload ? { ok: false, error: `[string "@agent/${name}.lua"]:1: unexpected symbol`, output: [] } : { ok: true, values: ["reloaded"], output: [] });
     }
     const name = decodeURIComponent(req.path.slice("/files/".length));
@@ -559,16 +563,23 @@ describe("file tools over Lua modules", () => {
     expect(files.has("a")).toBe(false);
   });
 
-  test("delete_file removes the module, and a missing one is refused", async () => {
-    const files = new Map([["grind.loop", "return {}"]]);
-    reply = modulesPort(files);
+  test("delete_file removes the module, stops and unloads it if loaded, and refuses a missing one", async () => {
+    const files = new Map([
+      ["grind.loop", "return {}"],
+      ["grind.active", "return { stop = function() end }"],
+    ]);
+    const loaded = new Set(["grind.active"]);
+    reply = modulesPort(files, loaded);
     const client = await connect();
     expect(textOf(await call("delete_file", { path: "grind/loop.lua" }, client))).toBe("deleted grind/loop.lua");
+    expect(textOf(await call("delete_file", { path: "grind/active.lua" }, client))).toBe(
+      "deleted grind/active.lua; grind.active was stopped and unloaded",
+    );
     expect(files.size).toBe(0);
+    expect(loaded.size).toBe(0);
     const again = await call("delete_file", { path: "grind/loop.lua" }, client);
     expect(again.isError).toBe(true);
     expect(textOf(again)).toBe("no such file: grind/loop.lua. You have no files yet.");
-    expect(seen.some((s) => s.path === "/lua")).toBe(false);
   });
 });
 
@@ -635,7 +646,7 @@ describe("file mutations on one workspace run one at a time", () => {
       call("delete_file", { path: "a.lua" }, client),
     ]);
     expect(textOf(edited)).toStartWith("edited a.lua (1 replacement)");
-    expect(textOf(deleted)).toBe("deleted a.lua");
+    expect(textOf(deleted)).toBe("deleted a.lua; a was stopped and unloaded");
     expect(files.size).toBe(0);
   });
 });

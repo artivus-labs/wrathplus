@@ -72,6 +72,12 @@ export function reloadLua(module: string): string {
   return `if not (__wp_loaded and __wp_loaded[${name}] ~= nil) then return "not loaded" end AgentReload(${name}) return "reloaded"`;
 }
 
+/** The Lua chunk that stops and unloads `module` if it is loaded, answering "unloaded" or "not loaded". */
+export function unloadLua(module: string): string {
+  const name = JSON.stringify(module);
+  return `local m = __wp_loaded and __wp_loaded[${name}] if m == nil then return "not loaded" end if type(m) == "table" and type(m.stop) == "function" then pcall(m.stop) end __wp_loaded[${name}] = nil return "unloaded"`;
+}
+
 /** One queue per workspace (the port that reaches it): every mutation, from its read to its
  *  reload, runs alone, so neither a file's edit nor the files' total can race another. */
 const QUEUES = new WeakMap<object, Promise<unknown>>();
@@ -166,6 +172,14 @@ export class LuaFiles {
     } catch (error) {
       if (error instanceof AgentError && error.status === 404) return refused(await this.#missing(r.rel));
       throw error;
+    }
+    try {
+      const answer = (await this.port.lua(unloadLua(r.module))) as { ok?: boolean; values?: unknown[] };
+      if (answer?.ok !== false && answer?.values?.[0] === "unloaded") {
+        return { ok: true, text: `deleted ${r.rel}; ${r.module} was stopped and unloaded` };
+      }
+    } catch {
+      // The file is already deleted; unloading is best-effort when the client is not in a UI session.
     }
     return { ok: true, text: `deleted ${r.rel}` };
   }
