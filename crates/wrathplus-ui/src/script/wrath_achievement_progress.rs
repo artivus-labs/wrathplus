@@ -732,6 +732,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new());
             };
             if let Some(mut state) = lua.app_data_mut::<State>() {
+                // Recent comparison criteria belong to this GUID, not the previous inspect.
+                if state.compared.as_ref().is_none_or(|(old, _)| *old != guid) {
+                    state.latest[1].clear();
+                }
                 state.compared = Some((guid, None));
                 state
                     .requests

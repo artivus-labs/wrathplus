@@ -58,12 +58,18 @@ struct State {
     sets: Vec<EquipmentSetView>,
     ignored: [bool; EQUIPMENT_SET_SLOTS],
     requests: Vec<EquipmentSetRequest>,
+    rename_owed: bool,
 }
 
 impl UiScript {
     /// Full replacement, in `GetEquipmentSetInfo`'s order; a change queues
     /// `EQUIPMENT_SETS_CHANGED`.
     pub fn set_equipment_sets(&mut self, sets: Vec<EquipmentSetView>) {
+        // An immediate local rename must still publish the host acknowledgement's event.
+        let rename_owed = self
+            .lua
+            .app_data_mut::<State>()
+            .is_some_and(|mut state| std::mem::take(&mut state.rename_owed));
         let changed = match self.lua.app_data_mut::<State>() {
             Some(mut state) if state.sets != sets => {
                 // A moved item changes `locations` alone, which is no set change.
@@ -80,7 +86,7 @@ impl UiScript {
             }
             _ => false,
         };
-        if changed {
+        if changed || rename_owed {
             self.queue_event("EQUIPMENT_SETS_CHANGED", Vec::new());
         }
     }
@@ -309,7 +315,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     // RenameEquipmentSet("oldName", "newName") (`0x5af910`): both `lua_isstring`, the new name
     // valid (`0x5af968`), then `0x5af400`: nothing unless the old set exists and no set holds the
-    // new name. Labelled: the rename lands on the host's next feed with one
+    // new name. The effective name changes now; the host processes requests FIFO. Labelled:
+    // the next feed emits one
     // EQUIPMENT_SETS_CHANGED, where 12340 renames at once and fires it twice (`0x5adfe7`,
     // `0x5af44b`).
     globals.set(
@@ -324,6 +331,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if find(lua, &old).is_some() && find(lua, &new).is_none() {
                 let ignored = lua.app_data_ref::<State>().map(|s| s.ignored);
                 let ignored = ignored.unwrap_or_default();
+                if let Some(mut state) = lua.app_data_mut::<State>() {
+                    if let Some(set) = state.sets.iter_mut().find(|s| s.name == old) {
+                        set.name = new.clone();
+                        state.rename_owed = true;
+                    }
+                }
                 queue(lua, EquipmentSetRequest::Rename { old, new, ignored });
             }
             Ok(())
@@ -573,9 +586,9 @@ mod tests {
             end
             EquipmentManagerClearIgnoredSlotsForSave()
             assert(not EquipmentManagerIsSlotIgnoredForSave(5))
-            UseEquipmentSet('Tank')
+            UseEquipmentSet('Bulwark')
             UseEquipmentSet('missing')
-            DeleteEquipmentSet('Tank')
+            DeleteEquipmentSet('Bulwark')
             DeleteEquipmentSet('missing')
             PickupEquipmentSetByName('Tank')
             assert(not pcall(SaveEquipmentSet))
@@ -608,14 +621,64 @@ mod tests {
                     ignored,
                 },
                 EquipmentSetRequest::Use {
-                    name: "Tank".into()
+                    name: "Bulwark".into()
                 },
                 EquipmentSetRequest::Delete {
-                    name: "Tank".into()
+                    name: "Bulwark".into()
                 },
             ]
         );
         assert!(ui.take_equipment_set_requests().is_empty());
+    }
+
+    #[test]
+    fn immediate_rename_keeps_collisions_and_host_change_notification() {
+        let mut ui = script();
+        ui.set_equipment_sets(vec![
+            view("Tank", "INV_Shield_06"),
+            view("Heal", "INV_Shield_06"),
+        ]);
+        ui.tick(0.0);
+        ui.run("n = 0 local f = CreateFrame('Frame') f:RegisterEvent('EQUIPMENT_SETS_CHANGED') f:SetScript('OnEvent', function() n = n + 1 end) RenameEquipmentSet('Tank', 'Bulwark') RenameEquipmentSet('Bulwark', 'Heal') UseEquipmentSet('Tank') assert(GetEquipmentSetInfoByName('Bulwark') ~= nil)").unwrap();
+        assert_eq!(ui.take_equipment_set_requests().len(), 1);
+        ui.set_equipment_sets(vec![
+            view("Bulwark", "INV_Shield_06"),
+            view("Heal", "INV_Shield_06"),
+        ]);
+        ui.tick(0.0);
+        assert_eq!(ui.eval::<i64>("return n").unwrap(), 1);
+        ui.set_equipment_sets(vec![
+            view("Bulwark", "INV_Shield_06"),
+            view("Heal", "INV_Shield_06"),
+        ]);
+        ui.tick(0.0);
+        assert_eq!(ui.eval::<i64>("return n").unwrap(), 1);
+    }
+
+    #[test]
+    fn renamed_sets_accept_followup_operations_in_one_callback() {
+        use super::EquipmentSetRequest;
+        for tail in [
+            "UseEquipmentSet('Bulwark')",
+            "DeleteEquipmentSet('Bulwark')",
+            "RenameEquipmentSet('Bulwark', 'Wall')",
+        ] {
+            let mut ui = script();
+            ui.set_equipment_sets(vec![view("Tank", "INV_Shield_06")]);
+            ui.run(&format!("RenameEquipmentSet('Tank', 'Bulwark'); {tail}"))
+                .unwrap();
+            let requests = ui.take_equipment_set_requests();
+            assert_eq!(requests.len(), 2, "{tail}: {requests:?}");
+            assert!(
+                matches!(&requests[0], EquipmentSetRequest::Rename { old, new, .. } if old == "Tank" && new == "Bulwark")
+            );
+            assert!(match &requests[1] {
+                EquipmentSetRequest::Use { name } | EquipmentSetRequest::Delete { name } =>
+                    name == "Bulwark",
+                EquipmentSetRequest::Rename { old, new, .. } => old == "Bulwark" && new == "Wall",
+                _ => false,
+            });
+        }
     }
 
     #[test]

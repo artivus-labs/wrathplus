@@ -187,3 +187,46 @@ fn a_full_manager_saves_nothing_new() {
     let at = [0x100005, 0x300203, -1, -1, 1, 0, 0x600101, 0x400028];
     assert_eq!(view.locations[..8], at);
 }
+
+#[test]
+fn lua_rename_followups_reach_the_host_in_fifo_order() {
+    use wrathplus_ui::script::{EquipmentSetView, UiScript};
+    for tail in [
+        "UseEquipmentSet('Bulwark')",
+        "DeleteEquipmentSet('Bulwark')",
+        "RenameEquipmentSet('Bulwark', 'Wall')",
+    ] {
+        let mut sets = EquipmentSets::default();
+        sets.sets.insert(0, set(0, 10, "Tank"));
+        let mut ui = UiScript::new().unwrap();
+        ui.set_equipment_sets(vec![EquipmentSetView {
+            name: "Tank".into(),
+            ..Default::default()
+        }]);
+        ui.run(&format!("RenameEquipmentSet('Tank', 'Bulwark'); {tail}"))
+            .unwrap();
+        let requests = ui.take_equipment_set_requests();
+        assert_eq!(requests.len(), 2, "{tail}");
+        let mut commands = requests
+            .into_iter()
+            .map(|r| apply(&mut sets, r, &[0; EQUIPMENT_SLOTS], &HashMap::new()));
+        assert!(
+            matches!(commands.next(), Some(Some(Command::EquipmentSetSave { name, set_guid: 10, .. })) if name == "Bulwark")
+        );
+        let second = commands
+            .next()
+            .unwrap()
+            .expect("followup must survive host lookup");
+        match tail {
+            "UseEquipmentSet('Bulwark')" => {
+                assert!(matches!(second, Command::EquipmentSetUse { .. }))
+            }
+            "DeleteEquipmentSet('Bulwark')" => {
+                assert_eq!(second, Command::EquipmentSetDelete { set_guid: 10 })
+            }
+            _ => assert!(
+                matches!(second, Command::EquipmentSetSave { name, set_guid: 10, .. } if name == "Wall")
+            ),
+        }
+    }
+}

@@ -313,3 +313,27 @@ fn a_compared_player_joins_the_listing_and_answers_comparisons() {
     )
     .unwrap();
 }
+
+#[test]
+fn comparison_statistics_follow_the_selected_player() {
+    let mut ui = script();
+    let progress = |id| WrathAchievementProgress {
+        criteria: BTreeMap::from([(id, 1.into())]),
+        ..Default::default()
+    };
+    ui.run("UnitGUID = function() return '0x0000000000000042' end")
+        .unwrap();
+    ui.run("SetAchievementComparisonUnit('target')").unwrap();
+    ui.set_wrath_achievement_comparison(0x42, progress(400));
+    ui.run("assert(GetLatestUpdatedComparisonStats() == 400)")
+        .unwrap();
+    ui.run("UnitGUID = function() return '0x0000000000000043' end")
+        .unwrap();
+    ui.run("SetAchievementComparisonUnit('target') assert(select('#', GetLatestUpdatedComparisonStats()) == 0)").unwrap();
+    ui.set_wrath_achievement_comparison(0x42, progress(401));
+    ui.run("assert(select('#', GetLatestUpdatedComparisonStats()) == 0)")
+        .unwrap();
+    ui.set_wrath_achievement_comparison(0x43, progress(420));
+    ui.run("assert(table.concat({GetLatestUpdatedComparisonStats()}, ',') == '420')")
+        .unwrap();
+}
