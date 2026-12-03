@@ -176,5 +176,3 @@ fn a_cooldown_alone_is_pushed_with_no_event_from_the_bar_feed() {
     );
     assert_eq!(enable, 1);
 }
-
-/// `0x4bcc19` calls `0x4bd190`, which copies the toggled word into the pet spellbook.

@@ -728,6 +728,7 @@ fn the_dismiss_word_is_the_carved_literal() {
 /// the list's flush (`0x4b31b0`, `0x4bce90`), which `flush_tests` covers.
 mod usability;
 
+/// `0x4bcc19` calls `0x4bd190`, which copies the toggled word into the pet spellbook.
 #[test]
 fn a_bar_autocast_toggle_reaches_the_pet_spellbook() {
     const CLAW: u32 = 16827;
