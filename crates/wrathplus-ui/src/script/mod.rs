@@ -464,8 +464,8 @@ pub use tooltip_spell::SpellTooltipView;
 pub use trade::{TradeSideState, TradeSlotItem, TradeState, TRADE_SLOTS};
 pub use tradeskill::{TradeSkillDifficulty, TradeSkillReagent, TradeSkillRecipe, TradeSkillState};
 pub use trainer::{
-    TrainerAbilityReq, TrainerGroup, TrainerService, TrainerServiceCategory, TrainerSkillReq,
-    TrainerState, TrainerTooltip,
+    TrainerAbilityReq, TrainerGroup, TrainerIntent, TrainerService, TrainerServiceCategory,
+    TrainerSkillReq, TrainerState, TrainerTooltip,
 };
 pub use types::{
     BlendMode, EditAction, EditBoxAdvanceRequest, EditBoxTextUi, EditOutcome, EditUnit,

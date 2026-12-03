@@ -325,20 +325,43 @@ fn buy_queues_an_available_services_spell_id_and_refuses_every_other_row() {
     let mut s = UiScript::new().unwrap();
     s.set_trainer(Some(trainer()));
     s.run("BuyTrainerService(2)").unwrap();
-    assert_eq!(s.take_trainer_buys(), vec![78]);
-    assert!(s.take_trainer_buys().is_empty(), "drained");
+    assert_eq!(s.take_trainer_intents(), vec![TrainerIntent::Buy(78)]);
+    assert!(s.take_trainer_intents().is_empty(), "drained");
 
     s.run("BuyTrainerService(1)").unwrap();
-    assert!(s.take_trainer_buys().is_empty(), "a header is not buyable");
+    assert!(
+        s.take_trainer_intents().is_empty(),
+        "a header is not buyable"
+    );
 
     s.run("BuyTrainerService(3)").unwrap();
     s.run("BuyTrainerService(5)").unwrap();
     assert!(
-        s.take_trainer_buys().is_empty(),
+        s.take_trainer_intents().is_empty(),
         "only state byte 0 — available — reaches the wire"
     );
     assert_eq!(s.arity("OpenTrainer()").unwrap(), 0);
-    assert!(s.take_trainer_open_self() && !s.take_trainer_open_self());
+    assert_eq!(s.take_trainer_intents(), vec![TrainerIntent::OpenSelf]);
+    assert!(s.take_trainer_intents().is_empty(), "drained");
+}
+
+/// Buys and `OpenTrainer` queue in call order, and repeated opens do not coalesce: the app runs
+/// each in turn, as the reference does at each call.
+#[test]
+fn trainer_intents_keep_lua_call_order() {
+    let mut s = UiScript::new().unwrap();
+    s.set_trainer(Some(trainer()));
+    s.run("BuyTrainerService(2); OpenTrainer(); BuyTrainerService(2); OpenTrainer()")
+        .unwrap();
+    assert_eq!(
+        s.take_trainer_intents(),
+        vec![
+            TrainerIntent::Buy(78),
+            TrainerIntent::OpenSelf,
+            TrainerIntent::Buy(78),
+            TrainerIntent::OpenSelf,
+        ]
+    );
 }
 
 /// `IsTradeskillTrainer` tests type 2 (`0x4d8ea0`), `IsTalentTrainer` type 1 (`0x4d8ed0`).

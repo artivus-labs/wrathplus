@@ -188,22 +188,24 @@ impl super::UiScript {
         model.trainer_line_mask = u32::MAX;
         model.trainer_selection = None;
     }
-
-    /// Whether `OpenTrainer` ran since the last drain: the app closes an open trainer and asks
-    /// for a list from the player's own guid.
-    pub fn take_trainer_open_self(&mut self) -> bool {
-        std::mem::take(&mut self.lua.app_data_mut::<OpenSelf>().expect("open trainer").0)
-    }
 }
 
-/// `OpenTrainer`'s request (`0x595040`), drained by the app.
-#[derive(Default)]
-struct OpenSelf(bool);
+/// A trainer call the app acts on, queued in Lua call order: the reference runs each at its call,
+/// so a buy before `OpenTrainer` reaches the trainer it was made at, and one after it finds no
+/// trainer open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainerIntent {
+    /// `BuyTrainerService`: the row's spell id, resolved when the call was accepted.
+    Buy(u32),
+    /// `OpenTrainer` (`0x595040`): with a player, close an open trainer and ask for a list from
+    /// the player's own guid.
+    OpenSelf,
+}
 
 impl super::UiScript {
-    /// Drain the spell ids `BuyTrainerService` queued, each already resolved from its row.
-    pub fn take_trainer_buys(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.model_mut().trainer_buys)
+    /// Drain the queued trainer calls, in the order Lua made them.
+    pub fn take_trainer_intents(&mut self) -> Vec<TrainerIntent> {
+        std::mem::take(&mut self.model_mut().trainer_intents)
     }
 
     /// Whether `CloseTrainer` was called since the last drain; the close sends no packet.
@@ -766,7 +768,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .filter(|s| s.category == TrainerServiceCategory::Available)
                 .map(|s| s.spell_id);
             if let Some(spell_id) = buyable {
-                model.trainer_buys.push(spell_id);
+                model.trainer_intents.push(TrainerIntent::Buy(spell_id));
             }
             Ok(())
         })?,
@@ -774,11 +776,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     // OpenTrainer() (`0x595040` → `0x6d1f20`): with a player, closes an open trainer
     // (`0x5940e0`) and sends `CMSG_TRAINER_LIST` naming the player's own guid; no values.
-    lua.set_app_data(OpenSelf::default());
     g.set(
         "OpenTrainer",
         lua.create_function(|lua, _: MultiValue| {
-            lua.app_data_mut::<OpenSelf>().expect("open trainer").0 = true;
+            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+            model.trainer_intents.push(TrainerIntent::OpenSelf);
             Ok(())
         })?,
     )?;

@@ -10,8 +10,8 @@ use wrathplus_formats::{SkillLineCatalog, SpellCatalog, SPELL_EFFECT_SKILL_STEP}
 use wrathplus_protocol::types::TrainerSpell;
 
 use wrathplus_ui::script::{
-    ScriptValue, TrainerAbilityReq, TrainerService, TrainerServiceCategory, TrainerSkillReq,
-    TrainerState, TrainerTooltip, UiScript,
+    ScriptValue, TrainerAbilityReq, TrainerIntent, TrainerService, TrainerServiceCategory,
+    TrainerSkillReq, TrainerState, TrainerTooltip, UiScript,
 };
 
 use crate::entities::ItemDisplays;
@@ -430,7 +430,8 @@ impl NpcSession for TrainerOpen {
 
 /// Each `BuyTrainerService` becomes `CMSG_TRAINER_BUY_SPELL`; a close sends nothing.
 /// `OpenTrainer` closes an open trainer and asks for a list from the player's own guid
-/// (`0x6d1f20`), which no server answers.
+/// (`0x6d1f20`), which no server answers. The calls run in Lua call order, so a buy made before
+/// `OpenTrainer` reaches its trainer and one made after it finds none open.
 pub(crate) fn drain_trainer(
     script: Option<NonSendMut<UiScript>>,
     mut open: ResMut<TrainerOpen>,
@@ -440,23 +441,29 @@ pub(crate) fn drain_trainer(
     let Some(mut script) = script else {
         return;
     };
-    if script.take_trainer_open_self() {
-        if let Some(trainer) = me.and_then(|me| me.0) {
-            open.clear();
-            let _ = commands.0.send(ClientCommand::TrainerList { trainer });
+    let me = me.and_then(|me| me.0);
+    for intent in script.take_trainer_intents() {
+        match intent {
+            TrainerIntent::OpenSelf => {
+                let Some(trainer) = me else {
+                    continue;
+                };
+                open.clear();
+                let _ = commands.0.send(ClientCommand::TrainerList { trainer });
+            }
+            TrainerIntent::Buy(spell_id) => {
+                let Some(trainer) = open.trainer else {
+                    debug!(
+                        "ui_trainer: BuyTrainerService(spell {spell_id}) with no open trainer — ignored"
+                    );
+                    continue;
+                };
+                debug!("ui_trainer: buy service (trainer {trainer:#x}, spell {spell_id})");
+                let _ = commands
+                    .0
+                    .send(ClientCommand::TrainerBuySpell { trainer, spell_id });
+            }
         }
-    }
-    for spell_id in script.take_trainer_buys() {
-        let Some(trainer) = open.trainer else {
-            debug!(
-                "ui_trainer: BuyTrainerService(spell {spell_id}) with no open trainer — ignored"
-            );
-            continue;
-        };
-        debug!("ui_trainer: buy service (trainer {trainer:#x}, spell {spell_id})");
-        let _ = commands
-            .0
-            .send(ClientCommand::TrainerBuySpell { trainer, spell_id });
     }
     if script.take_trainer_close() {
         debug!("ui_trainer: client-side close (no packet)");
@@ -481,6 +488,8 @@ fn rederive_edge(edge: &FieldChanged) -> bool {
         || (edge.is_unit() && edge.named_field(Field::UnitLevel))
 }
 
+#[cfg(test)]
+mod drain_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

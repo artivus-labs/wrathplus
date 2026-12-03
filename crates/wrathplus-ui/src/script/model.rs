@@ -674,9 +674,10 @@ pub(crate) struct Model {
     pub(crate) bank_purchase: bool,
     pub(crate) bank_close: bool,
 
-    /// The open trainer, its buys, selection (a spell id, as every rebuild moves rows) and close.
+    /// The open trainer, its queued buys and opens (in call order), selection (a spell id, as
+    /// every rebuild moves rows) and close.
     pub(crate) trainer: Option<trainer::TrainerState>,
-    pub(crate) trainer_buys: Vec<u32>,
+    pub(crate) trainer_intents: Vec<trainer::TrainerIntent>,
     pub(crate) trainer_selection: Option<u32>,
     pub(crate) trainer_close: bool,
     /// Folded lines (`0xc0e4b0`, cleared on close too) and the line filter (`0xc0e4ac`): per list.
@@ -1387,7 +1388,7 @@ impl Model {
             bank_purchase: false,
             bank_close: false,
             trainer: None,
-            trainer_buys: Vec::new(),
+            trainer_intents: Vec::new(),
             trainer_selection: None,
             trainer_close: false,
             trainer_collapsed: HashSet::new(),
