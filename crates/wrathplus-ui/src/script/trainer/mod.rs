@@ -190,9 +190,8 @@ impl super::UiScript {
     }
 }
 
-/// A trainer call the app acts on, queued in Lua call order: the reference runs each at its call,
-/// so a buy before `OpenTrainer` reaches the trainer it was made at, and one after it finds no
-/// trainer open.
+/// A trainer call the app acts on, queued in Lua call order as the reference runs each: a buy
+/// before `OpenTrainer` reaches its trainer, and one after it finds none open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrainerIntent {
     /// `BuyTrainerService`: the row's spell id, resolved when the call was accepted.
