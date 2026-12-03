@@ -46,6 +46,13 @@ describe("describe", () => {
     );
     expect(line(ev("AGENT_HOLD_EXPIRED", "resting", 300))).toBe('Your hold "resting" ran out after 300 s: hold again or Goals.release().');
   });
+  test("a ghost kept from its corpse is notable, with how long and why", () => {
+    const stuck = ev("AGENT_GHOST_STUCK", 10, "ghost at the corpse, waiting for Skeletal Mage to move off", "Skeletal Mage 4 yd from the corpse", false);
+    expect(classify(stuck)).toBe("notable");
+    expect(line(stuck)).toBe(
+      "Still a ghost after 10 min: ghost at the corpse, waiting for Skeletal Mage to move off. Hostiles: Skeletal Mage 4 yd from the corpse. Spirit healer not seen in this client. Revive tunings: reach, clear, safe, spirit_after.",
+    );
+  });
   test("chat lines are clipped", () => {
     expect(line(ev("CHAT_MSG_WHISPER", "x".repeat(1000), "Bob")).length).toBeLessThan(330);
   });

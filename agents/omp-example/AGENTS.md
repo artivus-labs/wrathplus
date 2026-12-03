@@ -123,6 +123,10 @@ The built-ins, each documented in its own source (`read_lua_doc("Goals.push")`,
 - A walk you start by hand already holds the goal runner until it ends. Its arrival can be a
   reflex in your own Lua (watch `AgentWalk().status`, then `Goals.release()` or the next step) or
   a wake-up when it needs judgement (`Agent.ask`): which is yours to choose.
+- **`Revive`** stands up within reach of the corpse (it reads `reach` at most 36 and `clear`,
+  `safe` at most 45, saying so in `Revive.state`), falls back to the spirit healer after
+  `spirit_after` seconds (found from the graveyards, `AgentGraveyards()`, when not seen), and
+  `AGENT_GHOST_STUCK` wakes you every `stuck_every` seconds (300) you stay a ghost.
 
 Each built-in exposes its thresholds and switches as fields (`Combat.safe`, `Survive` bands,
 `Upkeep.sell`, `Revive.release_after`...): tune them as named numbers rather than replacing a

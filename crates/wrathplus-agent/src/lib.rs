@@ -31,7 +31,8 @@
 //!
 //! In Lua, besides the stock API: `AgentNearby([yards])`, `AgentFindNpc(service [, yards])`,
 //! `AgentPosition()`, `AgentTarget(guid)`, `AgentInteract(guid)`, `AgentCinematic()` (`world`),
-//! `AgentQuestPOI(quest)` (`quest_poi`), `AgentZones()` (`zones`), `AgentTaxiNodes()` (`taxi`), `AgentPath`, `AgentMoveTo`,
+//! `AgentQuestPOI(quest)` (`quest_poi`), `AgentZones()` (`zones`), `AgentTaxiNodes()` (`taxi`),
+//! `AgentGraveyards([x, y[, limit]])` (`graveyards`), `AgentPath`, `AgentMoveTo`,
 //! `AgentStop`, `AgentWalk`, `AgentServices` (`nav`, over local mmaps from `WOW_NAV_MMAPS`, else
 //! routes asked of the realm; services always from the realm), `AgentPoint(u, v [, frame])`
 //! (`point`), `AgentContract()` (`contract`), and the module functions (`env`).
@@ -56,6 +57,7 @@ mod contract;
 mod env;
 mod events;
 mod framexml;
+mod graveyards;
 mod look;
 mod lua;
 mod nav;
@@ -148,12 +150,14 @@ impl Plugin for AgentPlugin {
         let (pois, poi_link) = quest_poi::link();
         let (zones, zone_link) = zones::link();
         let (taxi, taxi_link) = taxi::link();
+        let (graveyards, graveyard_link) = graveyards::link();
         app.insert_resource(Link {
             world,
             nav,
             pois,
             zones,
             taxi,
+            graveyards,
             contract: plan.agent_contract,
             queue,
             events,
@@ -168,6 +172,7 @@ impl Plugin for AgentPlugin {
         .insert_resource(poi_link)
         .insert_resource(zone_link)
         .insert_resource(taxi_link)
+        .insert_resource(graveyard_link)
         .add_systems(Update, (pump_events, serve_jobs).chain())
         .add_systems(
             Update,
@@ -179,6 +184,7 @@ impl Plugin for AgentPlugin {
                 zones::load,
                 taxi::load,
                 taxi::mirror,
+                graveyards::load,
             ),
         );
         look::add_stamp(app);
@@ -206,6 +212,8 @@ struct Link {
     zones: zones::Handles,
     /// The flight paths and those known (`taxi`).
     taxi: taxi::Handles,
+    /// Where a released ghost appears (`graveyards`).
+    graveyards: graveyards::Handles,
     /// The observation contract kept to (`contract`); none: every assist on.
     contract: Option<contract::AgentContract>,
     /// The screenshots sent, to point into (`look`, `point`).
@@ -244,6 +252,9 @@ fn pump_events(
         }
         if let Err(e) = taxi::install(script.lua(), &link.taxi, &link.world, link.contract) {
             error!("agent port: flight paths: {e}");
+        }
+        if let Err(e) = graveyards::install(script.lua(), &link.graveyards, &link.world) {
+            error!("agent port: graveyards: {e}");
         }
         if let Err(e) = nav::install(script.lua(), &link.nav, &link.world) {
             error!("agent port: navigation functions: {e}");

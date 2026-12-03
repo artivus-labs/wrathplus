@@ -387,7 +387,7 @@ pub use elevators::{
 
 // The flight-master catalogs, nodes and direct-hop fares; `taxi` above holds the waypoints.
 mod taxi_nodes;
-pub use taxi_nodes::{load_taxi_nodes, TaxiNode, TaxiNodes};
+pub use taxi_nodes::{load_taxi_nodes, load_world_safe_locs, TaxiNode, TaxiNodes, WorldSafeLoc};
 mod taxi_path;
 pub use taxi_path::{load_taxi_paths, TaxiPath, TaxiPaths};
 

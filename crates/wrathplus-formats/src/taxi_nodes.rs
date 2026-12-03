@@ -11,6 +11,11 @@ use wrathplus_dbc::{FieldType, Schema, SchemaField};
 use crate::dbc::{f32_at, parse, str_at, u32_at};
 use crate::Chain;
 
+// Where a released ghost appears, the graveyards: a ghost's way back, as the nodes are a flight's.
+#[path = "world_safe_locs.rs"]
+mod world_safe_locs;
+pub use world_safe_locs::{load_world_safe_locs, WorldSafeLoc};
+
 const TAXI_NODES: &str = "DBFilesClient\\TaxiNodes.dbc";
 
 /// One `TaxiNodes.dbc` row, a flight-master node.

@@ -45,6 +45,8 @@ const NOTABLE: Record<string, (args: unknown[]) => string | null> = {
   AGENT_COMBAT_REVIEW: (a) => `${a[0]} Worth a look: is the rotation the right one, in the right order? Rework Rotation.list (and keep it in a module) if not.`,
   AGENT_PULL_REFUSED: (a) =>
     `Combat refused to pull ${a[0]}: ${a[1]}. Pick a safer mob or place, rest or repair first; Combat.engage(guid, { force = true }) only if you are sure.`,
+  AGENT_GHOST_STUCK: (a) =>
+    `Still a ghost after ${a[0]} min: ${a[1]}. Hostiles: ${a[2]}. Spirit healer ${a[3] ? "seen" : "not seen in this client"}. Revive tunings: reach, clear, safe, spirit_after.`,
   AGENT_FLEEING: (a) => `Running from a fight (${a[0]}). What made it unwinnable: the mob's level, a second mob, your health at the pull, your weapon?`,
   PLAYER_CAMPING: () => "The client is logging out (20 s): CancelLogout() to stay in the world.",
   AGENT_ASK: (a) => askLine(a),
@@ -81,6 +83,7 @@ export const PLANNER_EVENTS = new Set([
   "AGENT_COMBAT_REVIEW",
   "AGENT_PULL_REFUSED",
   "AGENT_FLEEING",
+  "AGENT_GHOST_STUCK",
   "AGENT_RESTED",
   "AGENT_ASK",
 ]);
