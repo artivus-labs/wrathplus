@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { boundaryOf, CaptureOrder, ConstantRate, MjpegParser } from "../mjpeg.ts";
+import { videoRoute } from "../video.ts";
 import { clipFile, clipName, deleteClip, ffmpegBinary, listClips, maxSeconds, Recorder, startRecording, sweepPartials } from "../recordings.ts";
 
 const enc = new TextEncoder();
@@ -84,6 +85,7 @@ const jpeg = ffmpeg
   : new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
 let served = 0;
 let asked = 0;
+let declinedShots = 0;
 const client = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -95,6 +97,13 @@ const client = Bun.serve({
     if (path === "/redirect/stream") {
       return new Response(null, { status: 307, headers: { Location: `${new URL(request.url).origin}/stream${new URL(request.url).search}` } });
     }
+    // A client that declines this stream (no write deadline) and names the fallback.
+    if (path === "/declined/stream") return Response.json({ error: "no write deadline", fallback: "/screenshot" }, { status: 503 });
+    if (path === "/declined/screenshot") {
+      const n = ++declinedShots;
+      return new Response(jpeg, { headers: { "X-Agent-Frame": JSON.stringify({ frame: n, time: n / 10 }) } });
+    }
+    if (path === "/busy/stream") return Response.json({ error: "busy" }, { status: 503 });
     if (path === "/away/stream") return new Response(null, { status: 307, headers: { Location: "http://example.invalid/stream" } });
     // One frame, then the response stays open with nothing more (a client that stalled).
     if (path === "/stall/stream") {
@@ -241,4 +250,23 @@ test("the control port's redirect to the stream port is followed with the token,
   const away = await startRecording({ ...source, url: `${source.url}/away` }, join(dir, "a.mp4"), { seconds: 0.5, ffmpeg: fakeFfmpeg }).done;
   expect(away.file).toBeNull();
   expect(away.error).toContain("502");
+});
+
+test("a stream declined with the screenshot fallback is recorded and shown from screenshots; a bare 503 is not", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wp-rec-"));
+  const declined = await startRecording({ ...source, url: `${source.url}/declined` }, join(dir, "d.mp4"), { seconds: 0.5, ffmpeg: fakeFfmpeg }).done;
+  expect(declined).toMatchObject({ file: join(dir, "d.mp4"), source: "screenshots", frames: 15 });
+  const busy = await startRecording({ ...source, url: `${source.url}/busy` }, join(dir, "b.mp4"), { seconds: 0.5, ffmpeg: fakeFfmpeg }).done;
+  expect(busy.file).toBeNull();
+  expect(busy.error).toContain("503");
+
+  const recorder = new Recorder(dir, { WRATHPLUS_FFMPEG: fakeFfmpeg });
+  const page = (url: string) => {
+    const at = new URL(`http://127.0.0.1/api/agents/A/stream`);
+    return videoRoute(new Request(at.href), at, dir, recorder, () => ({ ...source, url }));
+  };
+  const toPage = (await page(`${source.url}/declined`))!;
+  expect(toPage.status).toBe(404);
+  expect(await toPage.json()).toMatchObject({ fallback: true });
+  expect((await page(`${source.url}/busy`))!.status).toBe(502);
 });

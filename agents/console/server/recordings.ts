@@ -157,6 +157,24 @@ export async function openStream(source: Source, query: URLSearchParams, signal:
   return fetch(to, { headers, signal, redirect: "error" });
 }
 
+/**
+ * Whether a `/stream` answer means "use screenshots": a client without a stream (404, 501), or
+ * one that declined this stream and says so (503 with `fallback: "/screenshot"`, e.g. no write
+ * deadline could be set on the connection). Reads (and so ends) the answer's body.
+ */
+export async function screenshotsInstead(response: Response): Promise<boolean> {
+  if (response.status === 404 || response.status === 501) {
+    await response.body?.cancel();
+    return true;
+  }
+  if (response.status !== 503) {
+    await response.body?.cancel();
+    return false;
+  }
+  const said = (await response.json().catch(() => null)) as { fallback?: unknown } | null;
+  return said?.fallback === "/screenshot";
+}
+
 /** A client's frames: its `/stream`, else (a client built before it) screenshots polled three at a
  *  time, about 9 a second, each new capture once. `said` hears which. */
 async function* framesOf(source: Source, asked: { fps: number; scale: number; quality: number }, signal: AbortSignal, said: (from: "stream" | "screenshots") => void): AsyncGenerator<Part> {
@@ -169,8 +187,7 @@ async function* framesOf(source: Source, asked: { fps: number; scale: number; qu
     yield* partsOf(response.body, boundary);
     return;
   }
-  await response.body?.cancel();
-  if (response.status !== 404 && response.status !== 501) throw new Error(`the client answered ${response.status}`);
+  if (!(await screenshotsInstead(response))) throw new Error(`the client answered ${response.status}`);
   said("screenshots");
   const waiting: (Part & { asked: number })[] = [];
   let asks = 0;

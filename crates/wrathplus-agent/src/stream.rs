@@ -43,8 +43,11 @@ pub(crate) struct Timing {
     /// Each part (or resend) must be written whole within this long, however the watcher reads:
     /// one that stopped reading, or reads too slowly, is dropped.
     pub part: Duration,
-    /// The request's head must arrive within this long.
+    /// The request's head must arrive whole within this long of the connection, however it is
+    /// dripped.
     pub head: Duration,
+    /// Connections still sending their head at once; one more is closed unanswered.
+    pub waiting: usize,
     /// Installs a write deadline on a watcher's socket (`None` lifts it); a stream is only served
     /// once this succeeds. `TcpStream::set_write_timeout` outside tests.
     pub deadline: fn(&std::net::TcpStream, Option<Duration>) -> std::io::Result<()>,
@@ -57,6 +60,7 @@ impl Default for Timing {
             stale: Duration::from_secs(10),
             part: Duration::from_secs(5),
             head: Duration::from_secs(5),
+            waiting: 8,
             deadline: std::net::TcpStream::set_write_timeout,
         }
     }
@@ -135,6 +139,8 @@ pub(crate) struct Hub {
     ids: AtomicU64,
     seq: AtomicU64,
     pub(crate) timing: Timing,
+    /// Connections on the stream port not yet past their request head (`stream_port`).
+    pub(crate) waiting: std::sync::atomic::AtomicUsize,
 }
 
 /// A watcher's place in the [`Hub`]; dropping it stops its frames.

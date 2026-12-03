@@ -370,3 +370,108 @@ fn a_watcher_reading_a_trickle_is_cut_at_the_part_deadline() {
         "a trickling watcher kept a part open past its deadline"
     );
 }
+
+/// The test's view of a hub's connections still sending their heads.
+fn waiting(hub: &Hub) -> usize {
+    hub.waiting.load(Ordering::Acquire)
+}
+
+/// Whether the server closed `socket` without answering (EOF or a reset, and no bytes).
+fn closed_unanswered(socket: &mut TcpStream) -> bool {
+    // A socket the server already reset cannot even take a timeout (EINVAL on macOS): closed.
+    if socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .is_err()
+    {
+        return true;
+    }
+    let mut answer = Vec::new();
+    match socket.read_to_end(&mut answer) {
+        Ok(_) => answer.is_empty(),
+        Err(e) => {
+            answer.is_empty()
+                && e.kind() != std::io::ErrorKind::WouldBlock
+                && e.kind() != std::io::ErrorKind::TimedOut
+        }
+    }
+}
+
+/// A head dripped a byte every 40 ms (well inside any idle timeout) past the 300 ms head budget
+/// is cut unanswered and its worker released; the same head in a few pieces within the budget is
+/// served.
+#[test]
+fn a_head_dripped_past_its_budget_is_cut_and_a_fragmented_one_within_it_is_served() {
+    let hub = hub_with(Timing {
+        head: Duration::from_millis(300),
+        ..timed(50, 60_000, 1_000)
+    });
+    let (_, at) = serving(None, hub.clone());
+    let request =
+        format!("GET /stream HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+    let mut drip = TcpStream::connect(at).unwrap();
+    let started = Instant::now();
+    for byte in request.as_bytes() {
+        if drip.write_all(&[*byte]).is_err() || started.elapsed() > Duration::from_secs(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(closed_unanswered(&mut drip), "a dripped head was answered");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        (hub.watching(), waiting(&hub)),
+        (0, 0),
+        "the worker kept its place"
+    );
+
+    let mut pieces = TcpStream::connect(at).unwrap();
+    for piece in request.as_bytes().chunks(request.len() / 4 + 1) {
+        pieces.write_all(piece).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut status = [0u8; 12];
+    pieces.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200");
+}
+
+/// Two connections still sending their heads fill the waiting places: a third is closed at
+/// once, unanswered; once theirs run out of time, a new one is served.
+#[test]
+fn connections_beyond_the_waiting_places_are_closed() {
+    let hub = hub_with(Timing {
+        head: Duration::from_millis(400),
+        waiting: 2,
+        ..timed(50, 60_000, 1_000)
+    });
+    let (_, at) = serving(None, hub.clone());
+    let slow: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut s = TcpStream::connect(at).unwrap();
+            s.write_all(b"GET /str").unwrap();
+            s
+        })
+        .collect();
+    let until = Instant::now() + Duration::from_secs(2);
+    while waiting(&hub) < 2 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(waiting(&hub), 2);
+    let mut extra = TcpStream::connect(at).unwrap();
+    let asked = Instant::now();
+    assert!(
+        closed_unanswered(&mut extra),
+        "a third head-sender was let in"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_millis(300),
+        "closed at once, not at the head deadline"
+    );
+    let until = Instant::now() + Duration::from_secs(3);
+    while waiting(&hub) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(waiting(&hub), 0, "the slow heads ran out of time");
+    drop(slow);
+    let mut served = open(at, "/stream", "");
+    assert!(head(&mut served)[0].starts_with("HTTP/1.1 200"));
+}

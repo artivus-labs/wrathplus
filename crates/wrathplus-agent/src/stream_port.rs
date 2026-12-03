@@ -10,6 +10,10 @@
 //!   again, or before the first a blank preamble line), so one that left fails a write;
 //! - a stream with no new frame that encodes for [`Timing::stale`] ends with the closing boundary.
 //!
+//! Before any of that, a connection's whole request head must arrive within [`Timing::head`] of
+//! the connection (a head dripped a byte at a time is cut there, unanswered), and at most
+//! [`Timing::waiting`] connections may be sending their heads at once; another is closed at once.
+//!
 //! A socket that cannot take a write deadline is not streamed to: it is answered `503` with
 //! `fallback: "/screenshot"`.
 
@@ -17,6 +21,7 @@ use crate::stream::{part, Ask, Hub, Timing, BOUNDARY, MAX_WATCHERS};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,24 +45,52 @@ pub(crate) fn listen(hub: Arc<Hub>, gate: Gate) -> Result<SocketAddr, String> {
         .name("agent-stream-port".into())
         .spawn(move || {
             for socket in listener.incoming().flatten() {
+                // Before its head is in, a connection holds a waiting place; beyond them it is
+                // closed unanswered (nothing is read from it, so nothing is promised).
+                let Some(waiting) = Waiting::take(&hub) else {
+                    drop(socket);
+                    continue;
+                };
                 let (hub, gate) = (hub.clone(), gate.clone());
                 let _ = std::thread::Builder::new()
                     .name("agent-stream".into())
-                    .spawn(move || watch(&hub, &gate, socket));
+                    .spawn(move || watch(&hub, &gate, socket, waiting));
             }
         })
         .map_err(|e| e.to_string())?;
     Ok(address)
 }
 
-/// One connection: its deadlines, its request, then the stream until it ends.
-fn watch(hub: &Arc<Hub>, gate: &Gate, mut socket: TcpStream) {
+/// A connection's place among those still sending their head ([`Timing::waiting`]).
+struct Waiting(Arc<Hub>);
+
+impl Waiting {
+    fn take(hub: &Arc<Hub>) -> Option<Waiting> {
+        let limit = hub.timing.waiting;
+        hub.waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Waiting(hub.clone()))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One connection: its request head within [`Timing::head`] of arriving, its deadlines, then the
+/// stream until it ends. `waiting` is given up once the head is in (or not).
+fn watch(hub: &Arc<Hub>, gate: &Gate, mut socket: TcpStream, waiting: Waiting) {
     let timing = hub.timing;
     // The request is read whole first, so an answer never meets unread bytes (a reset).
-    if socket.set_read_timeout(Some(timing.head)).is_err() {
-        return;
-    }
-    let Some(head) = read_head(&mut socket) else {
+    let head = read_head(&mut socket, Instant::now() + timing.head);
+    drop(waiting);
+    let Some(head) = head else {
+        let _ = socket.shutdown(std::net::Shutdown::Both);
         return;
     };
     if (timing.deadline)(&socket, Some(timing.part)).is_err() {
@@ -78,11 +111,17 @@ fn watch(hub: &Arc<Hub>, gate: &Gate, mut socket: TcpStream) {
     let _ = socket.shutdown(std::net::Shutdown::Both);
 }
 
-/// The request line and headers, up to the blank line (none if it never comes whole).
-fn read_head(socket: &mut TcpStream) -> Option<String> {
+/// The request line and headers, up to the blank line, by `deadline` (each read is allowed only
+/// the time left, so a head dripped a byte at a time still ends there); none if it never comes
+/// whole.
+fn read_head(socket: &mut TcpStream, deadline: Instant) -> Option<String> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+            return None;
+        }
         let n = socket.read(&mut byte).ok().filter(|n| *n > 0)?;
         head.extend_from_slice(&byte[..n]);
         if head.len() > MAX_HEAD {

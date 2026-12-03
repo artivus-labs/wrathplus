@@ -6,7 +6,7 @@
 //   GET /api/agents/:id/recordings                    the clips, and the recording running
 //   GET /api/agents/:id/recordings/:name[?download=1] one clip (byte ranges, for seeking)
 
-import { clipFile, listClips, openStream, type Recorder, type Source } from "./recordings.ts";
+import { clipFile, listClips, openStream, type Recorder, screenshotsInstead, type Source } from "./recordings.ts";
 
 /** An agent's control port and token, or null for no such agent (or no token to send). */
 export type SourceOf = (id: string) => Source | null;
@@ -30,12 +30,11 @@ async function stream(source: Source, url: URL, signal: AbortSignal): Promise<Re
   } catch {
     return Response.json({ error: "the client did not answer" }, { status: 502 });
   }
-  if (upstream.status === 404 || upstream.status === 501) {
-    await upstream.body?.cancel();
-    return Response.json({ error: "this client has no frame stream", fallback: true }, { status: 404 });
+  if (!upstream.ok && (await screenshotsInstead(upstream))) {
+    return Response.json({ error: "this client has no frame stream for this page", fallback: true }, { status: 404 });
   }
   if (!upstream.ok || !upstream.body) {
-    await upstream.body?.cancel();
+    await upstream.body?.cancel().catch(() => {});
     return Response.json({ error: `the client answered ${upstream.status}` }, { status: 502 });
   }
   return new Response(upstream.body, {
