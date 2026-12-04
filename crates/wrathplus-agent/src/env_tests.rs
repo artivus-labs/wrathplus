@@ -80,14 +80,120 @@ fn reload_and_unload_call_stop_before_clearing_the_loaded_module() {
         (unloaded, again, stops, last, cached),
         (true, false, 2, 2, false)
     );
-    // A throwing stop() must not block reloading or unloading a broken module.
+    // A throwing stop() must not block reloading or unloading a broken module, and both
+    // AgentReload and AgentUnload return the stop error so callers can warn or abort.
     script.run("require('grind.broken')").unwrap();
+    let (reloaded, reload_err): (bool, Option<String>) = script
+        .eval("local m, err = AgentReload('grind.broken') return m ~= nil, err")
+        .unwrap();
+    assert!(reloaded);
+    assert!(
+        reload_err
+            .as_deref()
+            .is_some_and(|e| e.contains("stop boom")),
+        "expected reload stop error, got {reload_err:?}"
+    );
+    let (unloaded, stop_err): (bool, Option<String>) =
+        script.eval("return AgentUnload('grind.broken')").unwrap();
+    assert!(unloaded);
+    assert!(
+        stop_err.as_deref().is_some_and(|e| e.contains("stop boom")),
+        "expected stop error, got {stop_err:?}"
+    );
+    // When both the previous instance's stop() throws and the new source fails to load, both
+    // errors are surfaced.
+    script.run("require('grind.broken')").unwrap();
+    std::fs::write(dir.join("grind/broken.lua"), "return (").unwrap();
+    let both_err = script
+        .run("AgentReload('grind.broken')")
+        .unwrap_err()
+        .to_string();
+    assert!(both_err.contains("stop() also failed"), "{both_err}");
+    assert!(both_err.contains("stop boom"), "{both_err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn judge_swap_and_delete_unload_chunks_stop_each_instance_once() {
+    let dir = scratch("judge-swap-once");
+    std::fs::create_dir_all(dir.join("grind")).unwrap();
+    let module_src = r#"
+        next_id = (next_id or 0) + 1
+        stops_by_id = stops_by_id or {}
+        local id = next_id
+        stops_by_id[id] = 0
+        return { id = id, stop = function() stops_by_id[id] = stops_by_id[id] + 1 end }
+    "#;
+    std::fs::write(dir.join("grind/loop.lua"), module_src).unwrap();
+    let mut script = UiScript::new().unwrap();
+    install(&script, dir.clone()).unwrap();
+    // Initial champion loaded before the trial starts, then 4 ABBA windows + promotion via the
+    // exact reload chunk Judge.#load emits, followed by a version-zero removal via AgentUnload.
+    script.run("require('grind.loop')").unwrap();
+    for _ in 0..5 {
+        let status: String = script
+            .eval(
+                "local _, err = AgentReload(\"grind.loop\") \
+                 if err ~= nil then return \"stop_error\" end return \"ok\"",
+            )
+            .unwrap();
+        assert_eq!(status, "ok");
+    }
+    let status: String = script
+        .eval(
+            "local _, err = AgentUnload(\"grind.loop\") \
+             if err ~= nil then return \"stop_error\" end return \"ok\"",
+        )
+        .unwrap();
+    assert_eq!(status, "ok");
+    let counts: Vec<i64> = script
+        .eval("local t = {} for i = 1, next_id do t[i] = stops_by_id[i] end return t")
+        .unwrap();
+    assert_eq!(counts, vec![1, 1, 1, 1, 1, 1]);
+
+    // Judge reload and unload chunks both propagate stop_error when stop() throws before clearing a
+    // frame's OnUpdate handler.
+    std::fs::write(
+        dir.join("grind/leaky.lua"),
+        r#"
+        ticks = 0
+        local f = CreateFrame("Frame")
+        f:SetScript("OnUpdate", function() ticks = ticks + 1 end)
+        return { stop = function() error("stop boom") end }
+        "#,
+    )
+    .unwrap();
+    script.run("require('grind.leaky')").unwrap();
+    let (reload_status, reload_err): (String, String) = script
+        .eval(
+            "local _, err = AgentReload(\"grind.leaky\") \
+             if err ~= nil then return \"stop_error\", tostring(err) end return \"ok\", \"\"",
+        )
+        .unwrap();
+    assert_eq!(reload_status, "stop_error");
+    assert!(
+        reload_err.contains("stop boom"),
+        "unexpected err: {reload_err}"
+    );
+    let (status, err): (String, String) = script
+        .eval(
+            "local unloaded, err = AgentUnload(\"grind.leaky\") \
+             if not unloaded then return \"not loaded\", \"\" end \
+             if err ~= nil then return \"stop_error\", tostring(err) end \
+             return \"unloaded\", \"\"",
+        )
+        .unwrap();
+    assert_eq!(status, "stop_error");
+    assert!(err.contains("stop boom"), "unexpected err: {err}");
     assert!(script
-        .eval::<bool>("return AgentReload('grind.broken') ~= nil")
+        .eval::<bool>("return __wp_loaded['grind.leaky'] == nil")
         .unwrap());
-    assert!(script
-        .eval::<bool>("return AgentUnload('grind.broken')")
-        .unwrap());
+    script.tick(0.1);
+    let ticks: i64 = script.eval("return ticks").unwrap();
+    assert!(
+        ticks > 0,
+        "broken stop left OnUpdate running, justifying partial-success warning"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
