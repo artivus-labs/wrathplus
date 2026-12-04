@@ -80,12 +80,19 @@ fn reload_and_unload_call_stop_before_clearing_the_loaded_module() {
         (unloaded, again, stops, last, cached),
         (true, false, 2, 2, false)
     );
-    // A throwing stop() must not block reloading or unloading a broken module, and AgentUnload
-    // reports the error so callers can warn about possible surviving callbacks.
+    // A throwing stop() must not block reloading or unloading a broken module, and both
+    // AgentReload and AgentUnload return the stop error so callers can warn or abort.
     script.run("require('grind.broken')").unwrap();
-    assert!(script
-        .eval::<bool>("return AgentReload('grind.broken') ~= nil")
-        .unwrap());
+    let (reloaded, reload_err): (bool, Option<String>) = script
+        .eval("local m, err = AgentReload('grind.broken') return m ~= nil, err")
+        .unwrap();
+    assert!(reloaded);
+    assert!(
+        reload_err
+            .as_deref()
+            .is_some_and(|e| e.contains("stop boom")),
+        "expected reload stop error, got {reload_err:?}"
+    );
     let (unloaded, stop_err): (bool, Option<String>) =
         script.eval("return AgentUnload('grind.broken')").unwrap();
     assert!(unloaded);
@@ -93,6 +100,16 @@ fn reload_and_unload_call_stop_before_clearing_the_loaded_module() {
         stop_err.as_deref().is_some_and(|e| e.contains("stop boom")),
         "expected stop error, got {stop_err:?}"
     );
+    // When both the previous instance's stop() throws and the new source fails to load, both
+    // errors are surfaced.
+    script.run("require('grind.broken')").unwrap();
+    std::fs::write(dir.join("grind/broken.lua"), "return (").unwrap();
+    let both_err = script
+        .run("AgentReload('grind.broken')")
+        .unwrap_err()
+        .to_string();
+    assert!(both_err.contains("stop() also failed"), "{both_err}");
+    assert!(both_err.contains("stop boom"), "{both_err}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -114,19 +131,27 @@ fn judge_swap_and_delete_unload_chunks_stop_each_instance_once() {
     // exact reload chunk Judge.#load emits, followed by a version-zero removal via AgentUnload.
     script.run("require('grind.loop')").unwrap();
     for _ in 0..5 {
-        script
-            .run("AgentReload(\"grind.loop\") return true")
+        let status: String = script
+            .eval(
+                "local _, err = AgentReload(\"grind.loop\") \
+                 if err ~= nil then return \"stop_error\" end return \"ok\"",
+            )
             .unwrap();
+        assert_eq!(status, "ok");
     }
-    script
-        .run("AgentUnload(\"grind.loop\") return true")
+    let status: String = script
+        .eval(
+            "local _, err = AgentUnload(\"grind.loop\") \
+             if err ~= nil then return \"stop_error\" end return \"ok\"",
+        )
         .unwrap();
+    assert_eq!(status, "ok");
     let counts: Vec<i64> = script
         .eval("local t = {} for i = 1, next_id do t[i] = stops_by_id[i] end return t")
         .unwrap();
     assert_eq!(counts, vec![1, 1, 1, 1, 1, 1]);
 
-    // Unload chunk from LuaFiles.#delete reports stop_error when stop() throws before clearing a
+    // Judge reload and unload chunks both propagate stop_error when stop() throws before clearing a
     // frame's OnUpdate handler.
     std::fs::write(
         dir.join("grind/leaky.lua"),
@@ -139,6 +164,17 @@ fn judge_swap_and_delete_unload_chunks_stop_each_instance_once() {
     )
     .unwrap();
     script.run("require('grind.leaky')").unwrap();
+    let (reload_status, reload_err): (String, String) = script
+        .eval(
+            "local _, err = AgentReload(\"grind.leaky\") \
+             if err ~= nil then return \"stop_error\", tostring(err) end return \"ok\", \"\"",
+        )
+        .unwrap();
+    assert_eq!(reload_status, "stop_error");
+    assert!(
+        reload_err.contains("stop boom"),
+        "unexpected err: {reload_err}"
+    );
     let (status, err): (String, String) = script
         .eval(
             "local unloaded, err = AgentUnload(\"grind.leaky\") \

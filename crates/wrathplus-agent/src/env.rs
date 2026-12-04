@@ -172,8 +172,16 @@ pub(crate) fn install(script: &UiScript, dir: PathBuf) -> mlua::Result<bool> {
     lua.globals().set("require", require_fn)?;
     let reload_dir = dir.clone();
     let reload = lua.create_function(move |lua, name: String| {
-        let _ = stop_loaded(lua, &name)?;
-        load_module(lua, &reload_dir, &name)
+        let (_, stop_err) = stop_loaded(lua, &name)?;
+        match load_module(lua, &reload_dir, &name) {
+            Ok(value) => Ok((value, stop_err)),
+            Err(load_err) => match stop_err {
+                Some(se) => Err(mlua::Error::runtime(format!(
+                    "{load_err} (previous instance's stop() also failed: {se})"
+                ))),
+                None => Err(load_err),
+            },
+        }
     })?;
     lua.globals().set("AgentReload", reload)?;
     let unload = lua.create_function(|lua, name: String| stop_loaded(lua, &name))?;

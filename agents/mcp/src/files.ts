@@ -66,10 +66,11 @@ function lineRange(rel: string, text: string, offset = 1, limit?: number): FileA
   return { ok: true, text: `${rel}, lines ${offset}-${last} of ${total}:\n${lines.slice(offset - 1, last).join("\n")}` };
 }
 
-/** The Lua chunk that reloads `module` if it is loaded, answering "reloaded" or "not loaded". */
+/** The Lua chunk that reloads `module` if it is loaded, answering "reloaded", "not loaded",
+ *  or ("reloaded_stop_error", error) when the previous instance's `stop()` threw. */
 export function reloadLua(module: string): string {
   const name = JSON.stringify(module);
-  return `if not (__wp_loaded and __wp_loaded[${name}] ~= nil) then return "not loaded" end AgentReload(${name}) return "reloaded"`;
+  return `if not (__wp_loaded and __wp_loaded[${name}] ~= nil) then return "not loaded" end local _, err = AgentReload(${name}) if err ~= nil then return "reloaded_stop_error", tostring(err) end return "reloaded"`;
 }
 
 /** The Lua chunk that stops and unloads `module` if it is loaded, answering "unloaded",
@@ -232,6 +233,13 @@ export class LuaFiles {
     const answer = (await this.port.lua(reloadLua(r.module))) as { ok?: boolean; values?: unknown[]; error?: string };
     if (answer?.ok === false) {
       return refused(`${done}, but reloading ${r.module} failed, so it is not loaded now: ${answer.error ?? "unknown error"}`);
+    }
+    if (answer?.values?.[0] === "reloaded_stop_error") {
+      const reason = typeof answer.values[1] === "string" ? answer.values[1] : "unknown error";
+      return {
+        ok: true,
+        text: `${done}; ${r.module} was reloaded, but the previous instance's stop() failed (${reason}) — callbacks or frames it registered may still be running`,
+      };
     }
     return answer?.values?.[0] === "reloaded"
       ? { ok: true, text: `${done}; ${r.module} was loaded and is reloaded` }

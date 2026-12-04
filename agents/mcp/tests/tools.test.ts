@@ -402,7 +402,10 @@ function modulesPort(
       }
       const name = /__wp_loaded\["([^"]+)"\]/.exec(req.body)?.[1] ?? "";
       if (!loaded.has(name)) return Response.json({ ok: true, values: ["not loaded"], output: [] });
-      return Response.json(failReload ? { ok: false, error: `[string "@agent/${name}.lua"]:1: unexpected symbol`, output: [] } : { ok: true, values: ["reloaded"], output: [] });
+      if (failReload) return Response.json({ ok: false, error: `[string "@agent/${name}.lua"]:1: unexpected symbol`, output: [] });
+      const reloadStopErr = opts.stopErrors?.get(name);
+      if (reloadStopErr) return Response.json({ ok: true, values: ["reloaded_stop_error", reloadStopErr], output: [] });
+      return Response.json({ ok: true, values: ["reloaded"], output: [] });
     }
     const name = decodeURIComponent(req.path.slice("/files/".length));
     if (req.method === "PUT") {
@@ -505,6 +508,11 @@ describe("file tools over Lua modules", () => {
     expect(edited.isError).toBe(true);
     expect(textOf(edited)).toStartWith("edited autoexec.lua (1 replacement) (10 chars), but reloading autoexec failed, so it is not loaded now: ");
     expect(files.get("autoexec")).toBe("print(3()\n");
+    reply = modulesPort(files, new Set(["autoexec"]), false, { stopErrors: new Map([["autoexec", "stop boom"]]) });
+    const leakyReload = await call("write_file", { path: "autoexec.lua", content: "print(4)\n" }, client);
+    expect(leakyReload.isError).toBeFalsy();
+    expect(textOf(leakyReload)).toContain("autoexec was reloaded, but the previous instance's stop() failed (stop boom)");
+    expect(textOf(leakyReload)).toContain("callbacks or frames it registered may still be running");
   });
 
   test("read_file returns a line range under a header", async () => {

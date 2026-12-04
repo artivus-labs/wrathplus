@@ -403,9 +403,28 @@ export interface JudgeOptions {
 }
 
 /** Reload a module on disk (`AgentReload` stops the previous loaded instance once before loading). */
-const reloadLua = (name: string) => `AgentReload(${JSON.stringify(name)}) return true`;
+const reloadLua = (name: string) =>
+  `local _, err = AgentReload(${JSON.stringify(name)}) if err ~= nil then return "stop_error", tostring(err) end return "ok"`;
 /** Stop and forget a loaded module when removing it (version 0). */
-const unloadLua = (name: string) => `AgentUnload(${JSON.stringify(name)}) return true`;
+const unloadLua = (name: string) =>
+  `local _, err = AgentUnload(${JSON.stringify(name)}) if err ~= nil then return "stop_error", tostring(err) end return "ok"`;
+
+/** Raised when `stop()` throws during a swap: callbacks may survive until the UI VM resets. */
+class StopError extends Error {
+  constructor(readonly module: string, readonly detail: string) {
+    super(
+      `stopping ${module} failed (${detail}) — callbacks or frames it registered may still be running; VM isolation is lost until a UI reload or client restart`,
+    );
+  }
+}
+
+interface Contamination {
+  module: string;
+  reason: string;
+  at: number;
+  clientTime?: number;
+  character?: string;
+}
 
 /** Which arm runs in window `w`: pairs alternate their order (ABBA), so drift cancels. */
 export function armOf(w: number): { pair: number; arm: Arm } {
@@ -421,6 +440,7 @@ export class Judge {
   #queue: number[] = [];
   #proposals = new Map<number, { module: string; version: number; claim: string }>();
   #trial: Trial | undefined;
+  #contaminated: Contamination | undefined;
   #busy = false;
 
   constructor(readonly options: JudgeOptions) {
@@ -461,26 +481,65 @@ export class Judge {
       try {
         await this.#load(e.module, s.champion);
       } catch (error) {
+        if (error instanceof StopError) this.#markContaminated(e.module, error.message, this.options.latest(), s.character);
         reason += ` (putting it back failed: ${error instanceof Error ? error.message : String(error)})`;
       }
       this.ledger.append({ kind: "ended", trial: e.trial, module: e.module, outcome: "abandoned", reason });
     }
   }
 
+  #markContaminated(module: string, reason: string, sample?: Sample, character?: string): void {
+    this.#contaminated = {
+      module,
+      reason,
+      at: sample?.at ?? this.#now(),
+      clientTime: sample?.client_time,
+      character: character ?? (sample ? characterKey(sample.name, sample.realm) : undefined),
+    };
+  }
+
+  /** True once a UI reload or client restart has happened since VM isolation was lost. */
+  #isolationRestored(last?: Sample): boolean {
+    const c = this.#contaminated;
+    if (!c) return true;
+    const samples = c.character ? this.options.store.all(c.character).filter((s) => s.at > c.at) : [];
+    const list = last && last.at > c.at && samples.at(-1)?.at !== last.at ? [...samples, last] : samples;
+    let prevTime = c.clientTime;
+    for (const s of list) {
+      if (s.ui_reloaded || (prevTime !== undefined && s.client_time < prevTime)) return true;
+      prevTime = s.client_time;
+    }
+    return false;
+  }
+
+  /** Put a version's file on disk without reloading the Lua VM. */
+  async #restoreFile(module: string, version: number): Promise<void> {
+    const source = this.versions.source(module, version);
+    if (source === undefined) await this.options.port.deleteModule(module).catch(() => undefined);
+    else await this.options.port.saveModule(module, source).catch(() => undefined);
+  }
+
   /** Put a version on the client and (re)load it; version 0 removes the module. */
   async #load(module: string, version: number): Promise<void> {
-    const ok = (answer: unknown) => {
-      const a = answer as { ok?: boolean; error?: string };
-      if (!a?.ok) throw new Error(`loading ${module} v${version}: ${a?.error ?? "no answer"}`);
+    const check = (answer: unknown) => {
+      const a = answer as { ok?: boolean; error?: string; values?: unknown[] };
+      if (!a?.ok) {
+        const msg = a?.error ?? "no answer";
+        if (msg.includes("stop() also failed")) throw new StopError(module, msg);
+        throw new Error(`loading ${module} v${version}: ${msg}`);
+      }
+      if (a.values?.[0] === "stop_error") {
+        throw new StopError(module, typeof a.values[1] === "string" ? a.values[1] : "unknown error");
+      }
     };
     const source = this.versions.source(module, version);
     if (source === undefined) {
       await this.options.port.deleteModule(module).catch(() => undefined);
-      ok(await this.options.port.lua(unloadLua(module)));
+      check(await this.options.port.lua(unloadLua(module)));
       return;
     }
     await this.options.port.saveModule(module, source);
-    ok(await this.options.port.lua(reloadLua(module)));
+    check(await this.options.port.lua(reloadLua(module)));
   }
 
   /** The client's copy of the module: undefined when there is none. */
@@ -524,6 +583,10 @@ export class Judge {
   async #step(): Promise<void> {
     const now = this.#now();
     const last = this.options.latest();
+    if (this.#contaminated) {
+      if (!this.#isolationRestored(last)) return;
+      this.#contaminated = undefined;
+    }
     const inWorld = !!last && now - last.at <= this.options.maxGapMs;
     if (!this.#trial) {
       const id = this.#queue[0];
@@ -540,6 +603,11 @@ export class Judge {
         await this.#load(t.module, version);
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error);
+        if (error instanceof StopError) {
+          this.#markContaminated(t.module, why, last, t.character);
+          if (arm === "candidate") await this.#restoreFile(t.module, t.champion);
+          return this.#end(t, "aborted", why);
+        }
         if (arm === "candidate") return this.#finish(t, { verdict: "rolled_back", valid_pairs: 0, objectives: [], reasons: [`the candidate failed to load: ${why}`] });
         return this.#end(t, "aborted", `the champion failed to load: ${why}`);
       }
@@ -595,7 +663,9 @@ export class Judge {
     try {
       await this.#load(t.module, keep);
     } catch (error) {
-      verdict.reasons.push(`loading the kept version failed: ${error instanceof Error ? error.message : String(error)}`);
+      const why = error instanceof Error ? error.message : String(error);
+      if (error instanceof StopError) this.#markContaminated(t.module, why, this.options.latest(), t.character);
+      verdict.reasons.push(`loading the kept version failed: ${why}`);
     }
     this.ledger.append({ kind: "verdict", trial: t.id, module: t.module, champion: t.champion, candidate: t.candidate, ...verdict });
     this.#trial = undefined;
@@ -633,7 +703,9 @@ export class Judge {
         }
       } catch (error) {
         kept = undefined;
-        note = ` (keeping the ${keep} failed: ${error instanceof Error ? error.message : String(error)}; the champion stays v${t.champion})`;
+        const msg = error instanceof Error ? error.message : String(error);
+        if (error instanceof StopError) this.#markContaminated(t.module, msg, this.options.latest(), t.character);
+        note = ` (keeping the ${keep} failed: ${msg}; the champion stays v${t.champion})`;
       }
       this.ledger.append({ kind: "ended", trial, module: t.module, outcome: "ended_early", reason: why + note, keep, ...(kept === undefined ? {} : { kept }), provisional });
       this.#trial = undefined;
@@ -648,8 +720,8 @@ export class Judge {
     this.#trial = undefined;
   }
 
-  /** The running trial and the queue, for judge_ledger. */
-  status(): { running: Record<string, unknown> | null; queued: number[] } {
+  /** The running trial, queue, and any VM-contamination pause, for judge_ledger. */
+  status(): { running: Record<string, unknown> | null; queued: number[]; contaminated?: { module: string; reason: string; since: string } } {
     const t = this.#trial;
     return {
       running: t
@@ -664,6 +736,7 @@ export class Judge {
           }
         : null,
       queued: [...this.#queue],
+      ...(this.#contaminated ? { contaminated: { module: this.#contaminated.module, reason: this.#contaminated.reason, since: iso(this.#contaminated.at) } } : {}),
     };
   }
 }

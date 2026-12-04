@@ -141,7 +141,9 @@ the judge last kept it, or as the client holds it at the first trial (no file: t
 module's absence). With the character in the world the judge runs the two in alternating windows,
 pairs in ABBA order so drift cancels, loading one or the other between windows (writing the file
 and calling `AgentReload`, or deleting the file and calling `AgentUnload` when the arm is the
-module's absence; both stop the previously loaded instance once). The first seconds of a window
+module's absence; both stop the previously loaded instance once, and a `stop()` error aborts the
+trial and pauses further trials until a UI reload or client restart restores VM isolation). The
+first seconds of a window
 settle and are not scored. Each window is scored on these objectives:
 
 | Objective | Better | Tolerance (larger of) |
