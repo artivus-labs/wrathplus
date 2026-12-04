@@ -131,8 +131,13 @@ fn take_empties(entry: &MailListEntry, action: u32) -> bool {
     }
 }
 
-/// `SMSG_SEND_MAIL_RESULT`: a `SEND` result is queued for the feed; a successful take updates the
-/// row and purges it when empty, and every successful take, return or delete re-lists the inbox.
+/// `MAIL_ERR_ITEM_HAS_EXPIRED` (AzerothCore `Mail.h`): 12340 shows its line and drops the
+/// attachment as a take does (`0x57191a` → `0x56f8d0`).
+const ITEM_HAS_EXPIRED: u32 = 21;
+
+/// `SMSG_SEND_MAIL_RESULT` (`0x5717b0`): every result is queued for the feed's line and
+/// `MAIL_SUCCESS`/`MAIL_FAILED`; a successful take updates the row and purges it when empty, and
+/// every successful take, return or delete re-lists the inbox.
 fn send_mail_result(
     mail_id: u32,
     action: u32,
@@ -145,51 +150,45 @@ fn send_mail_result(
 ) {
     // ITEM_TAKEN's `(entry, count)` tail is unused; vmangos sends no `SMSG_ITEM_PUSH_RESULT` for a
     // mail take (`MailHandler.cpp:675`).
-    if action == mail_action::SEND {
-        if error == mail_error::EQUIP_ERROR {
-            equip_errors.0.push(EquipError {
-                reason: equip_error.unwrap_or(0) as u8,
-                required_level: None,
-                // The result carries no bag slot: 255 is the wire's "own array" sentinel, so
-                // reason 16 names no container.
-                bag_slot: 255,
-            });
-        }
-        mail.send_acks.push(MailSendAck {
-            ok: error == mail_error::OK,
-            refusal: (error != mail_error::OK && error != mail_error::EQUIP_ERROR)
-                .then(|| mail_refusal(error)),
-        });
-        return;
-    }
-    // A take/return/delete result.
-    match error {
-        mail_error::OK => {
-            // The take clears the local row first (`[rec+0x140]` money, `[rec+0x120]` item), then
-            // an emptied mail is purged: `CMSG_MAIL_DELETE`, then the feed's `CLOSE_INBOX_ITEM`.
-            if let Some(pos) = mail.mails.iter().position(|e| e.message_id == mail_id) {
-                match action {
-                    mail_action::MONEY_TAKEN => mail.mails[pos].money = 0,
-                    mail_action::ITEM_TAKEN => mail.mails[pos].item = None,
-                    _ => {}
-                }
-                if take_empties(&mail.mails[pos], action) {
-                    mail.close_inbox.push(pos as u32 + 1);
-                    mail.mails.remove(pos);
-                }
-            }
-            // Re-sync the inbox: the taken money/item or removed row is gone server-side.
-            if let Some(mailbox) = mail.mailbox {
-                send_supported(commands, ClientCommand::GetMailList { mailbox });
-            }
-        }
-        mail_error::EQUIP_ERROR => equip_errors.0.push(EquipError {
+    if error == mail_error::EQUIP_ERROR {
+        equip_errors.0.push(EquipError {
             reason: equip_error.unwrap_or(0) as u8,
             required_level: None,
+            // The result carries no bag slot: 255 is the wire's "own array" sentinel, so
+            // reason 16 names no container.
             bag_slot: 255,
-        }),
-        other => mail.errors.push(mail_refusal(other)),
+        });
     }
+    let ok = error == mail_error::OK;
+    if action != mail_action::SEND && (ok || error == ITEM_HAS_EXPIRED) {
+        // The take clears the local row first (`[rec+0x140]` money, `[rec+0x120]` item), then
+        // an emptied mail is purged: `CMSG_MAIL_DELETE`, then the feed's `CLOSE_INBOX_ITEM`.
+        if let Some(pos) = mail.mails.iter().position(|e| e.message_id == mail_id) {
+            match action {
+                mail_action::MONEY_TAKEN => mail.mails[pos].money = 0,
+                mail_action::ITEM_TAKEN => mail.mails[pos].item = None,
+                _ => {}
+            }
+            if take_empties(&mail.mails[pos], action) {
+                mail.close_inbox.push(pos as u32 + 1);
+                mail.mails.remove(pos);
+            }
+        }
+        // Re-sync the inbox: the taken money/item or removed row is gone server-side.
+        if let Some(mailbox) = mail.mailbox {
+            send_supported(commands, ClientCommand::GetMailList { mailbox });
+        }
+    }
+    let sent = ok && action == mail_action::SEND;
+    mail.send_acks.push(MailSendAck {
+        ok,
+        sent,
+        line: if ok {
+            sent.then_some(super::MAIL_SENT_KEY)
+        } else {
+            mail_refusal(error)
+        },
+    });
 }
 
 /// `SMSG_ITEM_TEXT_QUERY_RESPONSE`: the body lands in the cache and the feed repaints.

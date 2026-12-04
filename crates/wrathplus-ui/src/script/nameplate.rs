@@ -188,11 +188,11 @@ pub struct NamePlateClick {
     pub button: String,
 }
 
-/// What a sync fires outside the model borrow: `OnShow`/`OnHide` for frames whose visibility
-/// flipped and `OnValueChanged` for moved bars (pfUI hooks it, `nameplates.lua:393`).
+/// What a sync runs outside the model borrow: each `Show`/`Hide` in order, through the live walk,
+/// and `OnValueChanged` for moved bars (pfUI hooks it, `nameplates.lua:393`).
 #[derive(Default)]
 struct SyncEffects {
-    visibility: Vec<FrameHandle>,
+    visibility: Vec<(FrameHandle, bool)>,
     values: Vec<(FrameHandle, f32)>,
 }
 
@@ -209,7 +209,9 @@ impl UiScript {
             };
             sync(&mut model, world, geometry, states)
         };
-        super::event::fire_visibility_changes(lua, effects.visibility);
+        for (h, shown) in effects.visibility {
+            super::event::set_shown(lua, h, shown);
+        }
         for (bar, value) in effects.values {
             super::statusbar::fire_engine_value_changed(lua, bar, value);
         }
@@ -266,7 +268,9 @@ impl UiScript {
             }
             effects
         };
-        super::event::fire_visibility_changes(lua, effects.visibility);
+        for (h, shown) in effects.visibility {
+            super::event::set_shown(lua, h, shown);
+        }
     }
 
     /// How many plate widgets the pool holds.
@@ -465,14 +469,10 @@ impl Plate {
             model.region_data.entry(rh).or_default().hidden = true;
         }
         // The cast bar is hidden until the target casts (`0x98e7e0` hides it).
-        effects
-            .visibility
-            .extend(model.arena.set_shown(cast_bar, false));
+        effects.visibility.push((cast_bar, false));
 
         // Born retired and hidden: addons tell a live plate from a pooled one by `IsShown()`.
-        effects
-            .visibility
-            .extend(model.arena.set_shown(frame, false));
+        effects.visibility.push((frame, false));
 
         model
             .nameplates
@@ -684,9 +684,7 @@ impl Plate {
         }
 
         if last.is_none() {
-            effects
-                .visibility
-                .extend(model.arena.set_shown(frame, true));
+            effects.visibility.push((frame, true));
         }
         if last.as_ref().is_none_or(|l| l.alpha != state.alpha) {
             model.arena.set_alpha(frame, f64::from(state.alpha));
@@ -806,18 +804,14 @@ impl Plate {
                     icon.texture = cast.icon.clone();
                     icon.hidden = false;
                     if last.as_ref().is_none_or(|l| l.cast.is_none()) {
-                        effects
-                            .visibility
-                            .extend(model.arena.set_shown(cast_bar, true));
+                        effects.visibility.push((cast_bar, true));
                     }
                 }
                 None => {
                     for rh in [cast_border, cast_shield, spell_icon] {
                         model.region_data.entry(rh).or_default().hidden = true;
                     }
-                    effects
-                        .visibility
-                        .extend(model.arena.set_shown(cast_bar, false));
+                    effects.visibility.push((cast_bar, false));
                 }
             }
         }
@@ -832,9 +826,7 @@ impl Plate {
             return;
         }
         let frame = model.nameplates.plates[i].frame;
-        effects
-            .visibility
-            .extend(model.arena.set_shown(frame, false));
+        effects.visibility.push((frame, false));
         model.nameplates.plates[i].last = None;
     }
 }

@@ -191,6 +191,10 @@ pub enum Command {
         difficulty: u32,
         raw_extend: u8,
     },
+    /// `CMSG_CHANGEPLAYER_DIFFICULTY`: the u32 `ChangePlayerDifficulty` sends (`0x52d969`).
+    ChangePlayerDifficulty {
+        difficulty: u32,
+    },
 }
 
 pub fn encode(command: &Command) -> (u32, Vec<u8>) {
@@ -208,6 +212,9 @@ pub fn encode(command: &Command) -> (u32, Vec<u8>) {
             body.extend(difficulty.to_le_bytes());
             body.push(raw_extend);
             (0x0292, body)
+        }
+        Command::ChangePlayerDifficulty { difficulty } => {
+            (0x01fd, difficulty.to_le_bytes().to_vec())
         }
     }
 }

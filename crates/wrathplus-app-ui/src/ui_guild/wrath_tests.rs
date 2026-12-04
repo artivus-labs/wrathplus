@@ -110,6 +110,45 @@ fn the_roster_reaches_the_shared_owner_and_keeps_its_bank_words_and_the_log_is_r
         (2, None, 3600)
     );
 
+    // `GUILD_EVENT_LOG_UPDATE` once per answer, when its last player name lands (`0x5ca460`).
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    app.insert_resource(NetCommands(tx))
+        .init_resource::<NameCache>()
+        .insert_resource(State::new(crate::app_core::state::ClientState::InWorld));
+    let script = UiScript::new().unwrap();
+    script
+        .run("n = 0 local f = CreateFrame('Frame') f:RegisterEvent('GUILD_EVENT_LOG_UPDATE') f:SetScript('OnEvent', function() n = n + 1 end)")
+        .unwrap();
+    app.insert_non_send_resource(script);
+    let fired = |app: &mut App, guid: Option<u64>| {
+        if let Some(guid) = guid {
+            let mut names = app.world_mut().resource_mut::<NameCache>();
+            names.insert_player(guid, format!("P{guid:x}"), None);
+        }
+        app.update();
+        let s = app.world().non_send_resource::<UiScript>();
+        s.eval::<i64>("return n").unwrap()
+    };
+    assert_eq!(fired(&mut app, Some(0x10)), 0);
+    assert_eq!(fired(&mut app, Some(0x12)), 0, "0x11 is still unnamed");
+    assert_eq!(fired(&mut app, Some(0x11)), 1);
+    assert_eq!(fired(&mut app, None), 1, "once per answer");
+    dispatch(&mut app, &mut adapter, 0x3ff, &log);
+    assert_eq!(fired(&mut app, None), 2, "every name cached: at once");
+    // A completed NEGATIVE reply has no display name, but must release the log callback.
+    app.world_mut()
+        .resource_mut::<NameCache>()
+        .insert_player(0x11, String::new(), None);
+    dispatch(&mut app, &mut adapter, 0x3ff, &log);
+    assert_eq!(
+        fired(&mut app, None),
+        3,
+        "negative answer completes the log"
+    );
+    assert_eq!(fired(&mut app, None), 3, "negative completion fires once");
+    dispatch(&mut app, &mut adapter, 0x3ff, &[0]);
+    assert_eq!(fired(&mut app, None), 4, "an empty answer still fires");
+
     crate::net::handlers::dispatch(
         app.world_mut(),
         vec![SessionEvent::Disconnected {

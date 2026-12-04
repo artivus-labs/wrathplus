@@ -84,6 +84,48 @@ fn choosing_the_running_action_again_carries_on_with_it() {
     assert!(!text(&script, "return table.concat(Goals.log, ' | ')").contains("interrupted"));
 }
 
+/// The live loop seen on Agentfive: a custom action (`south_band`) promised `mobs_for_xp = true`,
+/// returned `true, true` in 0.2 s while `mobs_for_xp` stayed false, and spun Jev thousands of
+/// times without ever backing off.
+#[test]
+fn a_quick_action_that_succeeds_without_achieving_its_effects_backs_off_as_a_noop() {
+    let mut script = goals();
+    script
+        .run(
+            r#"
+            runs = 0
+            Goals.action{
+              name = "fake_band",
+              why = "Promises mobs_for_xp but ends immediately with none",
+              pre = { mobs_for_xp = false },
+              effects = { mobs_for_xp = true },
+              cost = 1,
+              run = function() runs = runs + 1 return true end,
+              done = function() return true, true, "already at spot" end,
+              timeout = 60,
+            }
+            Goals.on = true
+            "#,
+        )
+        .unwrap();
+    // First run: quick no-op #1; second run: caught as no-op, backed off, signalled.
+    ticks(&mut script, 2.0);
+    let runs_after_2s: i64 = script.eval("return runs").unwrap();
+    assert_eq!(runs_after_2s, 2, "two quick no-ops trip backoff");
+    assert!(
+        text(&script, "return heard('ACTION_FAILED')").contains("fake_band"),
+        "backed off as ACTION_FAILED"
+    );
+    assert!(
+        text(&script, "return heard('NOOP')").contains("goal:fake_band"),
+        "surfaced as AGENT_NOOP"
+    );
+    assert!(!offered(&script).contains("goal:fake_band"));
+    // Stays quiet during backoff rather than spinning.
+    ticks(&mut script, 15.0);
+    assert_eq!(script.eval::<i64>("return runs").unwrap(), 2);
+}
+
 /// Errands that looped or hung live: the sale that cannot empty the bags, the planner's walks.
 #[path = "errand_tests.rs"]
 mod errand_tests;

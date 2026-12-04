@@ -34,7 +34,7 @@ pub(super) fn target(args: &MultiValue, snapshot: &world::Snapshot) -> Result<[f
 
 /// A route for Lua; `hide`: whether it is complete alone (contract mode: the corners are the
 /// navmesh's, and the contract does not serve them).
-pub(super) fn route_table(lua: &Lua, route: &Route, hide: bool) -> mlua::Result<Table> {
+pub(super) fn route_table(lua: &Lua, route: &Route, hide: bool, leg: bool) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     if hide {
         t.set("complete", route.complete)?;
@@ -53,6 +53,12 @@ pub(super) fn route_table(lua: &Lua, route: &Route, hide: bool) -> mlua::Result<
     t.set("points", points)?;
     t.set("complete", route.complete)?;
     t.set("length", (length * 10.0).round() / 10.0)?;
+    if leg {
+        t.set("leg", true)?;
+    }
+    if let Some(note) = super::path_note_for(route, leg) {
+        t.set("note", note)?;
+    }
     Ok(t)
 }
 
@@ -120,7 +126,7 @@ fn go(
     let plan = route_to(nav, me, to, any_height, Purpose::Walk { ticket })?;
     click_to_move(lua);
     match plan {
-        Plan::Ready(route) | Plan::Held(route, _) => {
+        Plan::Ready(route, _) | Plan::Held(route, _, _) => {
             start(lua, nav, &route, to, then_interact, ticket);
             Ok((Some(route), to))
         }
@@ -150,11 +156,13 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
                 route_to(&n, me, to, any_height, Purpose::Path).map(|plan| (plan, to))
             });
             match plan {
-                Ok((Plan::Ready(route), _)) => Ok((Some(route_table(lua, &route, false)?), None)),
+                Ok((Plan::Ready(route, leg), _)) => {
+                    Ok((Some(route_table(lua, &route, false, leg)?), None))
+                }
                 // The realm's answer from a few yards back (or a while ago), while a fresh one
                 // is asked for: marked, with where it starts.
-                Ok((Plan::Held(route, from), _)) => {
-                    let t = route_table(lua, &route, false)?;
+                Ok((Plan::Held(route, from, leg), _)) => {
+                    let t = route_table(lua, &route, false, leg)?;
                     t.set("stale", true)?;
                     t.set("from", vec![from[0], from[1], from[2]])?;
                     Ok((Some(t), None))
@@ -180,7 +188,7 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
             match went {
                 Ok((Some(route), _)) => {
                     let hide = n.contract().is_some();
-                    Ok((Some(route_table(lua, &route, hide)?), None))
+                    Ok((Some(route_table(lua, &route, hide, false)?), None))
                 }
                 Ok((None, to)) => Ok((Some(pending_table(lua, to)?), None)),
                 Err(e) => {

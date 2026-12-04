@@ -274,7 +274,10 @@ export function score(samples: Sample[], before: Sample[], options: ScoreOptions
     for (const id of Object.keys(b.quests)) if (!(id in a.quests)) out.quests_accepted++;
   }
   out.idle_share = samples.length ? idle / samples.length : null;
-  out.rates = rates(out);
+  // Hold level constant when measuring needs_gap_per_hour so levelling up during a window does
+  // not jump every level-indexed target at once and look like a needs regression.
+  const needsEndFixedLevel = s0 && samples.length ? needGap({ ...samples.at(-1)!, level: s0.level }, needs) : null;
+  out.rates = rates(out, needsEndFixedLevel);
   return out;
 }
 
@@ -291,7 +294,7 @@ function emptyRates(): Rates {
   };
 }
 
-function rates(w: WindowScore): Rates {
+function rates(w: WindowScore, needsEndForRate: number | null = w.needs_end): Rates {
   if (w.hours <= 0) return { ...emptyRates(), idle_share: w.idle_share };
   const per = (n: number) => n / w.hours;
   return {
@@ -303,7 +306,7 @@ function rates(w: WindowScore): Rates {
     deaths_per_hour: per(w.deaths),
     idle_share: w.idle_share,
     needs_gap_per_hour:
-      w.needs_start !== null && w.needs_end !== null ? per(w.needs_end - w.needs_start) : null,
+      w.needs_start !== null && needsEndForRate !== null ? per(needsEndForRate - w.needs_start) : null,
   };
 }
 

@@ -251,9 +251,8 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, this: Table| Ok(regions_of(lua, &this)?.len()))?,
     )?;
     // `SetParent` (`0x7a1550`): a frame, a name (`0x76c760`) or an explicit nil; an absent argument
-    // raises like an unknown name (`0x6f3400` gives -1), and so does a cycle (`0x87cb14`). As in
-    // the reference, hide fires before show, between `reparent_begin` and `reparent_finish`,
-    // since `fire_visibility_changes` reads each frame's live state for the direction.
+    // raises like an unknown name (`0x6f3400` gives -1), and so does a cycle (`0x87cb14`). The hide
+    // walk runs under the old parent, then the relink, then the show walk (12340 `0x4911b0`).
     set_shared(
         lua,
         m,
@@ -334,26 +333,27 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     )));
                 }
             }
-            let hidden = {
-                let mut model = lua.app_data_mut::<Model>().expect("model");
-                model.arena.reparent_begin(h, new_parent)
+            // The same parent is a total no-op (`0x4911c2`), not even a layout touch.
+            let allowed = {
+                let model = lua.app_data_ref::<Model>().expect("model");
+                model.arena.reparent_allowed(h, new_parent)
             };
-            // None: the same parent, a total no-op (`0x76ab20`), not even a layout touch.
-            let Some(hidden) = hidden else { return Ok(()) };
-            // 3.3.5 always re-evaluates the show half, so a shown frame moved from a hidden
-            // parent under a visible one appears: `QuestLogDetailFrame_AttachToQuestLog` moves the
-            // shown detail pane under the open log and relies on it.
-            event::fire_visibility_changes(lua, hidden);
-            let shown = {
+            if !allowed {
+                return Ok(());
+            }
+            event::hide_walk(lua, h);
+            {
                 let mut model = lua.app_data_mut::<Model>().expect("model");
-                let shown = model.relink_parent(h, new_parent, true);
+                model.relink_parent(h, new_parent);
                 // A reparent moves the subtree's effective scale, a layout input and part of every
                 // descendant FontString's measure key.
                 model.touch_layout_reparent(h);
                 model.touch_measure_all();
-                shown
-            };
-            event::fire_visibility_changes(lua, shown);
+            }
+            // The show half runs for any shown frame under a visible parent (`0x491318`), so a
+            // shown frame moved from a hidden parent under a visible one appears:
+            // `QuestLogDetailFrame_AttachToQuestLog` relies on it.
+            event::show_walk(lua, h);
             Ok(())
         },
     )?;
@@ -764,12 +764,7 @@ fn backdrop_from_table(t: &Table) -> mlua::Result<Backdrop> {
 }
 
 fn set_shown(lua: &Lua, this: &Table, shown: bool) -> mlua::Result<()> {
-    let h = frame_handle_of(lua, this)?;
-    let changed = {
-        let mut model = lua.app_data_mut::<Model>().expect("model");
-        model.arena.set_shown(h, shown)
-    };
-    event::fire_visibility_changes(lua, changed);
+    event::set_shown(lua, frame_handle_of(lua, this)?, shown);
     Ok(())
 }
 

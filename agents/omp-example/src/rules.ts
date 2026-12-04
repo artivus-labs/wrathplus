@@ -73,6 +73,7 @@ export function holdOf(answer: unknown): Seen["hold"] {
 export interface Seen {
   trials?: OpenTrial[];
   overrides?: string[];
+  inventory?: string;
   hold?: { reason: string; waited?: number; remaining?: number };
   lastKeep?: string;
 }
@@ -82,6 +83,8 @@ export interface Review {
   rules: string[];
   /** The modules that override built-ins, wrap stock functions or keep blacklists, with their age. */
   overrides?: string[];
+  /** One-line module sprawl / unused-file summary when the scripts folder is growing large. */
+  inventory?: string;
   /** Worn gear's wear when anything is broken or under 20% (agents/mcp/src/gear.ts). */
   gear?: string;
   /** At a stall with an empty quest log: says so plainly. */
@@ -126,7 +129,8 @@ export class Reviewer {
       return ruleLine(r, from === undefined ? undefined : costFromSamples(samples, from, this.maxGapMs));
     });
     const overrides = seen.overrides?.length ? { overrides: seen.overrides } : {};
-    if (!stall) return { rules: lines, ...overrides };
+    const inventory = seen.inventory ? { inventory: seen.inventory } : {};
+    if (!stall) return { rules: lines, ...overrides, ...inventory };
     const last = samples.at(-1);
     const empty = last && Object.keys(last.quests ?? {}).length === 0 ? { questLog: EMPTY_QUEST_LOG } : {};
     // Only the last keep of each rule is kept (its `kept:` field): one during the stall counts.
@@ -140,6 +144,7 @@ export class Reviewer {
     return {
       rules: lines,
       ...overrides,
+      ...inventory,
       ...empty,
       ...(rules.some(fromRecordOnly) ? { note: OLDER_THAN_RECORD } : {}),
       decision: rules.length ? decision : `${decision} ${NO_RULES}`,

@@ -3,7 +3,7 @@
 //! `"mouseover"` without the UI layer; `ui_unit` re-exports it from its old path.
 
 use bevy::prelude::*;
-use wrathplus_ui::script::{parse_unit_token, UnitBase, UnitTokenParse};
+use wrathplus_ui::script::{parse_unit_token_in, UnitBase, UnitTokenParse};
 
 use crate::app_core::session::ObjectStore;
 use crate::app_core::session::SelfPlayer;
@@ -26,6 +26,7 @@ pub struct UnitTokens<'w, 's> {
     hovered_go: Option<Res<'w, HoveredObject>>,
     group: Res<'w, GroupState>,
     arena: Option<Res<'w, crate::app_core::arena::ArenaOpponents>>,
+    bosses: Option<Res<'w, crate::app_core::arena::BossUnits>>,
     pub stores: Query<'w, 's, &'static ObjectStore>,
     me: Query<'w, 's, (Entity, &'static Guid), With<SelfPlayer>>,
 }
@@ -45,7 +46,7 @@ impl UnitTokens<'_, '_> {
     /// also takes `pet` suffixes and group members' names. A token that names nobody, or a base
     /// or hop the object manager does not hold, is `None`.
     pub fn resolve(&self, token: &str, selection: &Selection) -> Option<(Entity, u64)> {
-        let UnitTokenParse::Unit { base, hops } = parse_unit_token(token) else {
+        let UnitTokenParse::Unit { base, hops } = parse_unit_token_in(token, true) else {
             return None;
         };
         let mut unit = self.base(base, selection)?;
@@ -81,9 +82,12 @@ impl UnitTokens<'_, '_> {
             // The arena feed's slots (`0xbe9f48`, `0xbe9ef8`), held or nobody.
             UnitBase::Arena(row) => self.arena_slot(row, false),
             UnitBase::ArenaPet(row) => self.arena_slot(row, true),
-            // The interaction NPC is unresolved here, a quiet nil; so are the Wrath bases this
-            // client does not yet track.
-            UnitBase::Npc | UnitBase::Focus | UnitBase::Vehicle | UnitBase::Boss(_) => None,
+            // The encounter list is shared with the UI boss snapshots (`0x5ed710`).
+            UnitBase::Boss(row) => {
+                let guid = *self.bosses.as_ref()?.0.get(row as usize)?;
+                (guid != 0).then(|| self.held(guid)).flatten()
+            }
+            UnitBase::Npc | UnitBase::Focus | UnitBase::Vehicle => None,
         }
     }
 

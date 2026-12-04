@@ -115,6 +115,40 @@ fn commands_encode_ac_read_order() {
             [1u32.to_le_bytes(), 100u32.to_le_bytes()].concat(),
         ),
         (Command::ReadyCheckFinished, 0x3c6, vec![]),
+        (
+            Command::Silence {
+                guid: 9,
+                silence: true,
+                battleground: true,
+            },
+            0x3dd,
+            [g.clone(), vec![1]].concat(),
+        ),
+        (
+            Command::Silence {
+                guid: 9,
+                silence: false,
+                battleground: false,
+            },
+            0x3de,
+            [g.clone(), vec![0]].concat(),
+        ),
+        (
+            Command::AllowLowLevelRaid {
+                second: false,
+                allow: true,
+            },
+            0x508,
+            vec![1],
+        ),
+        (
+            Command::AllowLowLevelRaid {
+                second: true,
+                allow: false,
+            },
+            0x509,
+            vec![0],
+        ),
     ] {
         assert_eq!(encode(&command), (opcode, body), "{command:?}");
     }

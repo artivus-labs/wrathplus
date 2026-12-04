@@ -217,3 +217,70 @@ export function overrideLines(overrides: Override[], now: number, max = 15): str
 /** Said at a stall when the quest log is empty. */
 export const EMPTY_QUEST_LOG =
   "Your quest log is empty: quests are your main progress. Pick up quests at your level (Quests.pick_up() at a quest giver; Goals.zones() for where to level) before anything else.";
+
+/** Strip Lua line and block comments while keeping string literals intact (for scanning require()). */
+function stripComments(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i]!;
+    if (c === "-" && source[i + 1] === "-") {
+      const block = longBracket(source, i + 2);
+      if (block) {
+        out += " ";
+        i = block.end;
+      } else {
+        const eol = source.indexOf("\n", i);
+        i = eol < 0 ? source.length : eol;
+      }
+    } else if (c === '"' || c === "'") {
+      out += c;
+      i++;
+      while (i < source.length && source[i] !== c && source[i] !== "\n") {
+        if (source[i] === "\\") {
+          out += source.slice(i, i + 2);
+          i += 2;
+        } else out += source[i++];
+      }
+      if (i < source.length) out += source[i++];
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/** A one-line inventory of module sprawl when the scripts folder has many modules (>= `warnAt`)
+ *  or modules not referenced in `autoexec.lua` (likely forgotten or obsolete). Undefined when tidy. */
+export function moduleInventory(folder: string, warnAt = 8): string | undefined {
+  if (!existsSync(folder)) return undefined;
+  const modules: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith(".lua")) {
+        const mod = relative(folder, path).replace(/\.lua$/, "").split(/[\\/]/).join(".");
+        if (mod !== "autoexec") modules.push(mod);
+      }
+    }
+  };
+  walk(folder);
+  if (!modules.length) return undefined;
+  const autoexecPath = join(folder, "autoexec.lua");
+  const active = new Set<string>();
+  if (existsSync(autoexecPath)) {
+    const text = stripComments(readFileSync(autoexecPath, "utf8"));
+    for (const m of text.matchAll(/["']([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)["']/g)) active.add(m[1]!);
+  }
+  const unused = active.size ? modules.filter((m) => !active.has(m)) : [];
+  if (modules.length < warnAt && !unused.length) return undefined;
+  const parts = [`${modules.length} custom modules on disk`];
+  if (unused.length) {
+    const shown = unused.slice(0, 6).join(", ");
+    const more = unused.length > 6 ? `, … +${unused.length - 6} more` : "";
+    parts.push(`${unused.length} not in autoexec.lua (${shown}${more})`);
+  }
+  return `Module inventory: ${parts.join("; ")}. Prefer retiring or fixing existing modules over adding another.`;
+}

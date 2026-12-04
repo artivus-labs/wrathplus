@@ -21,6 +21,7 @@ use crate::net::{GuidIndex, NetHandlerApp, PetDismissSoundMessage, PetTalkMessag
 
 pub(super) fn register(app: &mut App) {
     use SessionEventKind as K;
+    app.init_resource::<super::PetComboSignals>();
     app.net_handler(K::PetSpells, on_spells)
         .net_handler(K::WrathPetSpells, on_native_spells)
         .net_handler(K::PetMode, on_mode)
@@ -31,12 +32,30 @@ pub(super) fn register(app: &mut App) {
         .net_handler(K::PetBroken, on_refusal_line)
         .net_handler(K::PetActionSound, on_action_sound)
         .net_handler(K::PetDismissSound, on_dismiss_sound)
+        .net_handler(K::WrathSpellControl, on_combo_points)
         .net_handler(K::Disconnected, on_session_end);
 }
 
 /// A lost socket sends no zero-guid `SMSG_PET_SPELLS`, so the session end resets the bar itself.
 fn on_session_end(In(_): In<SessionEvent>, mut bar: ResMut<PetBar>) {
     bar.clear();
+}
+
+/// `SMSG_PET_UPDATE_COMBO_POINTS` for our pet (`0x5d36a0` matches the pet list's head).
+fn on_combo_points(
+    In(ev): In<SessionEvent>,
+    bar: Res<PetBar>,
+    mut n: ResMut<super::PetComboSignals>,
+) {
+    use wrathplus_protocol::wrath_spell_control::Packet;
+    if let SessionEvent::WrathSpellControl {
+        packet: Packet::PetComboPoints { unit, .. },
+    } = ev
+    {
+        if unit != 0 && unit == bar.guid() {
+            n.0 = n.0.wrapping_add(1);
+        }
+    }
 }
 
 fn on_spells(In(ev): In<SessionEvent>, catalog: Option<Res<Spells>>, mut bar: ResMut<PetBar>) {

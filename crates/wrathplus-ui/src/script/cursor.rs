@@ -8,6 +8,8 @@ use mlua::Lua;
 use super::{Model, ScriptValue};
 
 mod bag_verbs;
+mod held_types;
+pub use held_types::{CursorEquipmentSet, CursorGuildBankItem};
 mod bar;
 mod doll;
 mod drag;
@@ -60,26 +62,6 @@ pub struct CursorItemId {
     pub item_id: u32,
     pub texture: Option<String>,
     pub link: Option<String>,
-}
-
-/// An equipment set held on the cursor, mode 0xd: the set's name (`GetCursorInfo`'s second
-/// return, set `+0x114`) and icon.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CursorEquipmentSet {
-    pub name: String,
-    pub texture: Option<String>,
-}
-
-/// A guild bank item held on the cursor, mode 11: its 1-based tab and slot, and the split count
-/// (`None` for the whole stack). The bank slot shows locked while held.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CursorGuildBankItem {
-    pub tab: u8,
-    pub slot: u8,
-    pub item_id: u32,
-    pub texture: Option<String>,
-    pub link: Option<String>,
-    pub count: Option<u32>,
 }
 
 /// Copper held on the cursor, mode 2 (`[0xb4e2f0]`, set by `PickupPlayerMoney`, `0x48abc0`). The
@@ -199,6 +181,21 @@ pub struct CursorMacro {
 /// take changes. Call it after `model.cursor` holds the new payload; an action hop keeps the grid
 /// up rather than hiding and reshowing it.
 pub(crate) fn queue_cursor_update(model: &mut Model) {
+    // 12340 locks/unlocks the source at each cursor mutation (0x5137d0/0x513800),
+    // even when a callback takes and releases it before the next host feed.
+    let held = match &model.cursor {
+        Some(CursorPayload::GuildBankItem(item)) => Some((item.tab, item.slot)),
+        _ => None,
+    };
+    if model.cursor_bank_held != held {
+        for _ in model.cursor_bank_held.into_iter().chain(held) {
+            model
+                .pending_events
+                .push(("GUILDBANK_ITEM_LOCK_CHANGED".into(), Vec::new()));
+        }
+        model.cursor_bank_held = held;
+    }
+
     model
         .pending_events
         .push(("CURSOR_UPDATE".to_string(), Vec::new()));

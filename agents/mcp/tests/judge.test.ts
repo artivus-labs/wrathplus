@@ -356,9 +356,24 @@ describe("the Pareto rule", () => {
   });
 
   test("lower is better where it should be", () => {
-    const v = decide(windows([[{}, { idle_share: 0.01 }], [{}, { idle_share: 0.0 }]]), config);
+    const v = decide(windows([[{ idle_share: 0.3 }, { idle_share: 0.05 }], [{ idle_share: 0.3 }, { idle_share: 0.0 }]]), config);
     expect(v.objectives.find((o) => o.objective === "idle_share")!.outcome).toBe("improved");
     expect(v.verdict).toBe("promoted");
+  });
+
+  test("gold/h is report-only by default (spending on training/repairs does not veto an XP gain) and idle_share tolerates small pauses", () => {
+    expect(DEFAULT_CONFIG.objectives.gold_per_hour.report_only).toBe(true);
+    const v = decide(
+      windows([
+        [{}, { xp_per_hour: 1400, gold_per_hour: -10_000, idle_share: 0.18 }],
+        [{}, { xp_per_hour: 1450, gold_per_hour: -12_000, idle_share: 0.16 }],
+      ]),
+      config,
+    );
+    expect(v.objectives.find((o) => o.objective === "gold_per_hour")!.outcome).toBe("regressed");
+    expect(v.objectives.find((o) => o.objective === "idle_share")!.outcome).toBe("neutral");
+    expect(v.verdict).toBe("promoted");
+    expect(v.reasons).toContainEqual(expect.stringMatching(/^regressed \(reported, not deciding\): gold_per_hour/));
   });
 
   test("deaths/h is report-only by default: it neither vetoes a gain nor promotes alone", () => {

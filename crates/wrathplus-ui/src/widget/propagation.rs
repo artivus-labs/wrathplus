@@ -38,11 +38,9 @@ impl Frame {
 impl WidgetArena {
     // ── Visibility ───────────────────────────────────────────────────────────────────────────────
 
-    /// Set `shown` and propagate effective visibility down the subtree (show `0x76ae10`, hide
-    /// `0x76ad50`), returning the frames that changed, a node before its descendants, for the
-    /// caller to fire `OnShow`/`OnHide`. The reference notifies post-order (`0x76aef5`) and
-    /// re-reads live links, so a frame a handler hides mid-cascade fails its gate (`0x76ae1d`) and
-    /// is never notified; this list is a snapshot that still holds it.
+    /// Set `shown` and propagate effective visibility down the subtree, returning the frames that
+    /// changed, a node before its descendants. Flags only: the Lua `Show`/`Hide` path is the live
+    /// walk ([`Self::become_visible`]), which fires each node's script after its children's.
     pub fn set_shown(&mut self, h: FrameHandle, shown: bool) -> Vec<FrameHandle> {
         let mut changed = Vec::new();
         match self.frame_mut(h) {
@@ -52,6 +50,52 @@ impl WidgetArena {
         let parent_visible = self.parent_visible(h);
         self.propagate_visible(h, parent_visible, &mut changed);
         changed
+    }
+
+    /// `Show`/`Hide`'s flag store (12340 `0x48f660`/`0x48f620`); false for a dead frame.
+    pub fn store_shown(&mut self, h: FrameHandle, shown: bool) -> bool {
+        self.frame_mut(h).map(|f| f.shown = shown).is_some()
+    }
+
+    /// The show walk's guards and flip (12340 `0x4918f0`): shown (`0x4918f5`), parent visible
+    /// (`0x49190b`), not yet visible (`0x491917`); then visible, at its bucket's tail (`0x491953`).
+    pub fn become_visible(&mut self, h: FrameHandle) -> bool {
+        let ready = self
+            .frame(h)
+            .is_some_and(|f| f.shown && !f.effective_visible)
+            && self.parent_visible(h);
+        if ready {
+            self.frame_mut(h).unwrap().effective_visible = true;
+            self.resequence_to_tail(h);
+        }
+        ready
+    }
+
+    /// The hide walk's one guard and flip (12340 `0x491833`, `0x491871`): only a visible frame.
+    pub fn become_hidden(&mut self, h: FrameHandle) -> bool {
+        match self.frame_mut(h) {
+            Some(f) if f.effective_visible => {
+                f.effective_visible = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The walk's next child of `parent`: the one after `prev` while `prev` still sits at its
+    /// index (12340 re-reads `next` after each call, `0x4919b7`), else the first child again, which
+    /// the walk's guards pass over, so a handler that relinks children skips none.
+    pub fn next_child(
+        &self,
+        parent: FrameHandle,
+        prev: Option<(usize, FrameHandle)>,
+    ) -> Option<(usize, FrameHandle)> {
+        let kids = &self.frame(parent)?.children;
+        let at = match prev {
+            Some((at, c)) if kids.get(at) == Some(&c) => at + 1,
+            _ => 0,
+        };
+        kids.get(at).map(|&c| (at, c))
     }
 
     fn propagate_visible(
@@ -250,55 +294,35 @@ impl WidgetArena {
 
     // ── Reparenting ──────────────────────────────────────────────────────────────────────────────
 
-    /// Phase 1 of `SetParent` (`0x76ab10`): the guards and the hide half. `None` when the parent
-    /// is unchanged (`0x76ab20` skips everything), the frame is dead, or the move would cycle (the
-    /// Lua binding raises first, `0x7a177f`); otherwise the frames that lost effective visibility,
-    /// in pre-order, whose `OnHide` runs under the old parent (`0x76ab41`).
-    ///
-    /// Deviation: the frame is still in the old parent's child list during `OnHide`, unlike the
-    /// reference, because a handler that itself reparents must not find the lists half-spliced.
-    pub fn reparent_begin(
-        &mut self,
-        h: FrameHandle,
-        new_parent: Option<FrameHandle>,
-    ) -> Option<Vec<FrameHandle>> {
-        self.frame(h)?;
+    /// `SetParent`'s guards (12340 `0x4911b0`): false when the parent is unchanged (`0x4911c2`
+    /// skips everything), the frame is dead, or the move would cycle (the binding raises first).
+    pub fn reparent_allowed(&self, h: FrameHandle, new_parent: Option<FrameHandle>) -> bool {
+        if self.frame(h).is_none() {
+            return false;
+        }
         let new_parent = new_parent.filter(|&p| self.frame(p).is_some());
-        if let Some(np) = new_parent {
-            if np == h || self.is_ancestor(h, np) {
-                return None;
-            }
+        if new_parent.is_some_and(|np| np == h || self.is_ancestor(h, np)) {
+            return false;
         }
-        if self.frame(h).unwrap().parent == new_parent {
-            return None;
-        }
-        let mut hidden = Vec::new();
-        if self.frame(h).unwrap().effective_visible {
-            self.propagate_visible(h, false, &mut hidden);
-        }
-        Some(hidden)
+        self.frame(h).unwrap().parent != new_parent
     }
 
-    /// Phase 2 of `SetParent` (`0x76ab10`): relink, strata := the parent's (`0x76ab5a`, MEDIUM for
-    /// none), level := the parent's + 1 without propagating (`0x76ab65`, 0 for none), scale
-    /// and alpha re-inherited, then the show half, returning the frames that became visible.
-    /// `h`'s own children keep their levels, so one can end up below `h`.
-    /// `was_visible` is whether phase 1 hid anything (the reference's `ebx` at `0x76ab2b`); the
-    /// show half runs only then (`0x76abfd`), so a hidden frame moved under a visible parent keeps
-    /// a stale effective visibility until something shows it.
-    pub fn reparent_finish(
-        &mut self,
-        h: FrameHandle,
-        new_parent: Option<FrameHandle>,
-        was_visible: bool,
-    ) -> Vec<FrameHandle> {
-        let mut shown = Vec::new();
+    /// `SetParent`'s relink (12340 `0x4911b0`): the parent store (`0x49120c`), strata := the
+    /// parent's (`0x491020`, MEDIUM for none), level := the parent's + 1 with propagation
+    /// (`0x4910a0(level, 1)`, 0 for none), scale and alpha re-inherited, then the link. `h`'s own
+    /// children keep their levels relative to it. Visibility is the caller's: hide before, show
+    /// after (`0x4911fe`, `0x491331`).
+    ///
+    /// Deviation: the frame is still in the old parent's child list during that `OnHide`, unlike
+    /// the reference (`0x4911f7` unlinks first), because a handler that itself reparents must not
+    /// find the lists half-spliced.
+    pub fn reparent_relink(&mut self, h: FrameHandle, new_parent: Option<FrameHandle>) {
         if self.frame(h).is_none() {
-            return shown; // died inside an OnHide: nothing to move
+            return; // died inside an OnHide: nothing to move
         }
         let new_parent = new_parent.filter(|&p| self.frame(p).is_some());
         // Relink from the current parent: an `OnHide` may have reparented it, and the reference's
-        // unconditional `+0x9c` store (`0x76ab49`) lets the outer call win.
+        // unconditional store (`0x49120c`) lets the outer call win.
         let old_parent = self.frame(h).unwrap().parent;
         if let Some(op) = old_parent {
             if let Some(of) = self.frame_mut(op) {
@@ -315,11 +339,8 @@ impl WidgetArena {
                 let pf = self.frame(np).expect("live new parent");
                 (pf.strata, pf.level.saturating_add(1))
             }
-            // `SetParent(nil)` resets to MEDIUM and level 0.
             None => (Strata::default(), 0),
         };
-        // `CSimpleFrame::SetParent` (12340 `0x4911b0`): the parent's strata (`0x491020`), then its
-        // level + 1 with propagation (`0x4910a0(level, 1)`), so the subtree moves with the frame.
         self.set_frame_strata(h, pstrata);
         self.set_frame_level(h, plevel, true);
         let ps = self.parent_effective_scale(h);
@@ -327,25 +348,27 @@ impl WidgetArena {
         // The parent's alpha product, 0xff for none (`0x491253`-`0x491277`, `0x4912ca`).
         let pa = new_parent.map_or(0xff, |np| self.frame(np).unwrap().effective_alpha_byte());
         self.set_inherited_alpha(h, pa);
-
-        if was_visible && self.parent_visible(h) {
-            self.propagate_visible(h, true, &mut shown);
-        }
-        shown
     }
 
-    /// Both reparent phases in one call, hide changes first, for a caller with no `OnHide` to fire.
+    /// `SetParent` in flags only, for a caller with no handlers to fire: the hide half, the
+    /// relink, then the show half whenever the frame is shown under a visible parent
+    /// (`0x491318`-`0x49133b`); returns the changed frames, hide changes first.
     pub fn set_parent(
         &mut self,
         h: FrameHandle,
         new_parent: Option<FrameHandle>,
     ) -> Vec<FrameHandle> {
-        let Some(hidden) = self.reparent_begin(h, new_parent) else {
-            return Vec::new();
-        };
-        let was_visible = !hidden.is_empty();
-        let shown = self.reparent_finish(h, new_parent, was_visible);
-        [hidden, shown].concat()
+        let mut changed = Vec::new();
+        if !self.reparent_allowed(h, new_parent) {
+            return changed;
+        }
+        if self.frame(h).unwrap().effective_visible {
+            self.propagate_visible(h, false, &mut changed);
+        }
+        self.reparent_relink(h, new_parent);
+        let parent_visible = self.parent_visible(h);
+        self.propagate_visible(h, parent_visible, &mut changed);
+        changed
     }
 
     /// `Region:SetParent` for a texture or font string; `None` detaches. The client re-links in

@@ -115,22 +115,16 @@ impl Model {
 
     /// `SetParent`'s relink (`0x4911b0`): the arena's phase 2, the old parent marked stale before
     /// and the frame's word carried to the new one after.
-    pub(crate) fn relink_parent(
-        &mut self,
-        h: FrameHandle,
-        new_parent: Option<FrameHandle>,
-        was_visible: bool,
-    ) -> Vec<FrameHandle> {
+    pub(crate) fn relink_parent(&mut self, h: FrameHandle, new_parent: Option<FrameHandle>) {
         let old = self.arena.frame(h).and_then(|f| f.parent);
         let moved = old != new_parent;
         if let (true, Some(old)) = (moved, old) {
             self.unlink_protection(Guarded::Frame(h), Guarded::Frame(old));
         }
-        let shown = self.arena.reparent_finish(h, new_parent, was_visible);
+        self.arena.reparent_relink(h, new_parent);
         if let (true, Some(new)) = (moved, new_parent) {
             self.carry_protection(Guarded::Frame(h), Guarded::Frame(new));
         }
-        shown
     }
 
     /// `0x489bb0`: explicit or implicit, after re-walking a stale word: any child frame

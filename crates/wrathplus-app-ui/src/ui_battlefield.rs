@@ -7,14 +7,14 @@
 //! `SMSG_BATTLEFIELD_LIST` (`0x54e390`) and `SMSG_GROUP_JOINED_BATTLEGROUND` (`0x54b1c0`) here,
 //! `MSG_PVP_LOG_DATA` (`0x54d280`) to the scoreboard, `MSG_BATTLEGROUND_PLAYER_POSITIONS`
 //! (`0x54b3f0`) to the positions, and the battlefield-manager family (`0x54b610`, `0x5498c0`,
-//! `0x54b680`, `0x5499c0`, `0x54b7a0`) to [`WorldPvp`] through `0x549500`.
+//! `0x54b680`, `0x54b750`, `0x5499c0`, `0x54b7a0`) to [`WorldPvp`] through `0x549500`.
 //!
 //! A list fires, by its shape: the random type from a battlemaster `NPC_PVPQUEUE_ANYWHERE`;
 //! a list from anywhere else `PVPQUEUE_ANYWHERE_SHOW`; otherwise `BATTLEFIELDS_SHOW` for a
 //! battlemaster's list, and `BATTLEFIELDS_CLOSED` then `BATTLEFIELDS_SHOW` for none (`0x5496d0`).
 //!
 //! A battlemaster's window is leashed to it ([`crate::ui_battlefield_leash`]). Receipts this
-//! reducer leaves go on to [`NativeBattlegroundRest`]; `0x14b`, `0x4e5`, `0x4e8` are undecoded.
+//! reducer leaves go on to [`NativeBattlegroundRest`]; `0x14b` and `0x4e8` are undecoded.
 //! AzerothCore drops `CMSG_BATTLEFIELD_MGR_QUEUE_REQUEST` (`STATUS_NEVER`), so that request is
 //! sent and never answered.
 //!
@@ -193,105 +193,8 @@ pub(crate) struct WorldPvp {
     cleared_afk: bool,
 }
 
-impl WorldPvp {
-    /// `0x549500`: a different battle only takes over an idle queue.
-    fn set(&mut self, battle_id: u32, status: u32, zone: u32, deadline: u32) {
-        if self.battle_id != battle_id && self.zone != 0 && self.status != 0 {
-            return;
-        }
-        if zone != 0 {
-            self.zone = zone;
-        }
-        if deadline != 0 {
-            self.deadline = deadline;
-        }
-        self.battle_id = battle_id;
-        self.status = status;
-    }
-
-    /// The idle reset `0x5498c0` and `0x5499c0` share.
-    fn idle(&mut self, battle_id: u32) {
-        if self.battle_id == battle_id || self.zone == 0 || self.status == 0 {
-            self.battle_id = battle_id;
-            self.status = 0;
-        }
-    }
-
-    fn apply(&mut self, packet: &Packet, in_zone: impl Fn(u32) -> bool) {
-        let int = |v: u32| ScriptValue::Int(i64::from(v));
-        let b = ScriptValue::Bool;
-        match *packet {
-            Packet::BfEntryInvite {
-                battle_id,
-                zone,
-                deadline,
-            } => {
-                self.set(battle_id, 2, zone, deadline);
-                self.events
-                    .push(("BATTLEFIELD_MGR_ENTRY_INVITE", vec![int(battle_id)]));
-            }
-            Packet::BfEntered {
-                battle_id,
-                raw_bytes,
-                clear_afk,
-            } => {
-                self.cleared_afk |= clear_afk != 0;
-                self.idle(battle_id);
-                self.events.push((
-                    "BATTLEFIELD_MGR_ENTERED",
-                    vec![int(battle_id), b(raw_bytes[0] != 0), b(raw_bytes[1] != 0)],
-                ));
-            }
-            Packet::BfQueueResponse {
-                battle_id,
-                zone,
-                accepted,
-                logging_in,
-                warmup,
-            } => {
-                self.set(battle_id, u32::from(accepted != 0), zone, 0);
-                self.events.push((
-                    "BATTLEFIELD_MGR_QUEUE_REQUEST_RESPONSE",
-                    vec![
-                        int(battle_id),
-                        b(accepted != 0),
-                        b(warmup == 1),
-                        b(in_zone(zone)),
-                        b(logging_in != 0),
-                    ],
-                ));
-            }
-            Packet::BfEjected {
-                battle_id,
-                reason,
-                battle_status,
-                relocated,
-            } => {
-                if matches!(reason, 1 | 2 | 4 | 5 | 7..=11) {
-                    self.idle(battle_id);
-                }
-                self.events.push((
-                    "BATTLEFIELD_MGR_EJECTED",
-                    vec![
-                        int(battle_id),
-                        b(reason == 8),
-                        b(relocated != 0),
-                        b(battle_status == 2),
-                        b(reason == 10),
-                    ],
-                ));
-            }
-            Packet::BfQueueInvite {
-                battle_id,
-                raw_warmup,
-            } => self.events.push((
-                "BATTLEFIELD_MGR_QUEUE_INVITE",
-                vec![int(battle_id), b(raw_warmup == 1)],
-            )),
-            _ => {}
-        }
-    }
-}
+#[path = "ui_battlefield_world_pvp.rs"]
+mod world_pvp;
 
 /// `SMSG_GROUP_JOINED_BATTLEGROUND`'s game-error line (`0x54b1c0`), with the named player for the
 /// two that carry one; `None` for -1, which shows nothing.
@@ -489,6 +392,7 @@ pub(crate) fn drain_native(
             p @ (Packet::BfEntryInvite { .. }
             | Packet::BfEntered { .. }
             | Packet::BfQueueResponse { .. }
+            | Packet::BfEjectPending { .. }
             | Packet::BfEjected { .. }
             | Packet::BfQueueInvite { .. }) => world_pvp.apply(&p, in_zone),
             Packet::InspectArenaTeam {

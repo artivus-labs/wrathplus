@@ -3,7 +3,9 @@
 //!
 //! Sends: `SetPVP` the one-byte `CMSG_TOGGLE_PVP` (AC sets the flag to the byte), the dungeon and
 //! raid difficulty messages, `CMSG_OPT_OUT_OF_LOOT`, the refer-a-friend `CMSG_GRANT_LEVEL` and
-//! `CMSG_REPORT_PVP_AFK`. Voice silencing is not sent: voice chat is out of scope.
+//! `CMSG_REPORT_PVP_AFK`, and `CMSG_CHANGEPLAYER_DIFFICULTY`, `CMSG_PARTY_SILENCE`/`UNSILENCE` and
+//! the two `CMSG_SET_ALLOW_LOW_LEVEL_RAID`s, which AzerothCore takes as `Handle_NULL`. Channel
+//! voice silencing is not sent: voice chat is out of scope.
 //!
 //! State, each labelled where it approximates an untraced native check:
 //! - grantable: grouped players carrying `UNIT_DYNFLAG_REFER_A_FRIEND` (0x40, which AzerothCore
@@ -41,10 +43,11 @@ impl Plugin for UiUnitPopupPlugin {
     }
 }
 
-/// The wire command for one menu verb; `None` for voice, which is not sent.
-fn command_for(request: WrathUnitPopupRequest) -> Option<ClientCommand> {
+/// The wire commands for one menu verb, in send order; none for channel voice.
+fn commands_for(request: WrathUnitPopupRequest) -> Vec<ClientCommand> {
+    use wrathplus_protocol::wrath_party::Command as Party;
     use WrathUnitPopupRequest as R;
-    Some(match request {
+    vec![match request {
         R::SetPvp { value } => ClientCommand::NativeSessionMisc(
             wrathplus_protocol::wrath_session_misc::Command::SetPvp { on: value },
         ),
@@ -69,8 +72,29 @@ fn command_for(request: WrathUnitPopupRequest) -> Option<ClientCommand> {
         R::ReportPvpAfk { guid } => ClientCommand::NativeBattleground(
             wrathplus_protocol::wrath_battleground::Command::ReportAfk { player: guid },
         ),
-        R::ChannelSilenceVoice { .. } => return None,
-    })
+        R::ChangePlayerDifficulty { difficulty } => ClientCommand::NativeInstanceControl(
+            wrathplus_protocol::wrath_instance_control::Command::ChangePlayerDifficulty {
+                difficulty,
+            },
+        ),
+        R::SilenceMember {
+            guid,
+            silence,
+            battleground,
+        } => ClientCommand::NativeParty(Party::Silence {
+            guid,
+            silence,
+            battleground,
+        }),
+        R::AllowLowLevelRaid { allow } => {
+            return [false, true]
+                .map(|second| {
+                    ClientCommand::NativeParty(Party::AllowLowLevelRaid { second, allow })
+                })
+                .into();
+        }
+        R::ChannelSilenceVoice { .. } => return Vec::new(),
+    }]
 }
 
 fn drain_unit_popup(script: Option<NonSendMut<UiScript>>, commands: Res<NetCommands>) {
@@ -78,11 +102,12 @@ fn drain_unit_popup(script: Option<NonSendMut<UiScript>>, commands: Res<NetComma
         return;
     };
     for request in script.take_wrath_unit_popup_requests() {
-        match command_for(request.clone()) {
-            Some(command) => {
-                let _ = commands.0.send(command);
-            }
-            None => debug!("unit popup: {request:?} not sent (voice chat is out of scope)"),
+        let sends = commands_for(request.clone());
+        if sends.is_empty() {
+            debug!("unit popup: {request:?} not sent (voice chat is out of scope)");
+        }
+        for command in sends {
+            let _ = commands.0.send(command);
         }
     }
 }
@@ -169,8 +194,17 @@ mod tests {
             R::SetOptOutOfLoot { on: true },
             R::GrantLevel { guid: 7 },
             R::ReportPvpAfk { guid: 8 },
+            R::ChangePlayerDifficulty { difficulty: 1 },
+            R::SilenceMember {
+                guid: 9,
+                silence: false,
+                battleground: true,
+            },
+            R::AllowLowLevelRaid { allow: true },
         ]
-        .map(|r| command_for(r).expect("sent"));
+        .into_iter()
+        .flat_map(commands_for)
+        .collect::<Vec<_>>();
         assert!(matches!(
             sent[0],
             ClientCommand::NativeSessionMisc(
@@ -189,17 +223,46 @@ mod tests {
                 wrathplus_protocol::wrath_refer_friend::Command::GrantLevel { target: 7 }
             )
         ));
+        // `0x52d969`: the u32 as given; `0x6d4640`: the unsilence opcode; `0x51d641`, `0x51d683`:
+        // two sends of the one flag, in that order.
+        use wrathplus_protocol::wrath_party::Command as Party;
+        assert_eq!(
+            format!("{:?}", &sent[6..]),
+            format!(
+                "{:?}",
+                [
+                    ClientCommand::NativeInstanceControl(
+                        wrathplus_protocol::wrath_instance_control::Command::ChangePlayerDifficulty {
+                            difficulty: 1
+                        }
+                    ),
+                    ClientCommand::NativeParty(Party::Silence {
+                        guid: 9,
+                        silence: false,
+                        battleground: true
+                    }),
+                    ClientCommand::NativeParty(Party::AllowLowLevelRaid {
+                        second: false,
+                        allow: true
+                    }),
+                    ClientCommand::NativeParty(Party::AllowLowLevelRaid {
+                        second: true,
+                        allow: true
+                    }),
+                ]
+            )
+        );
         let (tx, _rx) = crossbeam_channel::unbounded();
         let net = NetCommands(tx);
         for command in &sent {
             assert!(net.supports(command), "{command:?}");
         }
-        assert!(command_for(R::ChannelSilenceVoice {
+        assert!(commands_for(R::ChannelSilenceVoice {
             channel: "x".into(),
             name: "y".into(),
             silence: true,
             group: false,
         })
-        .is_none());
+        .is_empty());
     }
 }

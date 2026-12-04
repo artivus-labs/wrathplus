@@ -54,6 +54,8 @@ pub(super) struct FedParty {
     saved_receipts: usize,
     native_ready_forwarded: usize,
     raid_targets: [u64; 8],
+    /// Native packet-time list receipts already forwarded to this VM.
+    native_lists_seen: usize,
 }
 
 /// Ordered packet edges survive multiple checks in a single frame. VM replacement
@@ -566,13 +568,28 @@ pub(super) fn feed_party(
     if owed != 0 {
         gate.audit("feed_party", "a group list");
     }
-    for _ in 0..owed {
-        // Labelled: lists landing in one frame all read the latest roster's LFG state.
-        for event in lfg_list_events(group.wrath_roster.as_ref()) {
-            script.fire_event(event, vec![]);
-        }
-        script.fire_event("PARTY_MEMBERS_CHANGED", vec![]);
+    // Packet-time receipts retain transient conversions and their order within a frame.
+    let end = group.wrath_list_events.len();
+    if vm_reset || fed.native_lists_seen > end {
+        fed.native_lists_seen = end;
     }
+    let receipts = &group.wrath_list_events[fed.native_lists_seen..];
+    if !receipts.is_empty() {
+        for events in receipts {
+            for event in events {
+                script.fire_event(event, vec![]);
+            }
+            script.fire_event("PARTY_MEMBERS_CHANGED", vec![]);
+        }
+    } else {
+        for _ in 0..owed {
+            for event in lfg_list_events(group.wrath_roster.as_ref()) {
+                script.fire_event(event, vec![]);
+            }
+            script.fire_event("PARTY_MEMBERS_CHANGED", vec![]);
+        }
+    }
+    fed.native_lists_seen = end;
     if group.leader != fed.leader {
         gate.audit("feed_party", "the leader edge");
         script.fire_event("PARTY_LEADER_CHANGED", vec![]);

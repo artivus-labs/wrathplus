@@ -12,7 +12,7 @@ import { z } from "zod";
 import { resolveLuaPath } from "../../mcp/src/files.ts";
 import type { Lua } from "./goals.ts";
 
-export type ChangeKind = "baseline" | "save" | "rollback" | "note";
+export type ChangeKind = "baseline" | "save" | "rollback" | "delete" | "note";
 
 export interface Change {
   at: string;
@@ -74,6 +74,13 @@ export class ModuleVersions {
     return version;
   }
 
+  /** Record that a module was deleted, keeping the last version so rollback_module can restore it. */
+  recordDelete(name: string): void {
+    const latest = this.latest(name);
+    if (!latest) return;
+    this.#log({ module: name, version: latest.version, kind: "delete", lines: 0 });
+  }
+
   /** Why the latest version was made, and what should show whether it worked. */
   note(name: string, why: string, watch?: string): string {
     const latest = this.latest(name);
@@ -112,7 +119,7 @@ export class ModuleVersions {
 }
 
 export function line(c: Change): string {
-  const what = c.kind === "note" ? "note" : `${c.kind}, ${c.lines} lines`;
+  const what = c.kind === "note" ? "note" : c.kind === "delete" ? "deleted" : `${c.kind}, ${c.lines} lines`;
   return `${c.at.slice(0, 16).replace("T", " ")} ${c.module} v${c.version} (${what})${c.why ? `: ${c.why}` : ""}${c.watch ? ` [watch: ${c.watch}]` : ""}`;
 }
 
@@ -136,12 +143,13 @@ export function controlFiles(url: string, token: string): ModuleFiles {
   };
 }
 
-/** The tools that change a module's file: the hooks keep a version around each. */
-export const FILE_WRITE_TOOLS = ["mcp__wrathplus__write_file", "mcp__wrathplus__edit_file"];
+/** The tools that change or delete a module's file: the hooks keep a version around each. */
+export const FILE_WRITE_TOOLS = ["mcp__wrathplus__write_file", "mcp__wrathplus__edit_file", "mcp__wrathplus__delete_file"];
 
-/** Hooks around write_file and edit_file: before the first change to a module this harness sees,
- *  keep what the client already has (the baseline); after every change, keep what the client now
- *  holds. The path is the tool's (or an alias the server takes for it): grind/loop.lua is grind.loop. */
+/** Hooks around write_file, edit_file and delete_file: before the first change to a module this
+ *  harness sees, keep what the client already has (the baseline); after every change, keep what the
+ *  client now holds (or log the deletion, so rollback_module can restore it). The path is the
+ *  tool's (or an alias the server takes for it): grind/loop.lua is grind.loop. */
 export function versionHooks(versions: ModuleVersions, files: ModuleFiles): { pre: HookCallback; post: HookCallback } {
   const nameOf = (input: unknown): string | undefined => {
     const args = (input ?? {}) as Record<string, unknown>;
@@ -165,6 +173,7 @@ export function versionHooks(versions: ModuleVersions, files: ModuleFiles): { pr
       if (!name) return {};
       const saved = await files.read(name).catch(() => undefined);
       if (saved !== undefined) versions.record(name, saved, "save");
+      else if (input.tool_name === "mcp__wrathplus__delete_file") versions.recordDelete(name);
       return {};
     },
   };

@@ -8,31 +8,30 @@ description: The check-in loop. Pick the most costly recurring failure or weakes
 The check-in message lists **evidence** since the last one: game errors (`UI_ERROR_MESSAGE`),
 failed goal actions with their reasons, refused pulls, how fights ended, the latest fight review.
 
-1. **Rank.** Which problem costs the most? Count times cost: a cast failing 40 times wastes a
-   global cooldown each time and drags fights out; a goal action failing every few minutes
-   leaves a goal undone; an empty quest log outweighs them all (quests are your main progress).
-   A death costs its corpse run, no more: an occasional one while questing is normal. Check the scorecard
-   (`character_scorecard`): which objective or need is weakest, and does it trace to the same problem?
-2. **Find the cause, in the code.** Do not guess:
+1. **Decide if a change is warranted.** Look at the evidence and `character_scorecard`: is there a
+   real recurring failure, a stall, an empty quest log, or an obsolete override holding you back?
+   If the character is questing and levelling smoothly with nothing costly failing, leave the
+   controller alone, journal one short line, and end your turn — unnecessary patches cause regressions.
+2. **Rank & simplify first.** When something IS costly (repeated cast failures wasting GCDs, a goal
+   action failing over and over, an empty quest log, or a stall), suspect your own modules and
+   overrides first. A death costs its corpse run, no more: an occasional one while questing is normal.
+3. **Find the cause, in the code.** Do not guess:
    - who acts at that moment: `Goals.log`, `Goals.state`, `Agent.activity()`;
    - the built-in involved: `search_lua` for the error text or the action's name, then `read_lua_doc`
      the function and read its source (fields you can tune are usually at the top of the module);
    - what the numbers say: `Rotation.stats`, `Combat.history`, `Goals.list()` (blocked goals and
      why), `Goals.facts()`;
    - the events around it: `read_events {since: 0, names: ["UI_ERROR_MESSAGE", "AGENT_", ...]}`.
-3. **Decide the smallest change that addresses the cause**: a threshold on a built-in, a
-   `when` condition on a rotation entry, your own rotation, an event listener that reacts, a fact
-   or goal action the runner can plan with, a place it could not find (`Goals.learn_places`), a
-   moment handed to you with `Agent.ask`. No hidden judgment in the Lua: named numbers. Often the
-   smallest change is removing one of your own modules: a wrapper or override that once fixed
-   something may now be the cause (the check-in lists them with their age).
-4. **Do it** (see `write-a-controller-module`): write and load a new module; `propose_file`
-   with a claim when it changes how you play. A module on trial is not off limits: if the change
-   cannot wait for the verdict (always, at a stall), end the trial with `end_trial` and a reason,
-   then change it. Do not edit over a running trial without ending it.
-5. **Or record why not** in `notes/journal.md`: the problem, the cause you found, why you left
-   it (too rare, needs a change in the client, a trial that should finish first), what would change
-   your mind. At a stall, "waiting for a trial" or "my own hold-off has not run out" is not a reason
-   to leave it: end the trial, revise the hold-off (it is one of your rules), and act.
-6. **Journal** one dated line either way, and next check-in, look at whether that failure's count
-   went down.
+4. **Pick the smallest, cleanest fix** in this order:
+   1. **Delete or simplify** an existing module/override that is causing the problem (`delete_file`
+      + remove from `autoexec.lua`).
+   2. **Tune a built-in field** (`Survive.*`, `Combat.*`, `Revive.*`, `Upkeep.*`) or update your
+      rotation (`Rotation.list`).
+   3. **Fix an existing module in place** rather than stacking a second workaround module beside it.
+   4. **Write a new module** only for a clear, recurring gap no built-in covers.
+5. **Apply it** (see `write-a-controller-module`): use `propose_file` with a claim for continuous
+   play-tuning (rotations, pull thresholds, combat/grinding habits) that 12-minute ABBA windows can
+   measure cleanly. Edit directly for bug fixes, one-off travel/errand helpers, or retiring modules.
+   At a stall, end any blocking trial with `end_trial` and act now.
+6. **Journal** one dated line (what you changed, or why things looked healthy enough to leave alone),
+   and check next time whether the failure count dropped.

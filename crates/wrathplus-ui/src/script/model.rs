@@ -587,6 +587,7 @@ pub(crate) struct Model {
     pub(crate) has_key: bool,
     /// What the cursor carries; nothing moves locally, the server's updates settle the bags.
     pub(crate) cursor: Option<cursor::CursorPayload>,
+    pub(crate) cursor_bank_held: Option<(u8, u8)>,
     /// The action bar's drop grid: shown on the cursor's empty-to-held edge for any payload but a
     /// pet action or a vendor row (mode 5; the grab setter `0x4950f0` shows it for mode 7 only).
     pub(crate) cursor_grid_shown: bool,
@@ -1346,6 +1347,7 @@ impl Model {
             wrath_cooldowns: HashMap::new(),
             has_key: false,
             cursor: None,
+            cursor_bank_held: None,
             cursor_grid_shown: false,
             pet_grid_shown: false,
             world_pick: cursor::WorldPick::default(),

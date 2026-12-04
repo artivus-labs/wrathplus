@@ -69,6 +69,7 @@ fn the_selection_calls_run_assist_and_last_enemy_without_ever_deselecting() {
         .spawn((
             Guid(BASIS),
             store(&[
+                (at(Field::ObjectType), 0x9),
                 (at(Field::UnitHealth), 100),
                 (at(Field::UnitMaxHealth), 100),
                 (at(Field::UnitTarget), VICTIM as u32),
@@ -79,6 +80,7 @@ fn the_selection_calls_run_assist_and_last_enemy_without_ever_deselecting() {
         .spawn((
             Guid(VICTIM),
             store(&[
+                (at(Field::ObjectType), 0x9),
                 (at(Field::UnitHealth), 100),
                 (at(Field::UnitMaxHealth), 100),
             ]),
@@ -109,6 +111,26 @@ fn the_selection_calls_run_assist_and_last_enemy_without_ever_deselecting() {
         sel.target = target.map(|(e, _)| e);
         sel.guid = target.map(|(_, g)| g);
     };
+
+    // The same world resolver handles boss action tokens, not only the VM's getters.
+    world.insert_resource(crate::app_core::arena::BossUnits(vec![BASIS]));
+    assert_eq!(run(&mut world, r#"TargetUnit("boss1")"#), Some(BASIS));
+    assert_eq!(
+        run(&mut world, r#"TargetUnit("boss1target")"#),
+        Some(VICTIM)
+    );
+    assert_eq!(run(&mut world, r#"AssistUnit("boss1")"#), Some(VICTIM));
+    world.resource_mut::<crate::app_core::arena::BossUnits>().0[0] = VICTIM;
+    assert_eq!(run(&mut world, r#"TargetUnit("BOSS1")"#), Some(VICTIM));
+    world
+        .resource_mut::<crate::app_core::arena::BossUnits>()
+        .0
+        .clear();
+    assert_eq!(
+        run(&mut world, r#"TargetUnit("boss1")"#),
+        Some(VICTIM),
+        "an empty slot is a no-op"
+    );
 
     // Assist the current target: one hop onto its target.
     set(&mut world, Some((basis, BASIS)));

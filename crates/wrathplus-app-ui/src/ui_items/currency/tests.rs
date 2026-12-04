@@ -96,3 +96,51 @@ fn special_rows_keep_native_kinds() {
     assert_eq!((rows[0].count, rows[0].extra_currency_type), (9, 1));
     assert_eq!((rows[1].count, rows[1].extra_currency_type), (0, 2));
 }
+
+#[test]
+fn snapshot_moves_fire_the_watches_and_world_entry_the_display() {
+    let snap = |honor, arena, known, stacks: &[(u32, u32)]| WrathCurrencySnapshot {
+        honor_current: honor,
+        arena_current: arena,
+        known,
+        token_stacks: stacks.to_vec(),
+        ..Default::default()
+    };
+    let base = snap(Some(10), None, 1, &[(49426, 3)]);
+    assert_eq!(currency_events(None, &base), ["CURRENCY_DISPLAY_UPDATE"]);
+    assert!(currency_events(Some(&base), &base.clone()).is_empty());
+    // An absent field is the descriptor's 0, so arena 0 -> absent is no move.
+    let arena = snap(Some(10), Some(0), 1, &[(49426, 3)]);
+    assert!(currency_events(Some(&base), &arena).is_empty());
+    let both = snap(Some(11), Some(5), 1, &[(49426, 3)]);
+    assert_eq!(
+        currency_events(Some(&base), &both),
+        [
+            "HONOR_CURRENCY_UPDATE",
+            "CURRENCY_DISPLAY_UPDATE",
+            "HONOR_CURRENCY_UPDATE",
+            "CURRENCY_DISPLAY_UPDATE"
+        ]
+    );
+    let learned = snap(Some(10), None, 3, &[(49426, 3)]);
+    assert_eq!(
+        currency_events(Some(&base), &learned),
+        ["KNOWN_CURRENCY_TYPES_UPDATE"]
+    );
+    let looted = snap(Some(10), None, 1, &[(49426, 4)]);
+    assert_eq!(
+        currency_events(Some(&base), &looted),
+        ["CURRENCY_DISPLAY_UPDATE"]
+    );
+    let mut named = base.clone();
+    named.entries.push(WrathCurrencyEntry {
+        name: Some("Emblem of Heroism".into()),
+        ..Default::default()
+    });
+    let mut unnamed = base.clone();
+    unnamed.entries.push(WrathCurrencyEntry::default());
+    assert_eq!(
+        currency_events(Some(&unnamed), &named),
+        ["CURRENCY_DISPLAY_UPDATE"]
+    );
+}

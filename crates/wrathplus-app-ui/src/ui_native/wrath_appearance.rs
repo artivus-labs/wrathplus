@@ -333,8 +333,19 @@ fn feed_titles(
     let now = (known, chosen);
     let (last, reset) = last.get_reset(&script);
     if reset || last.as_ref() != Some(&now) {
+        // One watch per known-titles word (`0x6e53cd`), each `0x6cddd0` firing `"player"`; the
+        // create and a new VM fire none.
+        let moved = last.as_ref().map_or(0, |(was, _)| {
+            was.iter().zip(&now.0).filter(|(a, b)| a != b).count()
+        });
         *last = Some(now.clone());
         script.set_wrath_player_titles(now.0, now.1);
+        for _ in 0..moved {
+            script.fire_event(
+                "KNOWN_TITLES_UPDATE",
+                vec![wrathplus_ui::script::ScriptValue::Str("player".into())],
+            );
+        }
     }
 }
 

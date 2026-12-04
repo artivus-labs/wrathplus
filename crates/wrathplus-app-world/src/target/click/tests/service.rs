@@ -159,6 +159,7 @@ fn a_corpse_takes_its_own_gather_trade_or_nothing() {
                 }),
             );
             world.insert_resource(names);
+            world.init_resource::<crate::spell::CastEdges>();
             let body = world
                 .spawn((
                     Guid(BODY),
@@ -208,6 +209,8 @@ fn a_corpse_takes_its_own_gather_trade_or_nothing() {
                 Some(spell) => {
                     assert_eq!(shown.kind, cursor, "{label}, {known}: the trade's cursor");
                     assert_eq!(cast, [spell], "{label}, {known}: the trade's spell");
+                    let sent = world.resource::<crate::spell::CastEdges>().0.len();
+                    assert_eq!(sent, 1, "{label}, {known}: one SENT");
                 }
                 None => {
                     assert_eq!(

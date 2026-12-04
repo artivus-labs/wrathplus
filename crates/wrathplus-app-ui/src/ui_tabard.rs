@@ -31,6 +31,8 @@ pub struct TabardOpen {
     open_event: bool,
     close_event: bool,
     pending_events: u32,
+    /// A saved emblem's `GUILDTABARD_UPDATE`.
+    tabard_update: bool,
     lines: Vec<&'static str>,
 }
 
@@ -49,8 +51,8 @@ impl TabardOpen {
         }
     }
 
-    /// `MSG_SAVE_GUILD_EMBLEM` in (`0x5e70f0`), true on success; a failure re-fires
-    /// `TABARD_SAVE_PENDING`.
+    /// `MSG_SAVE_GUILD_EMBLEM` in (`0x6d9230`), true on success, which fires `GUILDTABARD_UPDATE`
+    /// (`0x6d92a7`); a failure re-fires `TABARD_SAVE_PENDING` (`0x6d92bf`).
     pub(crate) fn apply_result(&mut self, result: u32) -> bool {
         let Some(row) = usize::try_from(result)
             .ok()
@@ -65,6 +67,7 @@ impl TabardOpen {
         if result != 0 {
             self.pending_events += 1;
         }
+        self.tabard_update |= result == 0;
         result == 0
     }
 }
@@ -166,6 +169,9 @@ fn feed_tabard(
         .filter_map(|key| crate::ui_action::keyed_line(&script, key))
         .collect();
     crate::ui_action::show_messages(&mut script, &mut sink, "ui_tabard", lines);
+    if std::mem::take(&mut open.tabard_update) {
+        script.fire_event("GUILDTABARD_UPDATE", vec![]);
+    }
 
     // The body wears the pane's design while the designer is open; the pane's yaw turns the booth.
     let shown = open.vendor.is_some() && script.frame_visible("TabardFrame");
@@ -270,8 +276,8 @@ mod net {
         }
     }
 
-    /// A saved emblem evicts our guild's cached record (`0x5e715f`), with no event or packet; the
-    /// next query re-fetches it.
+    /// A saved emblem evicts our guild's cached record (`0x6d929b`) before its event; the next
+    /// query re-fetches it.
     fn on_save_result(
         In(ev): In<SessionEvent>,
         mut tabard: ResMut<TabardOpen>,
@@ -357,8 +363,10 @@ mod tests {
         assert!(!t.save_pending);
         assert_eq!(t.lines, vec!["ERR_GUILDEMBLEM_SUCCESS"]);
         assert_eq!(t.pending_events, 0);
+        assert!(std::mem::take(&mut t.tabard_update), "owed");
         t.save_pending = true;
         assert!(!t.apply_result(3));
+        assert!(!t.tabard_update);
         assert_eq!(t.lines.last(), Some(&"ERR_GUILDEMBLEM_NOTGUILDMASTER"));
         assert_eq!(t.pending_events, 1);
         t.save_pending = true;

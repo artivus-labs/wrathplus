@@ -243,6 +243,7 @@ pub(crate) struct Dispatch<'w, 's> {
     auto: crate::player::AutoMove<'w, 's>,
     /// `IsSelectable`'s pet slot; `Option` for harnesses without the pet bar.
     pet: Option<Res<'w, crate::app_core::state::PetBar>>,
+    sent: Option<ResMut<'w, crate::spell::CastEdges>>,
 }
 
 /// The Loot walk's stop radius: the arm (`0x611130`) takes the square root (`0x6111ab`) of what
@@ -573,10 +574,12 @@ impl Dispatch<'_, '_> {
                 .push_local(spell_id, crate::spell::cast_fail_keys::reason::NOT_MOUNTED);
         } else {
             debug!("right-click skin: {guid:#x} (spell {spell_id})");
-            let _ = self.seam.net.0.send(ClientCommand::CastSpell {
+            let cmd = ClientCommand::CastSpell {
                 spell_id,
                 target: Some(guid),
-            });
+            };
+            self.sent.iter_mut().for_each(|e| e.sent(&cmd));
+            let _ = self.seam.net.0.send(cmd);
         }
     }
 

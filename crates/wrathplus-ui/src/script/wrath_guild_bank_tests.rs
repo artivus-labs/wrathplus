@@ -280,3 +280,17 @@ fn the_item_icon_list_answers_paths_and_empty_strings() {
         .unwrap());
     assert!(s.run("GetMacroItemIconInfo()").is_err());
 }
+
+#[test]
+fn pickup_and_clear_in_one_callback_deliver_both_lock_edges() {
+    let mut s = vm();
+    s.set_unit_guids(&crate::script::UnitGuids {
+        player: 1,
+        ..Default::default()
+    });
+    s.run("n = 0 local f = CreateFrame('Frame') f:RegisterEvent('GUILDBANK_ITEM_LOCK_CHANGED') f:SetScript('OnEvent', function() n = n + 1 end) PickupGuildBankItem(1, 5) ClearCursor()").unwrap();
+    s.tick(0.0);
+    assert_eq!(s.eval::<i64>("return n").unwrap(), 2);
+    s.tick(0.0);
+    assert_eq!(s.eval::<i64>("return n").unwrap(), 2);
+}

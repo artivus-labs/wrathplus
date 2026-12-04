@@ -147,6 +147,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             dungeon_info(lua, state, row)
         })?,
+    )?;
+    // GetLastQueueStatusIndex() (`0x559ff0` → `0x559c40`): 1 + the position in the update record's
+    // entries of the first equal to `[0xbeaa0c]`, else one nil. That word is `.bss` and no
+    // instruction names it but this read, nor a struct base within reach, so it is 0
+    // (inferred): only a zero entry is found.
+    lua.globals().set(
+        "GetLastQueueStatusIndex",
+        lua.create_function(|lua, ()| {
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let entries = queue::record(&model).map(|r| r.dungeons.as_slice());
+            let at = entries.unwrap_or_default().iter().position(|&e| e == 0);
+            Ok(at.map(|i| i as i64 + 1))
+        })?,
     )
 }
 

@@ -602,6 +602,8 @@ pub enum Input {
 /// only that guid.
 #[derive(Resource, Default)]
 pub struct PetBar {
+    /// Pet-removal callbacks (`0x5d6aad`), retained across clears and same-frame replacements.
+    pub removals: u32,
     /// Lossless native 12340 initialization. Capture only: the native visible feed is separate;
     /// `None` means unavailable, not a known empty spellbook. Never use Vanilla action helpers.
     pub native: Option<wrathplus_protocol::wrath_pet::PetSpells>,
@@ -648,9 +650,11 @@ impl PetBar {
     /// No pet: every field back to its default, the cooldown list emptied with its counters kept
     /// ([`crate::spell::Cooldowns::clear_silent`]), for the teardown packet and the session end.
     pub fn clear(&mut self) {
+        let removals = self.removals.wrapping_add(u32::from(self.guid() != 0));
         let mut cooldowns = std::mem::take(&mut self.cooldowns);
         cooldowns.clear_silent();
         *self = Self {
+            removals,
             cooldowns,
             ..Default::default()
         };

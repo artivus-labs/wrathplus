@@ -62,3 +62,22 @@ fn in_water_is_the_swim_flag_or_deep_liquid_for_a_swimmer_off_transports() {
     assert!(!in_water(0, Some(3.0), h, 0, false), "no swim permit");
     assert!(!in_water(0, None, h, PLAYER, false));
 }
+
+#[test]
+fn the_no_xp_flag_toggles_xp_gain_the_vis_flag_stealth_and_other_bits_fire_nothing() {
+    assert!(flag_events((0x8, true), (0x8, true)).is_empty());
+    assert!(
+        flag_events((0x8, false), (0x20, false)).is_empty(),
+        "AFK and the like"
+    );
+    assert_eq!(
+        flag_events((0x8, false), (0x200_0008, false)),
+        ["DISABLE_XP_GAIN"]
+    );
+    assert_eq!(
+        flag_events((0x200_0000, false), (0, false)),
+        ["ENABLE_XP_GAIN"]
+    );
+    assert_eq!(flag_events((0, false), (0, true)), ["UPDATE_STEALTH"]);
+    assert_eq!(flag_events((0, true), (0, false)), ["UPDATE_STEALTH"]);
+}

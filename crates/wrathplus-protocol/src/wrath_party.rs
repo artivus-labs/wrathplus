@@ -71,6 +71,15 @@ pub enum Command {
     RandomRoll { min: u32, max: u32 },
     /// `MSG_RAID_READY_CHECK_FINISHED`: empty.
     ReadyCheckFinished,
+    /// `CMSG_PARTY_SILENCE` / `CMSG_PARTY_UNSILENCE` (`0x6d45b0`, `0x6d4640`): the member's
+    /// unpacked guid, then 1 when the map is a battleground or arena.
+    Silence {
+        guid: u64,
+        silence: bool,
+        battleground: bool,
+    },
+    /// `CMSG_SET_ALLOW_LOW_LEVEL_RAID1` / `2` (`0x51d641`, `0x51d683`): one byte each, 0 or 1.
+    AllowLowLevelRaid { second: bool, allow: bool },
 }
 
 fn cstring(text: &str, body: &mut Vec<u8>) {
@@ -105,6 +114,27 @@ pub fn encode(command: &Command) -> (u32, Vec<u8>) {
             0x01fb
         }
         Command::ReadyCheckFinished => 0x03c6,
+        Command::Silence {
+            guid,
+            silence,
+            battleground,
+        } => {
+            body.extend(guid.to_le_bytes());
+            body.push(u8::from(*battleground));
+            if *silence {
+                0x03dd
+            } else {
+                0x03de
+            }
+        }
+        Command::AllowLowLevelRaid { second, allow } => {
+            body.push(u8::from(*allow));
+            if *second {
+                0x0509
+            } else {
+                0x0508
+            }
+        }
     };
     (opcode, body)
 }

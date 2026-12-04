@@ -532,7 +532,7 @@ pub(crate) mod token;
 pub(crate) mod wrath_queries;
 pub(crate) mod wrath_verbs;
 
-pub use resolve::{parse_unit_token, UnitBase, UnitGuids, UnitTokenParse};
+pub use resolve::{parse_unit_token, parse_unit_token_in, UnitBase, UnitGuids, UnitTokenParse};
 
 pub(in crate::script) use bindings::feign_masked;
 pub(super) use bindings::{class_pair, install};

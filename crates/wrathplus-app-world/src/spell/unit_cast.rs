@@ -22,15 +22,17 @@
 //!   whose edge fires `STOP_AUTOREPEAT_SPELL`.
 //! - A unit that leaves the object manager (`0x734fd0`) fires `STOP` and `CHANNEL_STOP` for its
 //!   slots.
+//! - `SENT` (`0x80b556`), once per spell or item cast the player sends (`0x80ac90`; a pet's is not
+//!   the active player's, `0x80b514`): `("player", name, rank, target)`, the target the block's
+//!   object (`0x74d750`) or `""`.
 //!
 //! - `notInterruptible` (`0x71ab20`): whether the local player could not interrupt the cast,
 //!   decided at its start (`0x7262e0`) from the player's interrupt masks and the caster's immunity
 //!   auras ([`not_interruptible`]); `UnitCastingInfo`, `UnitChannelInfo` and the target's plate
 //!   shield all read it.
 //!
-//! Labelled, not built: `UNIT_SPELLCAST_SENT`; the resume-cast-bar packet (`0x8020c0`); the fizzle
-//! visual (`0x4cff30`); whether `0x726240` moves the
-//! start too (both move here, which is the stock pushback); `vehicle`/`arenaN`/`bossN` tokens. The
+//! Labelled, not built: the resume-cast-bar packet (`0x8020c0`); the fizzle visual (`0x4cff30`);
+//! whether `0x726240` moves the start too (both move here, which is the stock pushback); `vehicle`/`arenaN`/`bossN` tokens. The
 //! 1.12 `SPELLCAST_*` events still fire beside these; the stock 12340 frames do not read them.
 use std::collections::HashMap;
 
@@ -75,6 +77,11 @@ pub(crate) enum CastEdge {
         caster: u64,
         remaining_ms: u32,
     },
+    /// The player's cast left; `target` is the targets block's object guid (`+0x28`, mask `0x18a02`).
+    Sent {
+        spell_id: u32,
+        target: Option<u64>,
+    },
 }
 
 /// The ladder's success reason, the `SPELL_GO` result.
@@ -82,11 +89,37 @@ pub(crate) const REASON_SUCCEEDED: u8 = 0xBB;
 
 /// The edges queued this frame, in packet order.
 #[derive(Resource, Default)]
-pub(crate) struct CastEdges(pub(crate) Vec<CastEdge>);
+pub struct CastEdges(pub(crate) Vec<CastEdge>);
 
 impl CastEdges {
     pub(crate) fn push(&mut self, edge: CastEdge) {
         self.0.push(edge);
+    }
+
+    /// Queues `SENT` for a player cast or item use just sent; any other command is not one.
+    pub fn sent(&mut self, cmd: &crate::net::ClientCommand) {
+        use crate::net::ClientCommand as C;
+        use wrathplus_protocol::types::UseItemTarget as U;
+        let (spell_id, target) = match *cmd {
+            C::CastSpell { spell_id, target } => (spell_id, target),
+            C::CastSpellGameObject { spell_id, go_guid } => (spell_id, Some(go_guid)),
+            C::CastSpellCorpse {
+                spell_id,
+                corpse_guid,
+                ..
+            } => (spell_id, Some(corpse_guid)),
+            C::CastSpellAtDest { spell_id, .. }
+            | C::CastSpellAtSource { spell_id, .. }
+            | C::CastSpellItem { spell_id, .. } => (spell_id, None),
+            C::UseItem {
+                spell_id, target, ..
+            } => match target {
+                U::Unit(g) | U::Object(g) | U::Corpse(_, g) => (spell_id, Some(g)),
+                _ => (spell_id, None),
+            },
+            _ => return,
+        };
+        self.push(CastEdge::Sent { spell_id, target });
     }
 }
 
@@ -296,6 +329,33 @@ fn publish(script: &mut UiScript, casts: &UnitCasts, spells: Option<&Spells>) {
     script.set_wrath_unit_casts(table(&casts.casts), table(&casts.channels));
 }
 
+/// `0x74d750`: the cached name of a player, creature, pet or GameObject, asking nothing, else the
+/// `UNKNOWNOBJECT` text (`0x74d8f3`), else its literal (`0xa37a18`).
+fn object_name(script: &UiScript, guid: u64, naming: &Naming, index: &GuidIndex) -> String {
+    let (names, gos, stores) = naming;
+    let store = index.0.get(&guid).and_then(|&e| stores.get(e).ok());
+    let cached = names.as_deref().and_then(|n| n.peek_unit(guid, store));
+    // Only a GameObject's high word reads the GameObject cache (`0x74d856`).
+    let is_go = wrathplus_protocol::guid::high(guid) == wrathplus_protocol::guid::HIGH_GAMEOBJECT;
+    let go = || {
+        let gos = gos.as_deref().filter(|_| is_go);
+        gos.and_then(|g| g.get(guid)).map(|t| t.name.as_str())
+    };
+    if let Some(name) = cached.or_else(go).filter(|n| !n.is_empty()) {
+        return name.to_owned();
+    }
+    let global = script.lua().globals().get::<String>("UNKNOWNOBJECT").ok();
+    global
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "UKNOWNOBJECT".into())
+}
+
+type Naming<'w, 's> = (
+    Option<Res<'w, crate::names::NameCache>>,
+    Option<Res<'w, crate::go_templates::GameObjectTemplates>>,
+    Query<'w, 's, &'static crate::app_core::session::ObjectStore>,
+);
+
 /// Fire `event` for every token naming `guid`, with the spell's name, rank and the count.
 fn fire(script: &mut UiScript, guid: u64, event: &str, def: Option<&SpellDisplay>, count: u8) {
     for token in script.unit_event_tokens(guid) {
@@ -327,6 +387,7 @@ fn feed(
     mut memo: Local<VmMemo<()>>,
     actions: Option<Res<crate::app_core::state::PlayerActions>>,
     auras: Option<Res<crate::net::wrath_auras::PacketAuras>>,
+    naming: Naming,
 ) {
     let Some(mut script) = script else {
         return;
@@ -467,6 +528,23 @@ fn feed(
                 };
                 publish(&mut script, casts, spells);
                 fire(&mut script, caster, event, Some(d), 0);
+            }
+            CastEdge::Sent { spell_id, target } => {
+                let Some(d) = def(spell_id) else {
+                    continue;
+                };
+                // `0x80b520`: a zero guid names nothing.
+                let target = target.filter(|&g| g != 0);
+                let target = target.map(|g| object_name(&script, g, &naming, &index));
+                script.fire_event(
+                    "UNIT_SPELLCAST_SENT",
+                    vec![
+                        ScriptValue::Str("player".into()),
+                        ScriptValue::Str(d.name.clone()),
+                        ScriptValue::Str(d.rank.clone().unwrap_or_default()),
+                        ScriptValue::Str(target.unwrap_or_default()),
+                    ],
+                );
             }
             CastEdge::Result {
                 caster,

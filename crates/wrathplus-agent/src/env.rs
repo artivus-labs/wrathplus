@@ -7,8 +7,9 @@
 //! `Revive`, `Upkeep`, `Survive`, `Rotation`, `Combat`, `Move`, `Quests`, `Avoid`, `Goals`,
 //! `Notice`, `Services`, `Taxi`, `Hunt`, `Professions`, `Character`; `wp.engine` and `wp.values` load on
 //! `require`.
-//! `AgentReload(name)` loads a module again; `AgentModules()` lists the agent's files; an
-//! `autoexec.lua` runs in every new in-game VM.
+//! `AgentReload(name)` stops (calling `m.stop()` if present) and loads a module again;
+//! `AgentUnload(name)` stops and unloads a loaded module; `AgentModules()` lists the agent's files;
+//! an `autoexec.lua` runs in every new in-game VM.
 
 use mlua::{Lua, Value};
 use std::path::{Path, PathBuf};
@@ -131,8 +132,31 @@ pub(crate) fn list(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Install `require`, `AgentReload` and `AgentModules` into this VM. Returns whether an
-/// `autoexec` module exists (the caller runs it once the VM is in game).
+/// Stop a loaded module (calling its `stop()` function if it returned a table with one, ignoring
+/// any error so a broken `stop()` never blocks a reload or unload) and remove it from
+/// `__wp_loaded`. Returns `true` when the module was loaded.
+fn stop_loaded(lua: &Lua, name: &str) -> mlua::Result<bool> {
+    if !valid_module(name) {
+        return Err(mlua::Error::runtime(format!(
+            "unload: bad module name {name:?}"
+        )));
+    }
+    let loaded: mlua::Table = lua.globals().get("__wp_loaded")?;
+    let cached: Value = loaded.get(name)?;
+    if cached.is_nil() {
+        return Ok(false);
+    }
+    if let Value::Table(table) = cached {
+        if let Ok(Value::Function(stop)) = table.get::<Value>("stop") {
+            let _ = stop.call::<()>(());
+        }
+    }
+    loaded.set(name, Value::Nil)?;
+    Ok(true)
+}
+
+/// Install `require`, `AgentReload`, `AgentUnload` and `AgentModules` into this VM. Returns
+/// whether an `autoexec` module exists (the caller runs it once the VM is in game).
 pub(crate) fn install(script: &UiScript, dir: PathBuf) -> mlua::Result<bool> {
     let lua = script.lua();
     let loaded = lua.create_table()?;
@@ -143,11 +167,12 @@ pub(crate) fn install(script: &UiScript, dir: PathBuf) -> mlua::Result<bool> {
     lua.globals().set("require", require_fn)?;
     let reload_dir = dir.clone();
     let reload = lua.create_function(move |lua, name: String| {
-        let loaded: mlua::Table = lua.globals().get("__wp_loaded")?;
-        loaded.set(name.as_str(), Value::Nil)?;
+        stop_loaded(lua, &name)?;
         load_module(lua, &reload_dir, &name)
     })?;
     lua.globals().set("AgentReload", reload)?;
+    let unload = lua.create_function(|lua, name: String| stop_loaded(lua, &name))?;
+    lua.globals().set("AgentUnload", unload)?;
     let list_dir = dir.clone();
     let modules = lua.create_function(move |_, ()| Ok(list(&list_dir)))?;
     lua.globals().set("AgentModules", modules)?;

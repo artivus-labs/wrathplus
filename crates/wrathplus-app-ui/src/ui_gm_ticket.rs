@@ -211,6 +211,7 @@ fn drain_gm_ticket(
     commands: Res<NetCommands>,
     player: Option<Res<Player>>,
     map: Option<Res<wrathplus_world::world_map::CurrentMap>>,
+    mut sent: Option<ResMut<crate::spell::CastEdges>>,
 ) {
     let Some(mut script) = script else {
         return;
@@ -242,10 +243,12 @@ fn drain_gm_ticket(
     }
 
     for _ in 0..script.take_stuck_casts() {
-        let _ = commands.0.send(ClientCommand::CastSpell {
+        let cmd = ClientCommand::CastSpell {
             spell_id: SPELL_STUCK,
             target: None,
-        });
+        };
+        sent.iter_mut().for_each(|e| e.sent(&cmd));
+        let _ = commands.0.send(cmd);
     }
 
     let intents = script.take_gm_ticket_intents();

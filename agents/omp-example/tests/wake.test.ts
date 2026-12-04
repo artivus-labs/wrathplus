@@ -97,9 +97,14 @@ describe("messages", () => {
     const m = wakeMessage("events", ["Bob whispers: hi"], "Sixer, level 3 Mage.");
     expect(m).toContain("Something happened");
     expect(m).toContain("- Bob whispers: hi");
-    const checkin = wakeMessage("checkin", [], "s", 20, ["3x game error"]);
+    const checkin = wakeMessage("checkin", [], "s", 20, ["3x game error"], {
+      rules: [],
+      inventory: "Module inventory: 10 custom modules on disk.",
+    });
     expect(checkin).toContain("every 20 minutes");
     expect(checkin).toContain("Evidence since the last check-in:\n- 3x game error");
+    expect(checkin).toContain("Module inventory: 10 custom modules on disk.");
+    expect(checkin).toContain("do not invent churn");
     expect(wakeMessage("checkin", [], "s", 20)).toContain("nothing failed");
     expect(m).not.toContain("Evidence");
     expect(wakeMessage("reflect", [], "s")).toContain("reflector");

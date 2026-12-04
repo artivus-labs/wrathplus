@@ -348,6 +348,7 @@ fn arena_slots_resolve_count_and_fan_out_after_the_raid() {
         raid: vec![A1],
         arena: [A1, 0, 0, A4, 0],
         arena_pets: [0, A2_PET, 0, 0, 0],
+        boss: vec![0, A1, 0],
         ..Default::default()
     };
     let m = model(g.clone());
@@ -359,7 +360,10 @@ fn arena_slots_resolve_count_and_fan_out_after_the_raid() {
         2,
         "slot 3 is empty, so slot 4 is not counted"
     );
-    assert_eq!(g.event_tokens(A1), ["raid1", "arena1"]);
+    // `0x5ed710` and `0x60be1d`: the encounter slots, within the list, after the arena's.
+    assert_eq!(m.unit_guid("boss2"), Some(A1));
+    assert_eq!((m.unit_guid("boss1"), m.unit_guid("boss4")), (None, None));
+    assert_eq!(g.event_tokens(A1), ["raid1", "arena1", "boss2"]);
     assert_eq!(g.event_tokens(A2_PET), ["arenapet2"]);
     assert!(g.event_tokens(A4).is_empty(), "past the count");
 }
@@ -369,10 +373,16 @@ fn arena_slots_resolve_count_and_fan_out_after_the_raid() {
 fn the_unit_push_keeps_the_arena_slots() {
     let mut s = crate::script::UiScript::new().unwrap();
     s.set_arena_units([0x51, 0x52, 0, 0, 0], [0; 5]);
+    s.set_boss_units(&[0x53]);
     s.set_unit_guids(&UnitGuids {
         player: ME,
         ..Default::default()
     });
     assert_eq!(s.eval::<i64>("return GetNumArenaOpponents()").unwrap(), 2);
     assert_eq!(s.unit_event_tokens(0x52), ["arena2"]);
+    assert_eq!(
+        s.unit_event_tokens(0x53),
+        ["boss1"],
+        "and the encounter slots"
+    );
 }

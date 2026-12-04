@@ -341,6 +341,41 @@ fn both_latch_writers_through_the_real_system() {
     assert_eq!(state(&app), (None, false));
 }
 
+/// `0x528408`: the walk fires `PLAYER_ENTERING_BATTLEGROUND` once on entering a map of `Map.dbc`
+/// instance type 3 or 4, and never in the open world.
+#[test]
+fn the_walk_enters_a_battleground_only_on_a_battleground_or_arena_map() {
+    use crate::app_core::session::SelfPlayer;
+    let data = wrathplus_formats::wow_data_or_skip!();
+    let mut chain = wrathplus_formats::open_chain(&data).expect("open chain");
+    let maps = wrathplus_formats::load_map_catalog(&mut chain).expect("Map.dbc");
+    let mut app = App::new();
+    app.insert_resource(wrathplus_assets::MapCatalogRes(maps))
+        .insert_non_send_resource(UiScript::new().unwrap())
+        .add_systems(Update, fire_entering_battleground);
+    let script = app.world_mut().non_send_resource_mut::<UiScript>();
+    let watch = r#"N = 0
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("PLAYER_ENTERING_BATTLEGROUND")
+        f:SetScript("OnEvent", function() N = N + 1 end)"#;
+    script.run(watch).unwrap();
+    // Two frames in the world, then the leaving edge: the count is the entry's alone.
+    let enter = |app: &mut App, map: u32| -> f64 {
+        app.insert_resource(wrathplus_world::world_map::CurrentMap(map));
+        let me = app.world_mut().spawn(SelfPlayer).id();
+        app.update();
+        app.update();
+        app.world_mut().despawn(me);
+        app.update();
+        let script = app.world_mut().non_send_resource_mut::<UiScript>();
+        script.eval("local n = N; N = 0; return n").unwrap()
+    };
+    // Warsong Gulch (3), Nagrand Arena (4), Eastern Kingdoms (0).
+    assert_eq!(enter(&mut app, 489), 1.0, "once, and not again unchanged");
+    assert_eq!(enter(&mut app, 559), 1.0);
+    assert_eq!(enter(&mut app, 0), 0.0);
+}
+
 /// `CanShowResetInstances()`'s four terms, one at a time.
 #[test]
 fn can_reset_needs_all_four_terms() {

@@ -286,13 +286,19 @@ group("planner plumbing", () => {
   test("only the WrathPlus tools are allowed", () => {
     expect(TOOLS).toEqual([
       "mcp__wrathplus__run_snippet",
+      "mcp__wrathplus__state_summary",
       "mcp__wrathplus__take_screenshot",
+      "mcp__wrathplus__world_point",
       "mcp__wrathplus__read_events",
       "mcp__wrathplus__client_status",
+      "mcp__wrathplus__search_lua",
+      "mcp__wrathplus__read_lua_doc",
+      "mcp__wrathplus__character_scorecard",
       "mcp__wrathplus__list_files",
       "mcp__wrathplus__read_file",
       "mcp__wrathplus__write_file",
       "mcp__wrathplus__edit_file",
+      "mcp__wrathplus__delete_file",
     ]);
   });
 

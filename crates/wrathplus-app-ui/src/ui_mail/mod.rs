@@ -148,25 +148,30 @@ fn query_next_mail_time(commands: &NetCommands, pending: &mut MailPending) {
     }
 }
 
-/// The message key a `SMSG_SEND_MAIL_RESULT` error shows: the handler `0x4ad050` indexes
-/// `[0x4ad1a0 + error]` into the nine-arm jump table at `0x4ad17c`, and codes 6 to 13 and past 15
-/// share `ERR_MAIL_DATABASE_ERROR` (`0x4ad147`). `OK` shows [`MAIL_SENT_KEY`] and `EQUIP_ERROR`
-/// goes through the equip-error table (`0x4ad12e` → `0x622630`).
-pub(crate) fn mail_refusal(error: u32) -> &'static str {
-    match error {
-        mail_error::CANNOT_SEND_TO_SELF => "ERR_MAIL_TO_SELF", // 0x164
-        mail_error::NOT_ENOUGH_MONEY => "ERR_NOT_ENOUGH_MONEY", // 0x25, voiced (speech 0x28)
-        mail_error::RECIPIENT_NOT_FOUND => "ERR_MAIL_TARGET_NOT_FOUND", // 0x165
-        mail_error::NOT_YOUR_TEAM => "ERR_PLAYER_WRONG_FACTION", // 0xff
-        mail_error::TRIAL_ACCOUNT => "ERR_RESTRICTED_ACCOUNT", // 0x1be
-        mail_error::TOO_MANY_ATTACHMENTS => "ERR_MAIL_REACHED_CAP", // 0x1c4
-        // INTERNAL_ERROR (6) and every other code (`0x4ad147`).
-        _ => "ERR_MAIL_DATABASE_ERROR", // 0x166
-    }
+/// The message key a failed `SMSG_SEND_MAIL_RESULT` shows: 12340's handler `0x5717b0` switches on
+/// the error through the jump table at `0x5719ac`; codes 6 to 13 and past 21 share
+/// `ERR_MAIL_DATABASE_ERROR` (`0x57193a`), 20 shows nothing, and `EQUIP_ERROR` goes through the
+/// equip-error table (`0x5718e0` → `0x753bb0`).
+pub(crate) fn mail_refusal(error: u32) -> Option<&'static str> {
+    Some(match error {
+        mail_error::EQUIP_ERROR | 20 => return None,
+        mail_error::CANNOT_SEND_TO_SELF => "ERR_MAIL_TO_SELF", // 0x17b
+        mail_error::NOT_ENOUGH_MONEY => "ERR_NOT_ENOUGH_MONEY", // 0x28
+        mail_error::RECIPIENT_NOT_FOUND => "ERR_MAIL_TARGET_NOT_FOUND", // 0x17c
+        mail_error::NOT_YOUR_TEAM => "ERR_PLAYER_WRONG_FACTION", // 0x10d
+        mail_error::TRIAL_ACCOUNT => "ERR_RESTRICTED_ACCOUNT", // 0x1e8
+        mail_error::TOO_MANY_ATTACHMENTS => "ERR_MAIL_REACHED_CAP", // 15, 0x1f1
+        16 => "ERR_MAIL_WRAPPED_COD",                          // 0x17e
+        17 => "ERR_USER_SQUELCHED",                            // 0x231
+        18 => "ERR_MAIL_TOO_MANY_ATTACHMENTS",                 // 0x249
+        19 => "ERR_MAIL_INVALID_ATTACHMENT",                   // 0x24a
+        21 => "ERR_MAIL_ATTACHMENT_EXPIRED",                   // 0x24b
+        _ => "ERR_MAIL_DATABASE_ERROR",                        // 0x17d
+    })
 }
 
-/// The yellow info line (id `0x167`) a successful `SEND` shows before the form reset (`0x4ad0b1`,
-/// `0x4acdc0`); a successful take, return or delete says nothing.
+/// The yellow info line (id `0x17f`) a successful `SEND` shows before the compose reset
+/// (`0x57184a`, `0x571856`); a successful take, return or delete says nothing.
 pub(crate) const MAIL_SENT_KEY: &str = "ERR_MAIL_SENT";
 
 mod invoice;
@@ -370,7 +375,7 @@ fn feed_mail(
     let last_mailbox = last_mailbox.get(&script);
     let last_has_new_mail = last_has_new_mail.get(&script);
 
-    // Take, return and delete refusals, on the surface and voice their message row names.
+    // `SendMail`'s own refusals, on the surface and voice their message row names.
     let refusals: Vec<_> = std::mem::take(&mut mail.errors)
         .into_iter()
         .filter_map(|key| crate::ui_action::keyed_line(&script, key))
@@ -381,20 +386,21 @@ fn feed_mail(
     for index in std::mem::take(&mut mail.close_inbox) {
         script.fire_event("CLOSE_INBOX_ITEM", vec![ScriptValue::Int(i64::from(index))]);
     }
-    // `0x4ad050`'s order: the message line, then on a successful send the compose reset
-    // (`0x4acdc0`) with its three events, then `MAIL_FAILED` on every path (`0x4ad15f`).
+    // `0x5717b0`'s order: the message line, then on a sent mail the compose reset (`0x56d4d0`)
+    // with its three events, then `MAIL_SUCCESS` or `MAIL_FAILED` for every action (`0x571997`).
     for ack in std::mem::take(&mut mail.send_acks) {
-        let key = if ack.ok {
-            Some(MAIL_SENT_KEY)
-        } else {
-            ack.refusal
-        };
-        let line = key.and_then(|k| crate::ui_action::keyed_line(&script, k));
+        let line = ack
+            .line
+            .and_then(|k| crate::ui_action::keyed_line(&script, k));
         crate::ui_action::show_messages(&mut script, &mut sink, "ui_mail", line);
-        if ack.ok {
+        if ack.sent {
             script.reset_compose_tab();
         }
-        script.fire_event("MAIL_FAILED", vec![]);
+        if ack.ok {
+            script.fire_event("MAIL_SUCCESS", vec![]);
+        } else {
+            script.fire_event("MAIL_FAILED", vec![]);
+        }
     }
 
     let opened = last_mailbox.is_none() && mail.mailbox.is_some();
