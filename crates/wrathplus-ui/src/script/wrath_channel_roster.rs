@@ -206,6 +206,26 @@ fn notify_ready(model: &mut super::Model) {
 }
 
 impl super::UiScript {
+    /// `CHANNEL_FLAGS_UPDATED` with the watched channel's 1-based display row as a number (`"%d"`,
+    /// `0x9e289c`): the user-list handlers ignore another channel (`0xb743e0`), and a channel
+    /// with no row in the list (`0x4ff4f0`) signals nothing. Whether it fired.
+    pub fn wrath_channel_flags_updated(&mut self, channel: &str) -> bool {
+        let mut model = self.model_mut();
+        let watched = matches!(&model.wrath_channel_roster.selected,
+            Some(Identity::Server(name)) if name.eq_ignore_ascii_case(channel));
+        let Some(row) = watched
+            .then(|| super::wrath_channel_display::selected_index(&model))
+            .flatten()
+        else {
+            return false;
+        };
+        model.pending_events.push((
+            "CHANNEL_FLAGS_UPDATED".into(),
+            vec![super::ScriptValue::Number(row as f64)],
+        ));
+        true
+    }
+
     /// Consume a newly received display response once. Ordinary lists and stale channels
     /// return None; the revision binds later name completions to this accepted response.
     pub fn receive_wrath_channel_roster(
