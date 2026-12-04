@@ -293,6 +293,74 @@ describe("trials", () => {
     expect(w2.ledger()[1]!.status).toBe("promoted");
   });
 
+  test("VM contamination quarantine survives an MCP/Judge restart and clears only after a real VM reset", async () => {
+    class RestartStopPort extends FakePort {
+      loaded = new Map<string, string>();
+      throwOnStop = new Set<string>();
+      override async lua(code: string): Promise<unknown> {
+        this.lua_calls.push(code);
+        const reload = /AgentReload\("([^"]+)"\)/.exec(code)?.[1];
+        if (reload) {
+          const prev = this.loaded.get(reload);
+          this.loaded.delete(reload);
+          const next = this.files.get(reload);
+          if (next !== undefined) this.loaded.set(reload, next);
+          if (prev !== undefined && this.throwOnStop.has(prev)) {
+            return { ok: true, values: ["stop_error", "stop boom"] };
+          }
+          return { ok: true, values: ["ok"] };
+        }
+        return { ok: true, values: ["ok"] };
+      }
+    }
+
+    const w = new World();
+    const port = new RestartStopPort();
+    port.files.set(MODULE, CHAMPION);
+    port.loaded.set(MODULE, CHAMPION);
+    port.throwOnStop.add(CHAMPION);
+    w.port = port;
+    w.judge = new Judge({ dir: w.dir, port, store: w.store, latest: () => w.last, maxGapMs: 90_000, now: () => w.now });
+    const CLEAN = "-- clean after vm reset\nreturn { stop = function() end }";
+    let reloadUiStep = -1;
+    w.play = (source, step) => ({
+      xp: w.state.xp + (source === CLEAN ? 200 : 100),
+      ui_reloaded: step === reloadUiStep,
+    });
+    w.judge.propose(MODULE, CANDIDATE, "hits stop_error on first swap");
+    w.judge.propose(MODULE, CLEAN, "queued behind contaminated trial");
+    await w.step();
+    expect(w.judge.status()).toMatchObject({ running: null, queued: [2], contaminated: { module: MODULE } });
+    expect(w.ledger()[0]!.status).toBe("aborted");
+
+    // Simulate an MCP/Judge process restart without resetting the game VM.
+    const restarted = new Judge({ dir: w.dir, port, store: w.store, latest: () => w.last, maxGapMs: 90_000, now: () => w.now });
+    await restarted.recover();
+    expect(restarted.status()).toMatchObject({ running: null, queued: [2], contaminated: { module: MODULE } });
+    w.judge = restarted;
+    const callsBefore = port.lua_calls.length;
+
+    // Ordinary samples (no ui_reloaded, monotonically increasing client_time) must keep quarantine active.
+    await w.run(4);
+    expect(w.judge.status()).toMatchObject({ running: null, queued: [2], contaminated: { module: MODULE } });
+    expect(w.ledger()[1]!.status).toBe("queued");
+    expect(port.lua_calls.length).toBe(callsBefore);
+
+    // A genuine VM reset (ui_reloaded: true) clears quarantine, records isolation_restored, and runs trial #2.
+    port.throwOnStop.clear();
+    port.loaded.clear();
+    reloadUiStep = w.steps + 1;
+    await w.run(22);
+    expect(w.judge.status().contaminated).toBeUndefined();
+    expect(w.ledger()[1]!.status).toBe("promoted");
+    expect(w.judge.ledger.entries().some((e) => e.kind === "isolation_restored")).toBe(true);
+
+    // A subsequent restart after isolation_restored stays uncontaminated.
+    const afterReset = new Judge({ dir: w.dir, port, store: w.store, latest: () => w.last, maxGapMs: 90_000, now: () => w.now });
+    await afterReset.recover();
+    expect(afterReset.status().contaminated).toBeUndefined();
+  });
+
   test("a gain bought with a loss beyond tolerance is rolled back", async () => {
     const w = new World();
     w.port.files.set(MODULE, CHAMPION);

@@ -267,7 +267,9 @@ export type LedgerEntry =
   | { kind: "started"; at: string; trial: number; module: string; champion: number; candidate: number; character: string; config: JudgeConfig }
   | ({ kind: "window"; at: string; trial: number } & WindowRecord)
   | ({ kind: "verdict"; at: string; trial: number; module: string; champion: number; candidate: number } & Verdict)
-  | { kind: "ended"; at: string; trial: number; module: string; outcome: EndOutcome; reason: string; keep?: EarlyKeep; kept?: number; provisional?: Verdict };
+  | { kind: "ended"; at: string; trial: number; module: string; outcome: EndOutcome; reason: string; keep?: EarlyKeep; kept?: number; provisional?: Verdict }
+  | { kind: "contaminated"; at: string; module: string; reason: string; sample_at: number; client_time?: number; character?: string }
+  | { kind: "isolation_restored"; at: string; module: string; reason: string };
 
 /** How a trial ended without a verdict: a hand edit or a failed load (aborted), a restart of this
  *  server (abandoned), or the agent's own call (ended_early, with what it kept). */
@@ -446,6 +448,7 @@ export class Judge {
   constructor(readonly options: JudgeOptions) {
     this.ledger = new Ledger(options.dir);
     this.versions = new Versions(options.dir);
+    this.#restoreContamination();
   }
 
   #now(): number {
@@ -464,9 +467,11 @@ export class Judge {
   }
 
   /** After a restart of this server: a trial that was running is ended (its champion put back),
-   *  and proposals never started are queued again. */
+   *  proposals never started are queued again, and any active VM contamination quarantine stays in
+   *  force until a genuine UI reload or client restart is observed. */
   async recover(): Promise<void> {
     const entries = this.ledger.entries();
+    this.#restoreContamination(entries);
     const done = new Set(entries.flatMap((e) => (e.kind === "verdict" || e.kind === "ended" ? [e.trial] : [])));
     const started = new Map(entries.flatMap((e) => (e.kind === "started" ? [[e.trial, e] as const] : [])));
     for (const e of entries) {
@@ -475,6 +480,12 @@ export class Judge {
       if (!s) {
         this.#proposals.set(e.trial, { module: e.module, version: e.version, claim: e.claim });
         this.#queue.push(e.trial);
+        continue;
+      }
+      if (this.#contaminated) {
+        await this.#restoreFile(e.module, s.champion);
+        const reason = "the judge restarted mid-trial while VM isolation was lost; champion file restored on disk without reloading";
+        this.ledger.append({ kind: "ended", trial: e.trial, module: e.module, outcome: "abandoned", reason });
         continue;
       }
       let reason = "the judge restarted mid-trial; the champion is back";
@@ -488,28 +499,49 @@ export class Judge {
     }
   }
 
-  #markContaminated(module: string, reason: string, sample?: Sample, character?: string): void {
-    this.#contaminated = {
-      module,
-      reason,
-      at: sample?.at ?? this.#now(),
-      clientTime: sample?.client_time,
-      character: character ?? (sample ? characterKey(sample.name, sample.realm) : undefined),
-    };
+  #restoreContamination(entries = this.ledger.entries()): void {
+    let current: Contamination | undefined;
+    for (const e of entries) {
+      if (e.kind === "contaminated") {
+        current = { module: e.module, reason: e.reason, at: e.sample_at, clientTime: e.client_time, character: e.character };
+      } else if (e.kind === "isolation_restored") {
+        current = undefined;
+      }
+    }
+    this.#contaminated = current;
   }
 
-  /** True once a UI reload or client restart has happened since VM isolation was lost. */
-  #isolationRestored(last?: Sample): boolean {
+  #markContaminated(module: string, reason: string, sample?: Sample, character?: string): void {
+    const char = character ?? (sample ? characterKey(sample.name, sample.realm) : undefined);
+    const stored = !sample && char ? this.options.store.all(char).at(-1) : undefined;
+    const baseline = sample ?? (stored && this.#now() - stored.at <= this.options.maxGapMs ? stored : undefined);
+    const at = sample?.at ?? this.#now();
+    const clientTime = baseline?.client_time;
+    this.#contaminated = { module, reason, at, clientTime, character: char };
+    this.ledger.append({
+      kind: "contaminated",
+      module,
+      reason,
+      sample_at: at,
+      ...(clientTime === undefined ? {} : { client_time: clientTime }),
+      ...(char === undefined ? {} : { character: char }),
+    });
+  }
+
+  /** Reason isolation was restored (`"UI reloaded"` / `"client restarted"`), or undefined while
+   *  the contaminated VM is still running. */
+  #isolationRestored(last?: Sample): string | undefined {
     const c = this.#contaminated;
-    if (!c) return true;
+    if (!c) return undefined;
     const samples = c.character ? this.options.store.all(c.character).filter((s) => s.at > c.at) : [];
     const list = last && last.at > c.at && samples.at(-1)?.at !== last.at ? [...samples, last] : samples;
     let prevTime = c.clientTime;
     for (const s of list) {
-      if (s.ui_reloaded || (prevTime !== undefined && s.client_time < prevTime)) return true;
+      if (s.ui_reloaded) return "UI reloaded";
+      if (prevTime !== undefined && s.client_time < prevTime) return "client restarted";
       prevTime = s.client_time;
     }
-    return false;
+    return undefined;
   }
 
   /** Put a version's file on disk without reloading the Lua VM. */
@@ -584,7 +616,9 @@ export class Judge {
     const now = this.#now();
     const last = this.options.latest();
     if (this.#contaminated) {
-      if (!this.#isolationRestored(last)) return;
+      const restored = this.#isolationRestored(last);
+      if (!restored) return;
+      this.ledger.append({ kind: "isolation_restored", module: this.#contaminated.module, reason: restored });
       this.#contaminated = undefined;
     }
     const inWorld = !!last && now - last.at <= this.options.maxGapMs;
@@ -747,7 +781,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
 export function trials(entries: LedgerEntry[], module?: string): Record<string, unknown>[] {
   const out = new Map<number, Record<string, unknown>>();
   for (const e of entries) {
-    if (e.kind === "baseline") continue;
+    if (e.kind === "baseline" || e.kind === "contaminated" || e.kind === "isolation_restored") continue;
     const t = out.get(e.trial) ?? { trial: e.trial, status: "queued", windows: [] as unknown[] };
     out.set(e.trial, t);
     switch (e.kind) {
