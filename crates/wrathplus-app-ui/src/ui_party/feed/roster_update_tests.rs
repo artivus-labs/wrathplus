@@ -453,4 +453,62 @@ fn an_lfg_list_signals_its_lfg_events_and_feeds_the_lfg_getters() {
         " false false",
         "receipts are forwarded once"
     );
+    // `PLAYER_ROLES_ASSIGNED` after the roster events: every raid list (`0x575616`), a list that
+    // drops a raid or seats no one (`0x573062`), our roles byte moving (`0x6d91e7`), and one per
+    // frame for a kick, disband or leave ack (`0x52d88a`).
+    let script = app.world_mut().non_send_resource_mut::<UiScript>();
+    let watch = r#"local f = CreateFrame("Frame") f:RegisterEvent("RAID_ROSTER_UPDATE")
+        f:RegisterEvent("PLAYER_ROLES_ASSIGNED") f:SetScript("OnEvent", function(_, e)
+        LFG[#LFG + 1] = e end)"#;
+    script.run(watch).unwrap();
+    let list = |app: &mut App, group_type: u8, roles: u8, leader: u64| {
+        let mut group = app.world_mut().resource_mut::<GroupState>();
+        let members = (leader != 0).then(|| Member {
+            name: "M1".into(),
+            guid: member(1),
+            status: ON,
+            subgroup: 0,
+            flags: 0,
+            roles: 0,
+        });
+        let roster = Roster {
+            group_type,
+            subgroup: 0,
+            flags: 0,
+            roles,
+            lfg: None,
+            group_guid: 3,
+            counter: 1,
+            members: members.into_iter().collect(),
+            leader,
+            loot: None,
+        };
+        group.apply_wrath_list(roster, Some(ME));
+    };
+    let probe = "return table.concat(LFG, ' ')";
+    list(&mut app, 0, 2, ME);
+    let both = "PARTY_MEMBERS_CHANGED PLAYER_ROLES_ASSIGNED";
+    assert_eq!(seen(&mut app, probe), both, "our roles byte moved");
+    list(&mut app, 0, 2, ME);
+    assert_eq!(seen(&mut app, probe), "PARTY_MEMBERS_CHANGED");
+    assert_eq!(seen(&mut app, probe), "", "an idle frame fires nothing");
+    list(&mut app, 2, 2, ME);
+    assert_eq!(
+        seen(&mut app, probe),
+        "PARTY_CONVERTED_TO_RAID PARTY_MEMBERS_CHANGED RAID_ROSTER_UPDATE PLAYER_ROLES_ASSIGNED"
+    );
+    {
+        let mut group = app.world_mut().resource_mut::<GroupState>();
+        group.apply_uninvited();
+        group.apply_destroyed();
+        group.leave_group();
+    }
+    let left = "RAID_ROSTER_UPDATE PLAYER_ROLES_ASSIGNED";
+    assert_eq!(
+        seen(&mut app, probe),
+        left,
+        "two deferred signals, one event"
+    );
+    list(&mut app, 0, 0, 0);
+    assert_eq!(seen(&mut app, probe), both, "the empty list seats no one");
 }

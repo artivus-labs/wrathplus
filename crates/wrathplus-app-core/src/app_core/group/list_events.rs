@@ -27,6 +27,47 @@ impl GroupState {
         }
         self.wrath_list_events.push(events);
         self.wrath_real_group = real;
+        // Before `apply_list` moves the raid roster this list may drop (`0x6d8fdb`).
+        let held_raid = self.group_type == super::GROUPTYPE_RAID;
+        self.wrath_roles.list(roster, held_raid);
+    }
+
+    /// The leave ack, `SMSG_GROUP_UNINVITE` and `SMSG_GROUP_DESTROYED` empty the party slots
+    /// through `0x52d6e0(1)`, which also zeroes our roles byte and defers the roles signal.
+    pub(super) fn empty_slots(&mut self) {
+        self.slots_emptied = true;
+        self.wrath_roles.own = 0;
+        self.wrath_roles.deferred = self.wrath_roles.deferred.wrapping_add(1);
+    }
+}
+
+/// `PLAYER_ROLES_ASSIGNED`'s signals, counted for the feed to answer one for one, and our roles
+/// byte (`[0xbd198a]`) they compare.
+#[derive(Default)]
+pub struct RolesSignal {
+    /// Signalled at once: each list's roster rebuild (`0x575616` raid, `0x573062` otherwise) and
+    /// our roles byte moving (`0x6d91e7`).
+    pub signalled: u32,
+    /// Deferred through `0x615020`, so a frame's several coalesce into one (`0x52d88a`).
+    pub deferred: u32,
+    own: u8,
+}
+
+impl RolesSignal {
+    /// `SMSG_GROUP_LIST` (`0x6d8870`): a raid list rebuilds the raid roster (`0x574f10`); any other
+    /// list clears it (`0x572f90`) when one was held or no party slot is seated (`0x52bd10`). Our
+    /// roles byte is the list's when it lists members, else 0 (`0x6d8f8e`, `0x52d852`).
+    fn list(&mut self, roster: &wrathplus_protocol::wrath_group::Roster, held_raid: bool) {
+        let raid = roster.group_type & 2 != 0;
+        let seated = roster.members.iter().any(|m| m.subgroup == roster.subgroup);
+        let roles = if roster.members.is_empty() {
+            0
+        } else {
+            roster.roles
+        };
+        let signals = u32::from(raid || held_raid || !seated) + u32::from(roles != self.own);
+        self.own = roles;
+        self.signalled = self.signalled.wrapping_add(signals);
     }
 }
 
