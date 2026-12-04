@@ -88,6 +88,9 @@ impl Plugin for UiHonorPlugin {
             .add_systems(
                 Update,
                 feed_level_watch
+                    // Refresh callbacks read both UnitLevel and the level-filtered BG types.
+                    .after(crate::app_core::schedule::UnitFeed)
+                    .after(crate::ui_battlefield::feed_battlefield)
                     .in_set(UiFeed)
                     .run_if(crate::app_core::ui_state::ingame_ui_up),
             );
@@ -97,7 +100,7 @@ impl Plugin for UiHonorPlugin {
 /// 12340's `UNIT_FIELD_LEVEL` watch (`0x730050`, registered at `0x741d2f`) skips an equal value and,
 /// for the active player alone (`0x6d66e0`), fires `PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE` (`0x6d6715`)
 /// once per moved value; a create notifies nothing, and none comes as a [`FieldChanged`].
-fn feed_level_watch(
+pub(crate) fn feed_level_watch(
     script: Option<NonSendMut<UiScript>>,
     self_guid: Res<SelfGuid>,
     mut edges: MessageReader<FieldChanged>,

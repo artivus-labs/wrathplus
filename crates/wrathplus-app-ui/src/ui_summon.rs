@@ -39,11 +39,21 @@ pub(crate) struct SummonState {
     /// `[0xb4e350]`, an absolute ms stamp there; here `Time<Real>` seconds, as the server's window
     /// runs in real time. `None` is the zeroed deadline.
     expires_at: Option<f64>,
-    /// A dialog still owed, set per packet: the same warlock summoning twice is two dialogs.
-    ask: bool,
-    /// `CANCEL_SUMMON`s owed, one per packet that fires it ([`net::on_cancel`]); none of those
-    /// handlers touches the latch.
-    cancels: u32,
+    /// Packet-order notifications, with each question's getter snapshot at that packet.
+    events: Vec<SummonEvent>,
+}
+
+enum SummonEvent {
+    Confirm {
+        summoner: u64,
+        zone: u32,
+        expires_at: Option<f64>,
+    },
+    Cancel {
+        summoner: u64,
+        zone: u32,
+        expires_at: Option<f64>,
+    },
 }
 
 impl SummonState {
@@ -52,7 +62,11 @@ impl SummonState {
         self.summoner = summoner;
         self.zone = zone;
         self.expires_at = Some(now + f64::from(delay_ms) / 1000.0);
-        self.ask = true;
+        self.events.push(SummonEvent::Confirm {
+            summoner,
+            zone,
+            expires_at: self.expires_at,
+        });
     }
 
     pub(crate) fn pending(&self) -> Option<u64> {
@@ -72,8 +86,8 @@ impl SummonState {
     }
 }
 
-/// Push the three getters' answers every frame, fire `CONFIRM_SUMMON` (no arguments) for an
-/// owed question, then each owed `CANCEL_SUMMON` (no arguments): a cancel follows its request.
+/// Replay per-packet notifications in wire order, publishing each question before its callback,
+/// then refresh the current latch's countdown and resolved name.
 fn feed_summon(
     script: Option<NonSendMut<UiScript>>,
     mut summon: ResMut<SummonState>,
@@ -86,34 +100,112 @@ fn feed_summon(
     let Some(mut script) = script else {
         return;
     };
-    let cancels = std::mem::take(&mut summon.cancels);
+    let events = std::mem::take(&mut summon.events);
+    let mut remaining_questions = events
+        .iter()
+        .filter(|e| matches!(e, SummonEvent::Confirm { .. }))
+        .count();
+    for event in events {
+        match event {
+            SummonEvent::Confirm {
+                summoner,
+                zone,
+                expires_at,
+            } => {
+                remaining_questions -= 1;
+                let question = SummonState {
+                    summoner,
+                    zone,
+                    expires_at,
+                    ..Default::default()
+                };
+                feed_question(
+                    &mut script,
+                    &question,
+                    &names,
+                    &commands,
+                    areas.as_deref(),
+                    &time,
+                );
+                if wrathplus_assets::trace::enabled_for("summon") {
+                    wrathplus_assets::trace::line(
+                        "summon",
+                        &format!("fire CONFIRM_SUMMON summoner={summoner:#x} zone={zone}"),
+                    );
+                }
+                script.fire_event("CONFIRM_SUMMON", Vec::new());
+                if answer_question(&mut script, &commands, question.pending())
+                    && remaining_questions == 0
+                {
+                    summon.cancel();
+                }
+            }
+            SummonEvent::Cancel {
+                summoner,
+                zone,
+                expires_at,
+            } => {
+                let question = SummonState {
+                    summoner,
+                    zone,
+                    expires_at,
+                    ..Default::default()
+                };
+                feed_question(
+                    &mut script,
+                    &question,
+                    &names,
+                    &commands,
+                    areas.as_deref(),
+                    &time,
+                );
+                script.fire_event("CANCEL_SUMMON", Vec::new());
+                if answer_question(&mut script, &commands, question.pending())
+                    && remaining_questions == 0
+                {
+                    summon.cancel();
+                }
+            }
+        }
+    }
     feed_question(
         &mut script,
-        &mut summon,
+        &summon,
         &names,
         &commands,
         areas.as_deref(),
         &time,
     );
-    for _ in 0..cancels {
-        script.fire_event("CANCEL_SUMMON", Vec::new());
+}
+
+/// Synchronous callback answers belong to this packet's question, not the drain's final latch.
+fn answer_question(script: &mut UiScript, commands: &NetCommands, summoner: Option<u64>) -> bool {
+    let confirms = script.take_summon_confirms();
+    let cancels = script.take_summon_cancels();
+    if let Some(summoner) = summoner {
+        for _ in 0..confirms {
+            let _ = commands.0.send(ClientCommand::SummonResponse { summoner });
+        }
+        for _ in 0..cancels {
+            let _ = commands.0.send(ClientCommand::NativeDeath(
+                wrathplus_protocol::wrath_death::Command::SummonResponse {
+                    summoner,
+                    agree: false,
+                },
+            ));
+        }
     }
+    cancels > 0
 }
 
 fn feed_question(
     script: &mut UiScript,
-    summon: &mut SummonState,
+    summon: &SummonState,
     names: &NameCache,
     commands: &NetCommands,
     areas: Option<&AreaTableRes>,
     time: &Time<Real>,
 ) {
-    // The getters' defaults already answer a zeroed bank. Not `pending()`: a zero-guid request
-    // still latches and fires in the reference, and must not leave `ask` owed.
-    if summon.summoner == 0 && !summon.ask {
-        return;
-    }
-
     // A miss asks and reports `""` this frame; a zero guid names nobody and is never asked about.
     let summoner_name = match summon.pending() {
         Some(guid) => names
@@ -127,22 +219,6 @@ fn feed_question(
         area: area_name(summon.zone, areas),
         time_left_ms: summon.time_left_ms(time.elapsed_secs_f64()),
     });
-
-    if !summon.ask {
-        return;
-    }
-    summon.ask = false;
-    // The `summon` trace's middle link, between the packet and the response.
-    if wrathplus_assets::trace::enabled_for("summon") {
-        wrathplus_assets::trace::line(
-            "summon",
-            &format!(
-                "fire CONFIRM_SUMMON summoner={:#x} zone={}",
-                summon.summoner, summon.zone
-            ),
-        );
-    }
-    script.fire_event("CONFIRM_SUMMON", Vec::new());
 }
 
 /// `GetSummonConfirmAreaName()` (`0x48b720`): the summoner's bare `AreaTable.dbc` row name or
@@ -237,7 +313,14 @@ pub(crate) mod net {
             ),
             _ => false,
         };
-        summon.cancels += u32::from(fires);
+        if fires {
+            let event = super::SummonEvent::Cancel {
+                summoner: summon.summoner,
+                zone: summon.zone,
+                expires_at: summon.expires_at,
+            };
+            summon.events.push(event);
+        }
     }
 
     /// `0x605f30` over the self object, not `unit_reads_dead` (`0x605f90`). An unstreamed self
@@ -339,12 +422,15 @@ mod tests {
         assert_eq!(summon.pending(), None);
 
         summon.latch(0x2a, 1519, 120_000, 100.0);
-        assert!(summon.ask);
-        summon.ask = false; // the feed fired the first dialog
+        assert!(!summon.events.is_empty());
+        summon.events.clear(); // the feed fired the first dialog
         assert_eq!(summon.pending(), Some(0x2a), "the guid outlives the fire");
 
         summon.latch(0x2a, 1519, 120_000, 200.0);
-        assert!(summon.ask, "the same summoner asking again owes a dialog");
+        assert!(
+            !summon.events.is_empty(),
+            "the same summoner asking again owes a dialog"
+        );
     }
 
     /// `0x4963e0`'s three cases: never armed, running, expired.
@@ -366,12 +452,12 @@ mod tests {
         let mut summon = SummonState::default();
         net::request(0x2a, 1519, 120_000, true, 100.0, &mut summon);
         assert_eq!(summon.pending(), None);
-        assert!(!summon.ask);
+        assert!(summon.events.is_empty());
         assert_eq!(summon.time_left_ms(100.0), 0);
 
         // A live question, then a refused second request.
         net::request(0x2a, 1519, 120_000, false, 100.0, &mut summon);
-        summon.ask = false;
+        summon.events.clear();
         net::request(0x99, 1, 120_000, true, 150.0, &mut summon);
         assert_eq!(
             summon.pending(),
@@ -379,7 +465,7 @@ mod tests {
             "the live offer is undisturbed"
         );
         assert_eq!(summon.zone, 1519);
-        assert!(!summon.ask, "and no second dialog is owed");
+        assert!(summon.events.is_empty(), "and no second dialog is owed");
     }
 
     /// No parent-zone hop and no GlobalString tail, unlike [`crate::ui_binder`]'s chain.
@@ -407,7 +493,7 @@ mod tests {
         use wrathplus_protocol::SessionEvent as E;
         let mut app = App::new();
         net::register(&mut app);
-        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crossbeam_channel::unbounded();
         app.init_resource::<SummonState>()
             .init_resource::<NameCache>()
             .init_resource::<Time<Real>>()
@@ -462,6 +548,102 @@ mod tests {
             Some(0x2a),
             "the cancel leaves the latch"
         );
+        assert_eq!(
+            frame(
+                &mut app,
+                vec![
+                    E::SummonCancel,
+                    E::SummonRequest {
+                        summoner: 0x99,
+                        zone: 1,
+                        delay_ms: 60_000,
+                    }
+                ]
+            ),
+            "CANCEL_SUMMON:nil CONFIRM_SUMMON:nil",
+            "a new valid question must remain shown after an earlier cancel"
+        );
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "local f = CreateFrame('Frame') f:RegisterEvent('CONFIRM_SUMMON') \
+             f:SetScript('OnEvent', function() \
+             seen[#seen+1] = tostring(GetSummonConfirmTimeLeft()) ConfirmSummon() end)",
+            )
+            .unwrap();
+        assert_eq!(
+            frame(
+                &mut app,
+                vec![
+                    E::SummonRequest {
+                        summoner: 0x11,
+                        zone: 1,
+                        delay_ms: 30_000,
+                    },
+                    E::SummonRequest {
+                        summoner: 0x22,
+                        zone: 2,
+                        delay_ms: 90_000,
+                    }
+                ]
+            ),
+            "CONFIRM_SUMMON:nil 30 CONFIRM_SUMMON:nil 90",
+            "two requests in one drain each publish their own getters"
+        );
+        assert_eq!(frame(&mut app, vec![]), "", "no replay next frame");
+        let answers: Vec<_> = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                ClientCommand::SummonResponse { summoner } => Some(summoner),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            answers,
+            [0x11, 0x22],
+            "each callback answers its own request"
+        );
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "local f = CreateFrame('Frame') f:RegisterEvent('CONFIRM_SUMMON') \
+             f:SetScript('OnEvent', function() \
+             if GetSummonConfirmTimeLeft() == 30 then CancelSummon() end end)",
+            )
+            .unwrap();
+        frame(
+            &mut app,
+            vec![
+                E::SummonRequest {
+                    summoner: 0x33,
+                    zone: 1,
+                    delay_ms: 30_000,
+                },
+                E::SummonRequest {
+                    summoner: 0x44,
+                    zone: 2,
+                    delay_ms: 90_000,
+                },
+            ],
+        );
+        assert_eq!(
+            app.world().resource::<SummonState>().pending(),
+            Some(0x44),
+            "declining the earlier callback must not clear the newer offer"
+        );
+        let declines: Vec<_> = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                ClientCommand::NativeDeath(
+                    wrathplus_protocol::wrath_death::Command::SummonResponse {
+                        summoner,
+                        agree: false,
+                    },
+                ) => Some(summoner),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(declines, [0x33]);
     }
 
     /// The module's deviation: an Accept with nothing latched has nothing to send.

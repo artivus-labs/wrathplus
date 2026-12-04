@@ -127,6 +127,15 @@ impl super::UiScript {
         std::mem::take(&mut self.model_mut().wrath_popup.requests)
     }
 
+    /// Drain only summon declines at a packet callback boundary; other popup answers stay queued.
+    pub fn take_summon_cancels(&mut self) -> usize {
+        let mut model = self.model_mut();
+        let requests = &mut model.wrath_popup.requests;
+        let before = requests.len();
+        requests.retain(|r| *r != WrathPopupRequest::CancelSummon);
+        before - requests.len()
+    }
+
     /// Publish the state StaticPopup's dialogs read, whole.
     pub fn set_wrath_popup_state(&mut self, state: WrathPopupState) {
         self.model_mut().wrath_popup.state = state;

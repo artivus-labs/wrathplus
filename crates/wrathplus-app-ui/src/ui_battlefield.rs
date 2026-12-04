@@ -454,7 +454,7 @@ fn join_too_large(group: Option<&GroupState>, max: u32) -> bool {
 /// Runs before the dialog and score feeds fire `UPDATE_BATTLEFIELD_STATUS` and
 /// `UPDATE_BATTLEFIELD_SCORE`, so their handlers read this frame's list and slots.
 #[allow(clippy::too_many_arguments)]
-fn feed_battlefield(
+pub(crate) fn feed_battlefield(
     script: Option<NonSendMut<UiScript>>,
     mut state: ResMut<Battlefield>,
     mut world_pvp: ResMut<WorldPvp>,
