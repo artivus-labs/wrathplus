@@ -216,10 +216,30 @@ impl SessionSources<'_> {
     }
 }
 
+/// The local player's watched bits: `PLAYER_FLAGS` and the stealth vis flag.
+type Watched = (u32, bool);
+
+/// `DISABLE_XP_GAIN`/`ENABLE_XP_GAIN` (`0x6e1236`/`0x6e123d`): `PLAYER_FLAGS` bit `0x2000000` set
+/// or cleared (the flags watch `0x6e0fd0`); `UPDATE_STEALTH` (`0x73c89c`): `UNIT_FIELD_BYTES_1`
+/// byte 2 bit `0x2` moving either way (`0x73c830`). Local player only, no arguments.
+fn flag_events((was, was_hidden): Watched, (now, hidden): Watched) -> Vec<&'static str> {
+    let mut events = Vec::new();
+    if was_hidden != hidden {
+        events.push("UPDATE_STEALTH");
+    }
+    match ((was ^ now) & 0x200_0000, now & 0x200_0000) {
+        (0, _) => {}
+        (_, 0) => events.push("ENABLE_XP_GAIN"),
+        _ => events.push("DISABLE_XP_GAIN"),
+    }
+    events
+}
+
 fn feed_char_state(
     script: Option<NonSendMut<UiScript>>,
     world: CharSources,
     session: SessionSources,
+    mut flags: Local<crate::app_core::vm_memo::VmMemo<Option<Watched>>>,
 ) {
     let Some(mut script) = script else {
         return;
@@ -227,6 +247,16 @@ fn feed_char_state(
     let mut state = world.player_state();
     session.fill(&mut state);
     script.set_wrath_char_state(state);
+    // The watches fire on a move between two snapshots with the player, never on its create.
+    let now =
+        (world.self_q.single().ok()).map(|(_, s)| (s.0.player_flags(), s.0.unit_is_stealthed()));
+    let last = flags.get(&script);
+    if let (Some(was), Some(now)) = (*last, now) {
+        for event in flag_events(was, now) {
+            script.fire_event(event, vec![]);
+        }
+    }
+    *last = now;
     let guids = script.pushed_unit_guids();
     script.set_wrath_unit_extras(world.unit_extras(guids));
 }

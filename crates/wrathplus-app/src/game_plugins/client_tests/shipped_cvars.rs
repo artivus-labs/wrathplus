@@ -111,6 +111,7 @@ const HOOK_ORDER: &[&str] = &[
     "spell::auto_ranged::on_cvar",
     "spell::cast_target::on_cvar",
     "spell::secure_toggle::on_cvar",
+    "ui_native::wrath_threat::on_cvar",
     "combat_text::on_cvar",
     "nameplates::on_cvar",
     "vplates::on_cvar",

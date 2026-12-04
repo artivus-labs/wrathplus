@@ -326,7 +326,7 @@ impl super::UiScript {
         self.model_mut().pet_combat_stats = stats;
     }
 
-    /// Push the doll snapshot, recompute the 12 alert statuses and fire `UPDATE_INVENTORY_ALERTS`.
+    /// Push the doll snapshot, recompute the 12 alert statuses and fire the alert pair.
     pub fn set_inventory_slots(&mut self, slots: InventorySlots) {
         {
             let mut model = self.model_mut();
@@ -335,9 +335,9 @@ impl super::UiScript {
             model.macro_records.items_moved = true;
             recompute_inventory_alerts(&mut model);
         }
-        // Fired on every push; `0x5e90d0` fires it only when a status changed, and the app pushes
-        // only on a real change.
+        // `0x5e90d0`: alerts only when a status moved (ours on every push), durability always.
         self.fire_event("UPDATE_INVENTORY_ALERTS", vec![]);
+        self.fire_event("UPDATE_INVENTORY_DURABILITY", vec![]);
     }
 
     /// Push the six bank-bag slots. The caller fires `PLAYERBANKSLOTS_CHANGED` for a changed item:

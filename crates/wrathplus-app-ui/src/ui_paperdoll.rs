@@ -169,25 +169,55 @@ fn snapshot(f: &ObjectFields) -> WrathPaperDollStats {
     }
 }
 
+/// The fields the active player's watches fire on (`0x6e5777`, `0x6e579a`, `0x6e588d`, `0x6e592e`).
+type Watched = ([u32; 25], u32, i32, i32);
+
+fn watched(s: &WrathPaperDollStats) -> Watched {
+    (
+        s.ratings,
+        s.shield_block,
+        s.spell_penetration,
+        s.pet_spell_power,
+    )
+}
+
+/// `COMBAT_RATING_UPDATE` (`0x6cddf0`) on the 25 ratings, shield block or target resistance moving;
+/// `PET_SPELL_POWER_UPDATE` (`0x6d1cb0`) on the pet's spell power. Neither takes an argument.
+fn stat_events(last: &Watched, now: &Watched) -> Vec<&'static str> {
+    let mut events = Vec::new();
+    if (last.0, last.1, last.2) != (now.0, now.1, now.2) {
+        events.push("COMBAT_RATING_UPDATE");
+    }
+    if last.3 != now.3 {
+        events.push("PET_SPELL_POWER_UPDATE");
+    }
+    events
+}
+
 fn feed(
     script: Option<NonSendMut<UiScript>>,
     player: Query<&ObjectStore, With<SelfPlayer>>,
     tables: Option<Res<PaperDollTables>>,
+    mut last: Local<crate::app_core::vm_memo::VmMemo<Option<Watched>>>,
 ) {
     let Some(mut script) = script else { return };
-    script.set_wrath_paperdoll_stats(
-        player
-            .iter()
-            .next()
-            .map(|p| {
-                let mut stats = snapshot(&p.0);
-                if let Some(tables) = tables.as_ref() {
-                    stats.conversions = conversions(&p.0, &tables.0);
-                }
-                stats
-            })
-            .unwrap_or_default(),
-    );
+    let stats = player.iter().next().map(|p| {
+        let mut stats = snapshot(&p.0);
+        if let Some(tables) = tables.as_ref() {
+            stats.conversions = conversions(&p.0, &tables.0);
+        }
+        stats
+    });
+    let now = stats.as_ref().map(watched);
+    script.set_wrath_paperdoll_stats(stats.unwrap_or_default());
+    // Watches fire on a move between two snapshots with the player, never on its create.
+    let last = last.get(&script);
+    if let (Some(was), Some(now)) = (last.as_ref(), now.as_ref()) {
+        for event in stat_events(was, now) {
+            script.fire_event(event, vec![]);
+        }
+    }
+    *last = now;
 }
 
 #[cfg(test)]
@@ -255,6 +285,37 @@ mod tests {
                 .unwrap(),
             8.25
         );
+        // The watches: a rating or the pet's power moving fires once; the seed and a still frame
+        // fire nothing.
+        let counts = r#"local n = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("COMBAT_RATING_UPDATE")
+            f:RegisterEvent("PET_SPELL_POWER_UPDATE")
+            f:SetScript("OnEvent", function(_, e) n[e] = (n[e] or 0) + 1 end)
+            function COUNTS()
+                return (n.COMBAT_RATING_UPDATE or 0) * 10 + (n.PET_SPELL_POWER_UPDATE or 0)
+            end"#;
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(counts)
+            .unwrap();
+        let rating = Field::PlayerCombatRating1.span().unwrap().index + 5;
+        let pet = Field::PlayerPetSpellPower.span().unwrap().index;
+        for (pairs, want) in [
+            (vec![(index, 8.25f32.to_bits())], 0),
+            (vec![(index, 8.25f32.to_bits()), (rating, 40)], 10),
+            (vec![(index, 8.25f32.to_bits()), (rating, 40), (pet, 7)], 11),
+            (vec![(index, 8.25f32.to_bits()), (rating, 40), (pet, 7)], 11),
+        ] {
+            app.world_mut()
+                .entity_mut(player)
+                .get_mut::<ObjectStore>()
+                .unwrap()
+                .0 = ObjectFields::from_pairs(&pairs);
+            app.update();
+            let script = app.world().non_send_resource::<UiScript>();
+            assert_eq!(script.eval::<i64>("return COUNTS()").unwrap(), want);
+        }
         app.world_mut().despawn(player);
         app.update();
         assert_eq!(

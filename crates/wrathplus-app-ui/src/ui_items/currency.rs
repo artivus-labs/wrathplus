@@ -108,6 +108,47 @@ fn roster<'a>(
         .collect()
 }
 
+/// What a snapshot with the player fires against the last one with it in this VM: none is world
+/// entry's display event (`0x528299`); else the watches on a move. Honor (`0x6da3c0`) and arena
+/// (`0x6da430`) each fire `HONOR_CURRENCY_UPDATE` then the display event, the known mask
+/// (`0x5b0640`) its own; a token stack (`0x707832`, `0x5d991f`) or an item answer (`0x5b0660`)
+/// the display event.
+fn currency_events(
+    last: Option<&WrathCurrencySnapshot>,
+    fresh: &WrathCurrencySnapshot,
+) -> Vec<&'static str> {
+    let mut events = Vec::new();
+    let Some(last) = last else {
+        events.push("CURRENCY_DISPLAY_UPDATE");
+        return events;
+    };
+    let zero = |v: Option<u32>| v.unwrap_or(0);
+    for moved in [
+        zero(last.honor_current) != zero(fresh.honor_current),
+        zero(last.arena_current) != zero(fresh.arena_current),
+    ] {
+        if moved {
+            events.push("HONOR_CURRENCY_UPDATE");
+            events.push("CURRENCY_DISPLAY_UPDATE");
+        }
+    }
+    if last.known != fresh.known {
+        events.push("KNOWN_CURRENCY_TYPES_UPDATE");
+    }
+    // A row's name arriving later than its known bit is the item query's answer, not the mask.
+    let named = |s: &WrathCurrencySnapshot| -> Vec<_> {
+        s.entries
+            .iter()
+            .map(|e| (e.name.clone(), e.icon.clone()))
+            .collect()
+    };
+    let answered = last.known == fresh.known && named(last) != named(fresh);
+    if last.token_stacks != fresh.token_stacks || answered {
+        events.push("CURRENCY_DISPLAY_UPDATE");
+    }
+    events
+}
+
 pub fn feed(
     script: Option<NonSendMut<UiScript>>,
     me: Query<&ObjectStore, With<SelfPlayer>>,
@@ -116,12 +157,13 @@ pub fn feed(
     items: Res<Items>,
     icons: Option<Res<ItemDisplays>>,
     commands: Res<NetCommands>,
-    mut memo: Local<VmMemo<Option<WrathCurrencySnapshot>>>,
+    mut memo: Local<VmMemo<Option<(bool, WrathCurrencySnapshot)>>>,
 ) {
     let Some(mut script) = script else { return };
     let last = memo.get(&script);
     let mut fresh = WrathCurrencySnapshot::default();
-    if let Ok(player) = me.single() {
+    let player = me.single().ok();
+    if let Some(player) = player {
         fresh.honor_current = player.0.get(Field::PlayerHonorCurrency);
         fresh.arena_current = player.0.get(Field::PlayerArenaCurrency);
         // GetItemCount counts the bag whatever the known bits (`0x753a50`, bit `0x200`).
@@ -157,16 +199,20 @@ pub fn feed(
     }
     // Rebuild pending metadata every frame; only authoritative snapshot changes cross the seam.
     // VmMemo re-seeds /reload; missing self pushes an empty snapshot on logout.
-    if last.as_ref() != Some(&fresh) {
-        // `PVPFrame.lua` repaints its honor and arena points on `HONOR_CURRENCY_UPDATE`, after the
-        // snapshot so the repaint reads the new values. Unresolved, labelled: the 12340 field
-        // watch behind it is untraced; this fires on either point field moving.
-        let points = |s: &WrathCurrencySnapshot| (s.honor_current, s.arena_current);
-        let currency_moved = last.as_ref().is_none_or(|l| points(l) != points(&fresh));
+    let had = last.as_ref().filter(|(had, _)| *had).map(|(_, l)| l);
+    if last
+        .as_ref()
+        .is_none_or(|(was, l)| *was != player.is_some() || *l != fresh)
+    {
+        // The watches fire on a move between two snapshots with the player, never on its create.
+        let events = match player {
+            Some(_) => currency_events(had, &fresh),
+            None => Vec::new(),
+        };
         script.set_wrath_currency_snapshot(fresh.clone());
-        *last = Some(fresh);
-        if currency_moved {
-            script.fire_event("HONOR_CURRENCY_UPDATE", vec![]);
+        *last = Some((player.is_some(), fresh));
+        for event in events {
+            script.fire_event(event, vec![]);
         }
     }
 }

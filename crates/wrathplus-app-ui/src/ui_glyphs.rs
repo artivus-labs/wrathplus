@@ -142,6 +142,26 @@ pub(crate) fn inactive_sockets(
 /// The sockets last pushed: the active group's and the other's.
 type Pushed = Option<(Option<[GlyphSocketView; 6]>, Option<[GlyphSocketView; 6]>)>;
 
+/// `0x6daa80`, the watch on each `PLAYER_FIELD_GLYPHS_1 + i`: a `GlyphProperties` row before and
+/// after updates, gained adds, lost removes, with the 1-based socket (`"%d"`).
+fn glyph_events(
+    was: &[GlyphSocketView; 6],
+    now: &[GlyphSocketView; 6],
+) -> Vec<(&'static str, i64)> {
+    let mut events = Vec::new();
+    for (i, (a, b)) in was.iter().zip(now).enumerate() {
+        let event = match (a.glyph.is_some(), b.glyph.is_some()) {
+            _ if a.glyph_id == b.glyph_id => continue,
+            (true, true) => "GLYPH_UPDATED",
+            (true, false) => "GLYPH_REMOVED",
+            (false, true) => "GLYPH_ADDED",
+            (false, false) => continue,
+        };
+        events.push((event, i as i64 + 1));
+    }
+    events
+}
+
 #[allow(clippy::too_many_arguments)]
 fn feed_glyphs(
     script: Option<NonSendMut<UiScript>>,
@@ -176,9 +196,17 @@ fn feed_glyphs(
     let fresh = (fresh, other);
     let pushed = memory.get(&script);
     if pushed.as_ref() != Some(&fresh) {
+        // The active group's watches only; the create and a new VM fire none.
+        let events = match (pushed.as_ref().and_then(|p| p.0.as_ref()), fresh.0.as_ref()) {
+            (Some(was), Some(now)) => glyph_events(was, now),
+            _ => Vec::new(),
+        };
         *pushed = Some(fresh.clone());
         script.set_glyph_sockets(fresh.0);
         script.set_inactive_glyph_sockets(fresh.1);
+        for (event, socket) in events {
+            script.fire_event(event, vec![wrathplus_ui::script::ScriptValue::Int(socket)]);
+        }
     }
 }
 
@@ -271,5 +299,29 @@ mod tests {
         assert!(other[0].enabled && !other[0].matches_pending);
         progress.talents.get_mut(&false).unwrap().2.pop();
         assert!(inactive_sockets(&s, Some(&progress), &tables, None, None).is_none());
+
+        // The watch: a row gained, swapped or lost per socket; an id with no row is no glyph.
+        let with = |glyphs: [u32; 6]| {
+            let mut sockets = s.clone();
+            for (socket, id) in sockets.iter_mut().zip(glyphs) {
+                socket.glyph_id = id;
+                socket.glyph = glyph_view(&tables, None, None, id);
+            }
+            sockets
+        };
+        let empty = with([0; 6]);
+        assert!(glyph_events(&empty, &empty).is_empty());
+        assert_eq!(
+            glyph_events(&empty, &with([0, 182, 0, 0, 0, 9])),
+            [("GLYPH_ADDED", 2)]
+        );
+        assert_eq!(
+            glyph_events(&with([182, 183, 0, 0, 0, 0]), &with([183, 0, 0, 0, 0, 182])),
+            [
+                ("GLYPH_UPDATED", 1),
+                ("GLYPH_REMOVED", 2),
+                ("GLYPH_ADDED", 6)
+            ]
+        );
     }
 }
