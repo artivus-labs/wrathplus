@@ -113,6 +113,11 @@ pub fn feed_social(
         social.ignores_dirty = false;
         script.fire_event("IGNORELIST_UPDATE", Vec::new());
     }
+    // Voice is off, so the list is empty (`GetNumMutes`); a list naming it fires its event too.
+    if social.mutes_dirty || first {
+        social.mutes_dirty = false;
+        script.fire_event("MUTELIST_UPDATE", Vec::new());
+    }
     if social.who_dirty {
         publish_who(&mut script, &mut sink, &mut social, areas, &mut snapshot);
     }

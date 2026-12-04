@@ -86,6 +86,7 @@ pub(crate) mod net {
         use SessionEventKind as K;
         app.net_handler(K::FriendList, on_friend_list)
             .net_handler(K::IgnoreList, on_ignore_list)
+            .net_handler(K::MuteList, on_mute_list)
             .net_handler(K::FriendStatus, on_friend_status)
             .net_handler(K::WrathContactNotes, on_contact_notes)
             .net_handler(K::WhoResults, on_who)
@@ -102,6 +103,12 @@ pub(crate) mod net {
     fn on_ignore_list(In(ev): In<SessionEvent>, mut social: ResMut<SocialState>) {
         if let SessionEvent::IgnoreList { guids } = ev {
             ignore_list(&mut social, guids);
+        }
+    }
+
+    fn on_mute_list(In(ev): In<SessionEvent>, mut social: ResMut<SocialState>) {
+        if matches!(ev, SessionEvent::MuteList) {
+            social.mutes_dirty = true;
         }
     }
 

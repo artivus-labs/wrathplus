@@ -61,6 +61,7 @@ fn contacts_split_into_friends_and_ignores_and_statuses_keep_their_tail() {
             replace: true,
         },
         SessionEvent::IgnoreList { guids: vec![3] },
+        SessionEvent::MuteList,
     ];
     assert_eq!(debug(&decode(0x67, &list).unwrap()), debug(&expected));
     // 12340 replaces only the lists the header's flags name (`0x6b7e01`, `0x6b7e3f`): the answer to
@@ -85,7 +86,7 @@ fn contacts_split_into_friends_and_ignores_and_statuses_keep_their_tail() {
     let ignores_only = [w(2), w(1), q(3), w(2), vec![0]].concat();
     assert_eq!(
         debug(&decode(0x67, &ignores_only).unwrap()),
-        debug(&expected[2..])
+        debug(&expected[2..3])
     );
     let online = [vec![2], q(9), vec![1], w(12), w(80), w(5)].concat();
     assert_eq!(

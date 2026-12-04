@@ -1321,6 +1321,8 @@ pub enum SessionEvent {
     IgnoreList {
         guids: Vec<u64>,
     },
+    /// A `SMSG_CONTACT_LIST` whose header names the mute list (flag 4); the rows stay unread.
+    MuteList,
     /// A friend/ignore result (`SMSG_FRIEND_STATUS`): an add/remove ack or a friend's login or
     /// logout broadcast; the [`friend_result`](crate::types::friend_result) code says which.
     FriendStatus(FriendStatusUpdate),
