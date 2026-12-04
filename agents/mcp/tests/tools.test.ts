@@ -381,16 +381,27 @@ describe("configFromEnv", () => {
 });
 
 /** A control port holding modules in memory, `loaded` being those the Lua VM has required. */
-function modulesPort(files: Map<string, string>, loaded = new Set<string>(), failReload = false) {
+function modulesPort(
+  files: Map<string, string>,
+  loaded = new Set<string>(),
+  failReload = false,
+  opts: { stopErrors?: Map<string, string>; luaError?: string; luaStatus?: number } = {},
+) {
   return (req: Seen): Response => {
     if (req.path === "/files") return Response.json({ modules: [...files.keys()].sort(), folder: "/home/wp/Agent/scripts" });
     if (req.path === "/lua") {
-      const name = /__wp_loaded\["([^"]+)"\]/.exec(req.body)?.[1] ?? "";
-      if (!loaded.has(name)) return Response.json({ ok: true, values: ["not loaded"], output: [] });
-      if (req.body.includes('"unloaded"')) {
-        loaded.delete(name);
+      if (opts.luaStatus) return Response.json({ error: "vm unavailable" }, { status: opts.luaStatus });
+      if (opts.luaError) return Response.json({ ok: false, error: opts.luaError, output: [] });
+      const unloadName = /AgentUnload\("([^"]+)"\)/.exec(req.body)?.[1];
+      if (unloadName) {
+        if (!loaded.has(unloadName)) return Response.json({ ok: true, values: ["not loaded"], output: [] });
+        loaded.delete(unloadName);
+        const stopErr = opts.stopErrors?.get(unloadName);
+        if (stopErr) return Response.json({ ok: true, values: ["stop_error", stopErr], output: [] });
         return Response.json({ ok: true, values: ["unloaded"], output: [] });
       }
+      const name = /__wp_loaded\["([^"]+)"\]/.exec(req.body)?.[1] ?? "";
+      if (!loaded.has(name)) return Response.json({ ok: true, values: ["not loaded"], output: [] });
       return Response.json(failReload ? { ok: false, error: `[string "@agent/${name}.lua"]:1: unexpected symbol`, output: [] } : { ok: true, values: ["reloaded"], output: [] });
     }
     const name = decodeURIComponent(req.path.slice("/files/".length));
@@ -580,6 +591,40 @@ describe("file tools over Lua modules", () => {
     const again = await call("delete_file", { path: "grind/loop.lua" }, client);
     expect(again.isError).toBe(true);
     expect(textOf(again)).toBe("no such file: grind/loop.lua. You have no files yet.");
+  });
+
+  test("delete_file reports partial success when stop() throws, Lua errors, or unload transport fails", async () => {
+    // 1) stop() throws during AgentUnload: file deleted and unloaded, error and surviving-callback warning disclosed.
+    const files1 = new Map([["grind.leaky", 'return { stop = function() error("stop boom") end }']]);
+    const loaded1 = new Set(["grind.leaky"]);
+    reply = modulesPort(files1, loaded1, false, { stopErrors: new Map([["grind.leaky", "stop boom"]]) });
+    const client = await connect();
+    const leaky = await call("delete_file", { path: "grind/leaky.lua" }, client);
+    expect(leaky.isError).toBeFalsy();
+    expect(textOf(leaky)).toContain("deleted grind/leaky.lua");
+    expect(textOf(leaky)).toContain("stop() failed (stop boom)");
+    expect(textOf(leaky)).toContain("callbacks or frames it registered may still be running");
+    expect(files1.size).toBe(0);
+    expect(loaded1.size).toBe(0);
+
+    // 2) Lua execution error ({ ok: false, error }) during unload.
+    const files2 = new Map([["grind.luaerr", "return {}"]]);
+    reply = modulesPort(files2, new Set(["grind.luaerr"]), false, { luaError: "VM budget exceeded" });
+    const luaErr = await call("delete_file", { path: "grind/luaerr.lua" }, client);
+    expect(luaErr.isError).toBeFalsy();
+    expect(textOf(luaErr)).toContain("deleted grind/luaerr.lua, but unloading grind.luaerr failed (VM budget exceeded)");
+    expect(textOf(luaErr)).toContain("may still be running");
+    expect(files2.size).toBe(0);
+
+    // 3) Transport / HTTP failure when reaching /lua during unload.
+    const files3 = new Map([["grind.neterr", "return {}"]]);
+    reply = modulesPort(files3, new Set(["grind.neterr"]), false, { luaStatus: 503 });
+    const netErr = await call("delete_file", { path: "grind/neterr.lua" }, client);
+    expect(netErr.isError).toBeFalsy();
+    expect(textOf(netErr)).toContain("deleted grind/neterr.lua, but could not unload grind.neterr");
+    expect(textOf(netErr)).toContain("503");
+    expect(textOf(netErr)).toContain("may still be running");
+    expect(files3.size).toBe(0);
   });
 });
 

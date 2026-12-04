@@ -91,9 +91,95 @@ describe("trials", () => {
     expect(xp.relative).toBeCloseTo(1, 1);
     expect(w.port.files.get(MODULE)).toBe(CANDIDATE);
     expect(w.judge.ledger.champion(MODULE)).toBe(1);
-    // Each swap stopped the loaded module and reloaded the new one.
+    // Each swap hands teardown + reload to AgentReload once (no redundant pre-stop chunk).
     expect(w.port.lua_calls.filter((c) => c.includes("AgentReload")).length).toBe(5);
-    expect(w.port.lua_calls.filter((c) => c.includes("m.stop")).length).toBe(5);
+    expect(w.port.lua_calls.filter((c) => c.includes("m.stop")).length).toBe(0);
+  });
+
+  test("each loaded module instance is stopped once across judge swaps and version-zero removals", async () => {
+    // Models env.rs's __wp_loaded + AgentReload + AgentUnload faithfully, including counting any
+    // explicit m.stop call on the cached instance so a double-stop fails immediately.
+    class LifecyclePort extends FakePort {
+      nextId = 0;
+      loaded = new Map<string, number>();
+      stops = new Map<number, number>();
+
+      seed(name: string, source: string) {
+        this.files.set(name, source);
+        const id = ++this.nextId;
+        this.loaded.set(name, id);
+        this.stops.set(id, 0);
+      }
+
+      override async lua(code: string): Promise<unknown> {
+        this.lua_calls.push(code);
+        const stopDirect = /__wp_loaded\[(?:"([^"]+)")\].*m\.stop/.exec(code)?.[1];
+        if (stopDirect) {
+          const id = this.loaded.get(stopDirect);
+          if (id !== undefined) this.stops.set(id, (this.stops.get(id) ?? 0) + 1);
+        }
+        const reload = /AgentReload\("([^"]+)"\)/.exec(code)?.[1];
+        if (reload) {
+          const prev = this.loaded.get(reload);
+          if (prev !== undefined) {
+            this.stops.set(prev, (this.stops.get(prev) ?? 0) + 1);
+            this.loaded.delete(reload);
+          }
+          if (this.failLoad.has(this.files.get(reload) ?? "")) {
+            return { ok: false, error: "syntax error near 'end'" };
+          }
+          const id = ++this.nextId;
+          this.loaded.set(reload, id);
+          this.stops.set(id, 0);
+          return { ok: true, values: [true] };
+        }
+        const unload = /AgentUnload\("([^"]+)"\)/.exec(code)?.[1];
+        if (unload) {
+          const prev = this.loaded.get(unload);
+          if (prev !== undefined) {
+            this.stops.set(prev, (this.stops.get(prev) ?? 0) + 1);
+            this.loaded.delete(unload);
+          }
+          return { ok: true, values: [true] };
+        }
+        return { ok: true, values: [true] };
+      }
+    }
+
+    // 1) Existing champion: initial instance + 4 ABBA windows + promoted instance = 6 instances;
+    //    first 5 retired exactly once each, active 6th has 0 stops.
+    const w1 = new World();
+    const p1 = new LifecyclePort();
+    p1.seed(MODULE, CHAMPION);
+    w1.port = p1;
+    w1.judge = new Judge({ dir: w1.dir, port: p1, store: w1.store, latest: () => w1.last, maxGapMs: 90_000, now: () => w1.now });
+    w1.play = xpRate(200)(w1);
+    w1.judge.propose(MODULE, CANDIDATE, "single stop per swap");
+    await w1.run(20);
+    expect([...p1.stops.entries()]).toEqual([
+      [1, 1],
+      [2, 1],
+      [3, 1],
+      [4, 1],
+      [5, 1],
+      [6, 0],
+    ]);
+
+    // 2) Version-zero (new module): champion windows remove and AgentUnload the candidate once.
+    const w2 = new World();
+    const p2 = new LifecyclePort();
+    w2.port = p2;
+    w2.judge = new Judge({ dir: w2.dir, port: p2, store: w2.store, latest: () => w2.last, maxGapMs: 90_000, now: () => w2.now });
+    w2.play = xpRate(200)(w2);
+    w2.judge.propose(MODULE, CANDIDATE, "new helper stopped on version-zero windows");
+    await w2.run(20);
+    // Windows: v0 (absent) -> cand (#1) -> cand (#2, stops #1) -> v0 (AgentUnload stops #2) -> promoted cand (#3).
+    expect([...p2.stops.entries()]).toEqual([
+      [1, 1],
+      [2, 1],
+      [3, 0],
+    ]);
+    expect(p2.loaded.get(MODULE)).toBe(3);
   });
 
   test("a gain bought with a loss beyond tolerance is rolled back", async () => {
@@ -273,7 +359,7 @@ describe("trials", () => {
     w.judge.propose(MODULE, CANDIDATE, "a new helper");
     await w.step();
     expect(w.port.files.has(MODULE)).toBe(false);
-    expect(w.port.lua_calls.at(-1)).toContain("__wp_loaded[\"grind.loop\"] = nil");
+    expect(w.port.lua_calls.at(-1)).toContain('AgentUnload("grind.loop")');
     await w.run(19);
     expect(w.ledger()[0]).toMatchObject({ status: "promoted", champion: 0 });
     expect(w.port.files.get(MODULE)).toBe(CANDIDATE);

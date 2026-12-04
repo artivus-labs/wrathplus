@@ -402,11 +402,10 @@ export interface JudgeOptions {
   now?: () => number;
 }
 
-/** stop() on the loaded module, if it has one, before it is swapped out. */
-const stopLua = (name: string) =>
-  `local m = __wp_loaded and __wp_loaded[${JSON.stringify(name)}] if type(m) == "table" and type(m.stop) == "function" then pcall(m.stop) end return true`;
+/** Reload a module on disk (`AgentReload` stops the previous loaded instance once before loading). */
 const reloadLua = (name: string) => `AgentReload(${JSON.stringify(name)}) return true`;
-const forgetLua = (name: string) => `if __wp_loaded then __wp_loaded[${JSON.stringify(name)}] = nil end return true`;
+/** Stop and forget a loaded module when removing it (version 0). */
+const unloadLua = (name: string) => `AgentUnload(${JSON.stringify(name)}) return true`;
 
 /** Which arm runs in window `w`: pairs alternate their order (ABBA), so drift cancels. */
 export function armOf(w: number): { pair: number; arm: Arm } {
@@ -474,11 +473,10 @@ export class Judge {
       const a = answer as { ok?: boolean; error?: string };
       if (!a?.ok) throw new Error(`loading ${module} v${version}: ${a?.error ?? "no answer"}`);
     };
-    ok(await this.options.port.lua(stopLua(module)));
     const source = this.versions.source(module, version);
     if (source === undefined) {
       await this.options.port.deleteModule(module).catch(() => undefined);
-      ok(await this.options.port.lua(forgetLua(module)));
+      ok(await this.options.port.lua(unloadLua(module)));
       return;
     }
     await this.options.port.saveModule(module, source);

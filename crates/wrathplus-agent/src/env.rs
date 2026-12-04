@@ -132,10 +132,11 @@ pub(crate) fn list(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Stop a loaded module (calling its `stop()` function if it returned a table with one, ignoring
-/// any error so a broken `stop()` never blocks a reload or unload) and remove it from
-/// `__wp_loaded`. Returns `true` when the module was loaded.
-fn stop_loaded(lua: &Lua, name: &str) -> mlua::Result<bool> {
+/// Stop a loaded module (calling its `stop()` function if it returned a table with one) and remove
+/// it from `__wp_loaded`. Returns `(was_loaded, stop_error)`: a throwing `stop()` still clears
+/// `__wp_loaded` so it never blocks reloading or unloading, while callers like `AgentUnload` can
+/// surface the error.
+fn stop_loaded(lua: &Lua, name: &str) -> mlua::Result<(bool, Option<String>)> {
     if !valid_module(name) {
         return Err(mlua::Error::runtime(format!(
             "unload: bad module name {name:?}"
@@ -144,15 +145,19 @@ fn stop_loaded(lua: &Lua, name: &str) -> mlua::Result<bool> {
     let loaded: mlua::Table = lua.globals().get("__wp_loaded")?;
     let cached: Value = loaded.get(name)?;
     if cached.is_nil() {
-        return Ok(false);
+        return Ok((false, None));
     }
-    if let Value::Table(table) = cached {
+    let stop_err = if let Value::Table(table) = cached {
         if let Ok(Value::Function(stop)) = table.get::<Value>("stop") {
-            let _ = stop.call::<()>(());
+            stop.call::<()>(()).err().map(|e| e.to_string())
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     loaded.set(name, Value::Nil)?;
-    Ok(true)
+    Ok((true, stop_err))
 }
 
 /// Install `require`, `AgentReload`, `AgentUnload` and `AgentModules` into this VM. Returns
@@ -167,7 +172,7 @@ pub(crate) fn install(script: &UiScript, dir: PathBuf) -> mlua::Result<bool> {
     lua.globals().set("require", require_fn)?;
     let reload_dir = dir.clone();
     let reload = lua.create_function(move |lua, name: String| {
-        stop_loaded(lua, &name)?;
+        let _ = stop_loaded(lua, &name)?;
         load_module(lua, &reload_dir, &name)
     })?;
     lua.globals().set("AgentReload", reload)?;
