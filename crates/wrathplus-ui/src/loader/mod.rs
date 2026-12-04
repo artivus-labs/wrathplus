@@ -856,10 +856,8 @@ impl Loader<'_> {
 
         // 7c · deferred anchors: every child exists now, as at the reference's layout pass.
         self.drain_deferred_anchors(deferred_mark);
-        // 8 · this frame's OnLoad, now that its subtree is complete (bottom-up).
-        if let Some(func) = onload {
-            self.fire_onload(wrapper, &func, dbg_name);
-        }
+        // 8 · the post-load (12340 `0x490410`): OnLoad after the subtree, then OnShow if visible.
+        self.post_load(wrapper, onload, dbg_name);
     }
 
     /// Apply one anchor, deferring it (when `may_defer`) while its named `relativeTo` is unbuilt.

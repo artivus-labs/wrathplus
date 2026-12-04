@@ -498,3 +498,91 @@ fn an_empty_scroll_child_is_reported() {
     );
     assert!(s.eval::<bool>("return Hollow ~= nil").unwrap());
 }
+
+/// The post-load (12340 `0x490410`) runs a frame's OnLoad, then its OnShow once if it is visible
+/// then (`0x490563`-`0x49058b`); nested `<Frames>` load inside it before the OnLoad (`0x48f400`,
+/// after `LOADING` clears at `0x490421`), and `CreateFrame` reaches it through `0x812fa0`.
+#[test]
+fn a_visible_frame_fires_onshow_once_after_its_onload() {
+    let mut s = script();
+    register(
+        &s,
+        r#"<Ui>
+             <Frame name="PostTmpl" virtual="true"><Scripts>
+               <OnLoad>table.insert(log, "load:" .. self:GetName())</OnLoad>
+               <OnShow>table.insert(log, "show:" .. self:GetName())</OnShow>
+               <OnHide>table.insert(log, "hide:" .. self:GetName())</OnHide>
+             </Scripts></Frame>
+             <Script>log = {}</Script>
+             <Frame name="PostOuter" inherits="PostTmpl"><Frames>
+               <Frame name="PostInner" inherits="PostTmpl"><Scripts>
+                 <OnLoad>table.insert(log, "load:PostInner"); self:GetParent():Hide()</OnLoad>
+               </Scripts></Frame>
+             </Frames></Frame>
+             <Frame name="PostHidden" inherits="PostTmpl" hidden="true"/>
+             <Frame name="PostOpen" inherits="PostTmpl"><Frames>
+               <Frame name="PostOpenKid" inherits="PostTmpl"/>
+             </Frames></Frame>
+           </Ui>"#,
+    );
+    let log: Vec<String> = s.eval("return log").unwrap();
+    assert_eq!(
+        log,
+        [
+            "load:PostInner",
+            "hide:PostInner",
+            "hide:PostOuter",
+            "load:PostOuter",
+            "load:PostHidden",
+            "load:PostOpenKid",
+            "show:PostOpenKid",
+            "load:PostOpen",
+            "show:PostOpen"
+        ],
+        "a nested OnLoad's parent hide fires its OnHide; only a frame visible after OnLoad shows"
+    );
+    s.run(
+        r#"
+        log = {}
+        Host = CreateFrame("Frame", "PostHost"); Host:Hide()
+        Host:SetScript("OnShow", function()
+            table.insert(log, "show:PostHost")
+            if not PostKid then CreateFrame("Frame", "PostKid", Host, "PostTmpl") end
+        end)
+        Host:Show(); Host:Hide(); Host:Show()
+    "#,
+    )
+    .unwrap();
+    let log: Vec<String> = s.eval("return log").unwrap();
+    assert_eq!(
+        log,
+        [
+            "show:PostHost",
+            "load:PostKid",
+            "show:PostKid",
+            "hide:PostKid",
+            "show:PostKid",
+            "show:PostHost"
+        ]
+    );
+
+    // A post-load `OnShow` that raises rides the load report, as `OnLoad`'s error does: the error
+    // handler hears it once, from the host's report, not at the raise as well.
+    s.dispatch_script_errors_to_handler();
+    s.run("Heard = 0 seterrorhandler(function() Heard = Heard + 1 end)")
+        .unwrap();
+    let doc = crate::framexml::parse(
+        r#"<Ui><Frame name="PostRaiser"><Scripts>
+             <OnShow>error("post-load show")</OnShow>
+           </Scripts></Frame></Ui>"#,
+    )
+    .unwrap();
+    let report = crate::loader::load(&s, &doc, &|_| None);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(s.eval::<i64>("return Heard").unwrap(), 0);
+    for e in &report.errors {
+        s.report_script_error(e);
+    }
+    s.dispatch_script_errors_to_handler();
+    assert_eq!(s.eval::<i64>("return Heard").unwrap(), 1);
+}
