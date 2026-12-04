@@ -453,6 +453,7 @@ fn info_for(addon: &Addon) -> wrathplus_ui::script::AddOnInfo {
 /// [`info_for`]'s body, shared with `addon_harness` so its survey seats the registry row
 /// production does.
 pub fn info_from_toc(name: &str, toc: &Toc) -> wrathplus_ui::script::AddOnInfo {
+    let owned = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect();
     wrathplus_ui::script::AddOnInfo {
         name: name.to_owned(),
         title: toc.directive("Title").map(str::to_owned),
@@ -461,19 +462,12 @@ pub fn info_from_toc(name: &str, toc: &Toc) -> wrathplus_ui::script::AddOnInfo {
         // `## Secure: 1` grants nothing; it only sets `GetAddOnInfo`'s security answer.
         secure: toc.directive("Secure").map(str::trim) == Some("1"),
         load_on_demand: toc.load_on_demand(),
-        dependencies: toc.dependencies().into_iter().map(str::to_owned).collect(),
+        dependencies: owned(toc.dependencies()),
+        optional_dependencies: owned(toc.optional_dependencies()),
         directives: toc.directives.clone(),
         files: toc.files.clone(),
-        saved_variables: toc
-            .list("SavedVariables")
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        saved_variables_per_character: toc
-            .list("SavedVariablesPerCharacter")
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+        saved_variables: owned(toc.list("SavedVariables")),
+        saved_variables_per_character: owned(toc.list("SavedVariablesPerCharacter")),
         // Visible to `GetAddOnInfo(index)` until `SMSG_ADDON_INFO` hides it: the server's verdict
         // on a `## Secure:` record, not a directive.
         hidden: false,

@@ -30,8 +30,9 @@ pub struct AddOnInfo {
     /// `## Secure: 1`, which Blizzard's own addons carry; drives the `security` token.
     pub secure: bool,
     pub load_on_demand: bool,
-    /// `## Dependencies` / `## RequiredDeps`.
+    /// `## Dependencies` / `## RequiredDeps` (`[rec+0x48]`), then `## OptionalDeps` (`[rec+0x38]`).
     pub dependencies: Vec<String>,
+    pub optional_dependencies: Vec<String>,
     /// Every `## Key: Value` in manifest order, for `GetAddOnMetadata`.
     pub directives: Vec<(String, String)>,
     /// The `.toc`'s file list in order: what `LoadAddOn` runs.
@@ -438,13 +439,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 /// `AddOn_Load` (`0x5f80b0`), dependencies first; `Err` is the reason token. Synchronous inside
 /// the Lua call, as stock callers use the addon on the next line (`UIParent.lua:577`).
 fn load_addon(lua: &Lua, i: usize) -> Result<(), String> {
-    let (name, folder, files, deps, already, chain, chain_reader) = {
+    let (name, folder, files, opt, deps, already, chain, chain_reader) = {
         let model = lua.app_data_ref::<Model>().expect("model");
         let a = &model.addons[i];
         (
             a.name.clone(),
             model.addons_folder.clone(),
             a.files.clone(),
+            a.optional_dependencies.clone(),
             a.dependencies.clone(),
             a.loaded,
             a.chain,
@@ -485,23 +487,15 @@ fn load_addon(lua: &Lua, i: usize) -> Result<(), String> {
         model.addons[i].loaded = true;
     }
 
-    // Past the gate, a dependency that fails to load clears `loaded` again (`0x5f83d8`) and leaves
-    // the reason to the caller's re-run of the gate.
-    for dep in &deps {
-        let d = {
-            let model = lua.app_data_ref::<Model>().expect("model");
-            model
-                .addons
-                .iter()
-                .position(|a| a.name.eq_ignore_ascii_case(dep))
-        };
-        match d {
-            Some(d) if load_addon(lua, d).is_ok() => {}
-            _ => {
-                let mut model = lua.app_data_mut::<Model>().expect("model");
-                model.addons[i].loaded = false;
-                return Err("UNKNOWN_ERROR".into());
-            }
+    // Optional dependencies first, a failure ignored (`0x5f8115`..`0x5f8130`); then the required
+    // ones, where a failure clears `loaded` again (`0x5f83d8`) and leaves the reason to the
+    // caller's re-run of the gate.
+    let optional = opt.iter().map(|d| (d, false));
+    for (dep, required) in optional.chain(deps.iter().map(|d| (d, true))) {
+        let d = by_name(&lua.app_data_ref::<Model>().expect("model"), dep);
+        if !d.is_some_and(|d| load_addon(lua, d).is_ok()) && required {
+            lua.app_data_mut::<Model>().expect("model").addons[i].loaded = false;
+            return Err("UNKNOWN_ERROR".into());
         }
     }
 
