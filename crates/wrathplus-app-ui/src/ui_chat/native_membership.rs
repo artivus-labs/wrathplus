@@ -12,6 +12,8 @@ pub(super) struct Membership {
     pub channel_id: u32,
     pub active: bool,
     pub custom_state: u32,
+    /// The channel's flags byte (`+0x90`), which `CHANNEL_FLAGS_UPDATED` compares.
+    pub flags: u8,
 }
 
 #[derive(bevy::prelude::Resource, Default)]
@@ -53,7 +55,25 @@ impl NativeMembership {
             channel_id,
             active: true,
             custom_state: 0,
+            flags: 0,
         });
+    }
+
+    pub fn flags(&self, name: &str) -> Option<u8> {
+        self.rows
+            .iter()
+            .find(|row| row.name.eq_ignore_ascii_case(name))
+            .map(|row| row.flags)
+    }
+
+    pub fn set_flags(&mut self, name: &str, flags: u8) {
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.name.eq_ignore_ascii_case(name))
+        {
+            row.flags = flags;
+        }
     }
 
     /// Only the resolved explicit local leave path calls this, not every outbound leave.
@@ -131,6 +151,7 @@ mod tests {
                 channel_id: 9876,
                 active: true,
                 custom_state: 0,
+                flags: 0,
             }
         );
     }

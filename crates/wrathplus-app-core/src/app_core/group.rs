@@ -23,9 +23,7 @@ pub struct RaidState {
     pub ready_initiator: Option<u64>,
     pub ready_answers: Vec<(u64, u8)>,
     pub ready_finished: u32,
-    // Session-scoped ordered edges, like the shared ready_check_answers log.
-    // Retained across group leave so same-frame leave/rejoin cannot reuse a cursor;
-    // clear_session releases the history. Do not truncate without a sequence cursor.
+    // Session-scoped and kept across leave, so a same-frame rejoin reuses no cursor; never truncate.
     pub ready_events: Vec<wrathplus_protocol::wrath_group::raid::Packet>,
 }
 
@@ -60,6 +58,7 @@ pub struct GroupState {
     pub wrath_list_events: Vec<Vec<&'static str>>,
     /// Real party/raid state; battleground lists do not replace it.
     pub wrath_real_group: (bool, bool),
+    pub wrath_roles: RolesSignal,
     /// Authoritative native Wrath state, separate from the shared roster presentation.
     pub wrath_roster: Option<wrathplus_protocol::wrath_group::Roster>,
     pub wrath_stats: HashMap<u64, wrathplus_protocol::wrath_group::Stats>,
@@ -306,7 +305,7 @@ impl GroupState {
     /// `SMSG_GROUP_UNINVITE`: we were kicked; empties the slots and prints unconditionally
     /// (`0x5e6850`).
     pub fn apply_uninvited(&mut self) -> Vec<UiError> {
-        self.slots_emptied = true;
+        self.empty_slots();
         vec![UiError::key("ERR_UNINVITE_YOU")]
     }
 
@@ -319,7 +318,7 @@ impl GroupState {
         } else {
             Vec::new()
         };
-        self.slots_emptied = true;
+        self.empty_slots();
         lines
     }
 
@@ -349,7 +348,7 @@ impl GroupState {
                 // The reference's guard: an invite ack with no name prints nothing.
                 party_operation::INVITE if !member.is_empty() => Some(named("ERR_INVITE_PLAYER_S")),
                 party_operation::LEAVE => {
-                    self.slots_emptied = true;
+                    self.empty_slots();
                     Some(UiError::key("ERR_LEFT_GROUP_YOU"))
                 }
                 _ => None,
@@ -444,6 +443,7 @@ impl GroupState {
     pub fn leave_group(&mut self) {
         let GroupState {
             wrath_list_events: _,
+            wrath_roles: _,
             wrath_real_group,
             wrath_roster,
             wrath_stats,
@@ -797,4 +797,4 @@ impl GroupState {
 }
 
 mod list_events;
-pub use list_events::{ListOutcome, GROUP_MEMBER_SUBGROUP};
+pub use list_events::{ListOutcome, RolesSignal, GROUP_MEMBER_SUBGROUP};
