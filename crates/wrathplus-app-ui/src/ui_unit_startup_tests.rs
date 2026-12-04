@@ -351,3 +351,126 @@ fn threat_callback_resolves_the_new_target_from_the_production_aura_feed() {
         );
     }
 }
+
+#[test]
+fn level_refresh_callbacks_see_published_level_and_battleground_eligibility() {
+    use crate::ui_battlefield::{feed_battlefield, Battlefield, BattlemasterTable, WorldPvp};
+    use wrathplus_formats::{BattlemasterType, Battlemasters, PvpBracket};
+    let mut app = startup_app();
+    app.add_message::<crate::net::FieldChanged>()
+        .init_resource::<crate::ui_inspect::InspectTarget>()
+        .init_resource::<crate::ui_honor::InspectHonor>()
+        .init_resource::<Battlefield>()
+        .init_resource::<WorldPvp>()
+        .init_resource::<crate::ui_dialog_verbs::BattlefieldQueue>()
+        .init_resource::<crate::app_core::state::WorldStates>()
+        .init_resource::<crate::sound::MessageSounds>()
+        .insert_resource(BattlemasterTable(Battlemasters::new(
+            vec![BattlemasterType {
+                id: 2,
+                maps: [489; 8],
+                name: "Test BG".into(),
+                instance_type: 3,
+                min_level: 10,
+                max_level: 80,
+                ..Default::default()
+            }],
+            vec![PvpBracket {
+                map: 489,
+                min_level: 10,
+                max_level: 19,
+                ..Default::default()
+            }],
+        )))
+        .add_systems(Update, feed_battlefield)
+        .add_plugins(crate::ui_honor::UiHonorPlugin);
+    wrathplus_world::world_point::init_world_point_resources(app.world_mut());
+    app.world_mut().schedule_scope(Update, |world, schedule| {
+        use super::aura_readers::system_type;
+        use bevy::ecs::schedule::NodeId;
+        schedule.initialize(world).unwrap();
+        let system_node = |ty| {
+            schedule
+                .systems()
+                .unwrap()
+                .find(|(_, s)| bevy::ecs::system::System::type_id(&***s) == ty)
+                .map(|(key, _)| NodeId::System(key))
+                .unwrap()
+        };
+        let watcher = system_node(system_type(crate::ui_honor::feed_level_watch));
+        let bg = system_node(system_type(feed_battlefield));
+        let units = schedule
+            .graph()
+            .system_sets
+            .iter()
+            .find(|(_, set, _)| format!("{set:?}") == "UnitFeed")
+            .map(|(key, _, _)| NodeId::Set(key))
+            .unwrap();
+        let graph = schedule.graph();
+        let parents = |node| {
+            graph
+                .hierarchy()
+                .graph()
+                .all_edges()
+                .filter_map(|(parent, child)| (child == node).then_some(parent))
+                .chain(std::iter::once(node))
+                .collect::<Vec<_>>()
+        };
+        let targets = parents(watcher);
+        for sources in [parents(bg), vec![units]] {
+            assert!(
+                graph
+                    .dependency()
+                    .graph()
+                    .all_edges()
+                    .any(|(a, b)| sources.contains(&a) && targets.contains(&b)),
+                "explicit publication edge"
+            );
+        }
+    });
+    new_vm(&mut app);
+    let player = app.world().resource::<GuidIndex>().0[&ME];
+    let set_level = |app: &mut App, level| {
+        app.world_mut().entity_mut(player).insert(ObjectStore(
+            ObjectFields::from_pairs(&[(Field::UnitLevel.index(), level)])
+                .into_created(ObjectType::Player),
+        ));
+    };
+    set_level(&mut app, 9);
+    app.update();
+    app.world()
+        .non_send_resource::<UiScript>()
+        .run(
+            r#"
+        seen = {}
+        local f = CreateFrame('Frame')
+        f:RegisterEvent('PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE')
+        f:SetScript('OnEvent', function()
+            local _, eligible = GetBattlegroundInfo(1)
+            seen[#seen+1] = UnitLevel('player') .. ':' .. tostring(eligible)
+        end)
+    "#,
+        )
+        .unwrap();
+    for (old, level) in [(9, 10), (10, 20)] {
+        set_level(&mut app, level);
+        app.world_mut().write_message(crate::net::FieldChanged {
+            entity: player,
+            guid: ME,
+            kind: ObjectType::Player,
+            field: Field::UnitLevel,
+            offset: 0,
+            old,
+            new: level,
+        });
+        app.update();
+    }
+    app.update();
+    assert_eq!(
+        app.world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(seen, ' ')")
+            .unwrap(),
+        "10:1 20:nil"
+    );
+}

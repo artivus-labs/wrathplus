@@ -1,6 +1,7 @@
 //! Build 12340 talent, loot-owner and achievement progress notices. Layouts from AzerothCore
 //! Player::BuildPlayerTalentsInfoData/BuildPetTalentsInfoData, Group::SendLooter and
-//! AchievementMgr::SendCriteriaUpdate.
+//! AchievementMgr::SendCriteriaUpdate. `SMSG_TALENTS_INVOLUNTARILY_RESET` has no AC send site; its
+//! layout is the 12340 reader's, one byte (`0x526eb0`).
 
 use std::io::{self, Cursor};
 
@@ -11,11 +12,15 @@ use crate::wrath_session::{u16_le, u32_le, u64_le, u8_le};
 pub const SMSG_LOOT_LIST: u16 = 0x03F9;
 pub const SMSG_CRITERIA_UPDATE: u16 = 0x046A;
 pub const SMSG_TALENTS_INFO: u16 = 0x04C0;
+pub const SMSG_TALENTS_INVOLUNTARILY_RESET: u16 = 0x04FA;
 
 pub const fn handles(opcode: u16) -> bool {
     matches!(
         opcode,
-        SMSG_LOOT_LIST | SMSG_CRITERIA_UPDATE | SMSG_TALENTS_INFO
+        SMSG_LOOT_LIST
+            | SMSG_CRITERIA_UPDATE
+            | SMSG_TALENTS_INFO
+            | SMSG_TALENTS_INVOLUNTARILY_RESET
     )
 }
 
@@ -91,6 +96,10 @@ pub fn decode(opcode: u16, body: &[u8]) -> io::Result<Vec<SessionEvent>> {
                 groups,
             }
         }
+        // Any non-zero byte is the pet: the reader pushes it through `lua_pushboolean`.
+        SMSG_TALENTS_INVOLUNTARILY_RESET => SessionEvent::TalentsInvoluntarilyReset {
+            pet: u8_le(&mut r)? != 0,
+        },
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -167,6 +176,17 @@ mod tests {
         assert!(groups[0].glyphs.is_empty());
         check(SMSG_TALENTS_INFO, &b);
         assert!(decode(SMSG_TALENTS_INFO, &[0, 0, 0, 0, 0, 3, 0]).is_err());
+
+        // The involuntary reset's one byte: any non-zero value is the pet.
+        assert!(handles(SMSG_TALENTS_INVOLUNTARILY_RESET));
+        for (byte, pet) in [(0, false), (1, true), (2, true)] {
+            let events = decode(SMSG_TALENTS_INVOLUNTARILY_RESET, &[byte]).unwrap();
+            assert!(
+                matches!(events[..], [SessionEvent::TalentsInvoluntarilyReset { pet: p }] if p == pet),
+                "{byte}"
+            );
+        }
+        check(SMSG_TALENTS_INVOLUNTARILY_RESET, &[1]);
     }
 
     #[test]

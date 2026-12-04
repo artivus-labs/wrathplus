@@ -11,6 +11,10 @@
 //! [`crate::target::SERVICE_RANGE_SQ`], latches the guid (`0xc4d7a0`) and the cost and fires the
 //! event; the Accept calls it with a zero guid, which takes the latch and repeats the gate.
 //!
+//! A reset the server makes on its own (`SMSG_TALENTS_INVOLUNTARILY_RESET`, 12340's arm `0x526eb0`)
+//! fires `TALENTS_INVOLUNTARILY_RESET` with one boolean, the pet's (`"%b"`), and stock
+//! `UIParent.lua` shows the player's or the pet's popup on it.
+//!
 //! Deviation: vmangos answers a reset with nothing to reset by asking again with a zero guid
 //! (`SkillHandler.cpp:52`), which the 1.12 client takes as its Accept and answers, looping; this
 //! drops a zero-guid question, because it means there is nothing to ask.
@@ -36,6 +40,8 @@ pub(crate) struct TalentWipeState {
     /// A dialog the feed still owes, set per packet: asking again after a decline is a second
     /// dialog, which a state diff would swallow.
     ask: bool,
+    /// One owed `TALENTS_INVOLUNTARILY_RESET` per packet, each its pet flag.
+    resets: Vec<bool>,
 }
 
 impl TalentWipeState {
@@ -80,6 +86,9 @@ fn feed_talent_wipe(script: Option<NonSendMut<UiScript>>, mut wipe: ResMut<Talen
         return;
     };
     script.set_talent_master_pending(wipe.pending().is_some());
+    for pet in std::mem::take(&mut wipe.resets) {
+        script.fire_event("TALENTS_INVOLUNTARILY_RESET", vec![ScriptValue::Bool(pet)]);
+    }
 
     if !wipe.ask {
         return;
@@ -161,7 +170,14 @@ mod net {
     use crate::net::NetHandlerApp;
 
     pub(super) fn register(app: &mut App) {
-        app.net_handler(SessionEventKind::TalentWipeConfirm, on_confirm);
+        app.net_handler(SessionEventKind::TalentWipeConfirm, on_confirm)
+            .net_handler(SessionEventKind::TalentsInvoluntarilyReset, on_reset);
+    }
+
+    fn on_reset(In(ev): In<SessionEvent>, mut wipe: ResMut<TalentWipeState>) {
+        if let SessionEvent::TalentsInvoluntarilyReset { pet } = ev {
+            wipe.resets.push(pet);
+        }
     }
 
     /// A zero trainer guid is vmangos's refusal, nothing to reset, so nothing goes on screen.
@@ -217,6 +233,41 @@ mod tests {
         assert_eq!(
             wipe.cost, 25_000,
             "at the NEW cost — a reset climbs the price"
+        );
+    }
+
+    /// Each packet fires the event once with its boolean, never a number (stock tests `if (arg1)`,
+    /// and Lua's 0 is true); an idle frame fires nothing.
+    #[test]
+    fn an_involuntary_reset_fires_its_pet_flag_as_a_boolean_once() {
+        use bevy::ecs::system::RunSystemOnce;
+        use wrathplus_protocol::SessionEvent as E;
+        let mut app = App::new();
+        net::register(&mut app);
+        app.init_resource::<TalentWipeState>();
+        let script = UiScript::new().unwrap();
+        script
+            .run(
+                "seen = {} local f = CreateFrame('Frame') \
+                 f:RegisterEvent('TALENTS_INVOLUNTARILY_RESET') \
+                 f:SetScript('OnEvent', function(_, e, a) seen[#seen+1] = type(a) .. ':' .. tostring(a) end)",
+            )
+            .unwrap();
+        app.insert_non_send_resource(script);
+        let frame = |app: &mut App, events: Vec<E>| {
+            crate::net::handlers::dispatch(app.world_mut(), events);
+            app.world_mut().run_system_once(feed_talent_wipe).unwrap();
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<String>("local out = table.concat(seen, ' ') seen = {} return out")
+                .unwrap()
+        };
+        let reset = |pet| E::TalentsInvoluntarilyReset { pet };
+        assert_eq!(frame(&mut app, vec![reset(false)]), "boolean:false");
+        assert_eq!(frame(&mut app, vec![]), "");
+        assert_eq!(
+            frame(&mut app, vec![reset(true), reset(false)]),
+            "boolean:true boolean:false"
         );
     }
 

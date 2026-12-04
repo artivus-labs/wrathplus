@@ -333,6 +333,14 @@ fn results_boots_rewards_offers_and_disabled() {
             vec![V::Str("D261".into()), V::Int(261), V::Int(1)]
         )]
     );
+    // The gossip opener fires its id once and stores nothing, so the next frame has nothing.
+    let before = q.clone();
+    let open = P::Dungeon(wrath_lfg::dungeon::Packet::OpenFromGossip { dungeon: 261 });
+    assert_eq!(
+        q.apply(&open, &inputs(false)).unwrap(),
+        [Effect::Event("LFG_OPEN_FROM_GOSSIP", vec![V::Int(261)])]
+    );
+    assert_eq!(q, before);
     q.player.joined = true;
     let fx = q
         .apply(
