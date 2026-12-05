@@ -101,25 +101,51 @@ async function run(argv: string[]): Promise<void> {
 
   const releaseLock = acquireClientLock(home, urlOf(agent), { owner: `example:${model}`, agentId: agent.account });
   let client: ReturnType<typeof startClient> | undefined;
+  let keepClientTask: Promise<void> | undefined;
   const abortController = new AbortController();
-  const stop = () => {
-    abortController.abort();
+  let signaled: NodeJS.Signals | undefined;
+  let released = false;
+  const releaseOwnership = () => {
+    if (released) return;
+    released = true;
     client?.kill();
     client = undefined;
     clearRunning(home, agent);
     releaseLock();
   };
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.on(signal, () => {
-      stop();
-      process.exit(130);
+  const onExit = () => client?.kill();
+  const signalHandlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((sig) => {
+    const handler = () => {
+      if (signaled) {
+        releaseOwnership();
+        process.exit(130);
+      }
+      signaled = sig;
+      abortController.abort();
+    };
+    process.on(sig, handler);
+    return [sig, handler] as const;
+  });
+  process.on("exit", onExit);
+  const sleepAbortable = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (abortController.signal.aborted) return resolve();
+      const timer = setTimeout(() => {
+        abortController.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      abortController.signal.addEventListener("abort", onAbort, { once: true });
     });
-  }
-  process.on("exit", () => client?.kill());
 
   try {
     // Its client: the one already running (started from the Manager), or a new one that stops with us.
-    client = (await answering(agent, token)) ? undefined : startClient(home, agent, values.character);
+    const alreadyUp = await answering(agent, token, abortController.signal);
+    if (abortController.signal.aborted) return;
+    client = alreadyUp ? undefined : startClient(home, agent, values.character);
 
     // A client we started is kept up: dropped back to the login screen (a disconnect) or exited, it
     // is restarted into the same character, so the planner carries on instead of waiting on a dead
@@ -128,9 +154,10 @@ async function run(argv: string[]): Promise<void> {
       let character = values.character;
       let wasInWorld = false;
       while (!abortController.signal.aborted && client) {
-        await Bun.sleep(15_000);
+        await sleepAbortable(15_000);
         if (abortController.signal.aborted || !client) return;
-        const status = await answering(agent!, token);
+        const status = await answering(agent!, token, abortController.signal);
+        if (abortController.signal.aborted || !client) return;
         if (status?.in_world) {
           wasInWorld = true;
           character = (status.player as { name?: string } | undefined)?.name ?? character;
@@ -140,19 +167,23 @@ async function run(argv: string[]): Promise<void> {
         console.log(`${agent!.name}'s client ${exited ? "exited" : "was disconnected"}; restarting it...`);
         client.kill();
         await client.exited;
+        if (abortController.signal.aborted) return;
         client = startClient(home, agent!, character);
         try {
-          await waitReady(agent!, token, client, log);
+          await waitReady(agent!, token, client, log, 120_000, abortController.signal);
         } catch (error) {
-          console.log(`Restart did not reach the world: ${(error as Error).message}`);
+          if (!abortController.signal.aborted) {
+            console.log(`Restart did not reach the world: ${(error as Error).message}`);
+          }
         }
       }
     }
     const log = join(agentDir(home, agent.account), "client.log");
     if (client) {
       console.log(`Starting ${agent.name}'s client (${clientBinary(home)})...`);
-      await waitReady(agent, token, client, log);
-      void keepClient();
+      await waitReady(agent, token, client, log, 120_000, abortController.signal);
+      if (abortController.signal.aborted) return;
+      keepClientTask = keepClient().catch(() => undefined);
     } else {
       console.log(`${agent.name}'s client is already running; driving it.`);
     }
@@ -168,8 +199,15 @@ async function run(argv: string[]): Promise<void> {
     console.log(`Watch: ${viewOf(home, agent)}`);
     console.log(`Planner: ${model} via ${claudeAuth()}; fast tier: ${process.env.TYPESAFE_API_KEY ? "Jev" : "off (no TYPESAFE_API_KEY)"}\n`);
     await runAgent(config, { abortController, notesHome: join(agentDir(home, agent.account), "notes"), stateHome: home, ownsLock: true });
+  } catch (error) {
+    if (!signaled) throw error;
   } finally {
-    stop();
+    abortController.abort();
+    if (keepClientTask) await keepClientTask;
+    releaseOwnership();
+    for (const [sig, handler] of signalHandlers) process.off(sig, handler);
+    process.off("exit", onExit);
+    if (signaled) process.exitCode = 130;
   }
 }
 
@@ -252,8 +290,12 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  main().catch((error) => {
-    console.error(error instanceof Error ? error.message : error);
-    process.exit(1);
-  });
+  main()
+    .then(() => {
+      if (process.exitCode !== undefined) process.exit(process.exitCode);
+    })
+    .catch((error) => {
+      console.error(error instanceof Error ? error.message : error);
+      process.exit(1);
+    });
 }

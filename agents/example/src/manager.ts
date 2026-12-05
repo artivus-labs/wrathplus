@@ -132,11 +132,13 @@ export function mmaps(home: string, env = process.env): string | undefined {
 }
 
 /** Is something answering on the agent's control port? */
-export async function answering(agent: ManagedAgent, token: string): Promise<Record<string, unknown> | null> {
+export async function answering(agent: ManagedAgent, token: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+  if (signal?.aborted) return null;
   try {
+    const timeout = AbortSignal.timeout(1500);
     const response = await fetch(`${urlOf(agent)}/status`, {
       headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(1500),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     return response.ok ? ((await response.json()) as Record<string, unknown>) : null;
   } catch {
@@ -206,20 +208,43 @@ export function stuckReason(status: Record<string, unknown> | null): string {
 }
 
 /** Wait until the client is past loading: in the world, or at character select with its UI up. */
-export async function waitReady(agent: ManagedAgent, token: string, client: Subprocess, logPath: string, timeoutMs = 120_000): Promise<Record<string, unknown>> {
+export async function waitReady(
+  agent: ManagedAgent,
+  token: string,
+  client: Subprocess,
+  logPath: string,
+  timeoutMs = 120_000,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
   const until = Date.now() + timeoutMs;
   let last: Record<string, unknown> | null = null;
   while (Date.now() < until) {
+    if (signal?.aborted) throw new Error("Aborted before the client became ready.");
     if (client.exitCode !== null || client.signalCode !== null) {
       const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
       throw new Error(`The client exited (${client.signalCode ?? `code ${client.exitCode}`})${exitReason(log)}\n(log: ${logPath})`);
     }
-    const status = await answering(agent, token);
+    const status = await answering(agent, token, signal);
+    if (signal?.aborted) throw new Error("Aborted before the client became ready.");
     last = status ?? last;
     const player = status?.player as { level?: number } | undefined;
     if (status?.in_world && (player?.level ?? 0) > 0) return status;
     if (status?.ui_ready && status.state === "CharSelect") return status;
-    await Bun.sleep(1000);
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 1000);
+      const onAbort = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
   throw new Error(`The client did not reach the world or character select in ${timeoutMs / 1000}s.${stuckReason(last)}`);
 }

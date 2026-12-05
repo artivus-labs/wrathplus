@@ -907,4 +907,190 @@ describe("eval runner and console API", () => {
       srv.stop(true);
     }
   });
+
+  test("CLI subprocess SIGTERM and SIGINT settle delayed Goals.on=false under old ownership before releasing lock", async () => {
+    const cliPath = join(import.meta.dir, "../src/cli.ts");
+    for (const sig of ["SIGTERM", "SIGINT"] as const) {
+      const home = makeTmp();
+      const preloadPath = join(home, "mock-sdk.ts");
+      writeFileSync(
+        preloadPath,
+        `Bun.plugin({
+  name: "mock-claude-sdk",
+  setup(build) {
+    build.module("@anthropic-ai/claude-agent-sdk", () => ({
+      loader: "object",
+      exports: {
+        query({ options }: { options?: { abortController?: AbortController } }) {
+          return (async function* () {
+            await new Promise<void>((resolve) => {
+              const s = options?.abortController?.signal;
+              if (!s || s.aborted) return resolve();
+              s.addEventListener("abort", () => resolve(), { once: true });
+            });
+          })();
+        },
+        createSdkMcpServer: () => ({}),
+        tool: () => ({}),
+      },
+    }));
+  },
+});
+`,
+      );
+      const requests: Array<{
+        path: string;
+        body: string;
+        ownerAtStart: string | null;
+        pidAtStart: number | null;
+        ownerAtEnd: string | null;
+        pidAtEnd: number | null;
+        runningAtEnd: number | null;
+      }> = [];
+      let url = "";
+      let agent = { name: "SigTest", account: "SIGTEST", port: 0 };
+      let markKeepOn!: () => void;
+      const keepOnSeen = new Promise<void>((resolve) => {
+        markKeepOn = resolve;
+      });
+      const srv = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          const parsed = new URL(req.url);
+          const body = req.method === "POST" ? await req.text() : "";
+          const lockAtStart = clientLockOf(home, url);
+          const ownerAtStart = lockAtStart?.owner ?? null;
+          const pidAtStart = lockAtStart?.pid ?? null;
+          if (parsed.pathname === "/status") {
+            return Response.json({
+              state: "InWorld",
+              in_world: true,
+              player: { name: "Sigchar", level: 10 },
+            });
+          }
+          if (parsed.pathname === "/events") {
+            const waitMs = Number(parsed.searchParams.get("wait_ms") ?? "0");
+            if (waitMs > 0) {
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, Math.min(waitMs, 500));
+                req.signal.addEventListener(
+                  "abort",
+                  () => {
+                    clearTimeout(t);
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+            }
+            const lockAtEnd = clientLockOf(home, url);
+            requests.push({
+              path: parsed.pathname,
+              body,
+              ownerAtStart,
+              pidAtStart,
+              ownerAtEnd: lockAtEnd?.owner ?? null,
+              pidAtEnd: lockAtEnd?.pid ?? null,
+              runningAtEnd: runningOf(home, agent)?.pid ?? null,
+            });
+            return Response.json({ events: [], next: 1, missed: 0 });
+          }
+          if (parsed.pathname === "/lua") {
+            if (body.includes("Goals.on = false")) {
+              await Bun.sleep(80);
+              const lockAtEnd = clientLockOf(home, url);
+              requests.push({
+                path: parsed.pathname,
+                body,
+                ownerAtStart,
+                pidAtStart,
+                ownerAtEnd: lockAtEnd?.owner ?? null,
+                pidAtEnd: lockAtEnd?.pid ?? null,
+                runningAtEnd: runningOf(home, agent)?.pid ?? null,
+              });
+              return Response.json({ ok: true, values: [true] });
+            }
+            const lockAtEnd = clientLockOf(home, url);
+            requests.push({
+              path: parsed.pathname,
+              body,
+              ownerAtStart,
+              pidAtStart,
+              ownerAtEnd: lockAtEnd?.owner ?? null,
+              pidAtEnd: lockAtEnd?.pid ?? null,
+              runningAtEnd: runningOf(home, agent)?.pid ?? null,
+            });
+            if (body.includes("Goals.on = true")) {
+              markKeepOn();
+              return Response.json({ ok: true, values: ["reasserted"] });
+            }
+            return Response.json({ ok: true, values: [[]] });
+          }
+          return Response.json({ folder: home });
+        },
+      });
+      url = `http://127.0.0.1:${srv.port}`;
+      agent = { name: "SigTest", account: "SIGTEST", port: srv.port! };
+      mkdirSync(join(home, "agents", agent.account), { recursive: true });
+      writeFileSync(join(home, "agents", "agents.json"), JSON.stringify([agent]));
+      writeFileSync(join(home, "agents", agent.account, "token"), "sig-test-token\n");
+
+      let releaseReplacement: (() => void) | undefined;
+      const proc = Bun.spawn(
+        [process.execPath, "--preload", preloadPath, cliPath, "run", agent.name, "--model", "sonnet", "level up"],
+        {
+          env: {
+            ...process.env,
+            WRATHPLUS_STATE_HOME: home,
+            TYPESAFE_API_KEY: "",
+            WRATHPLUS_AGENT_REFLECT: "0",
+          },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      try {
+        await Promise.race([
+          keepOnSeen,
+          proc.exited.then(async (code) => {
+            const stderr = await new Response(proc.stderr).text();
+            throw new Error(`CLI exited early (${code}) before KEEP_ON_LUA: ${stderr}`);
+          }),
+        ]);
+        expect(clientLockOf(home, url)?.pid).toBe(proc.pid);
+        expect(runningOf(home, agent)?.pid).toBe(proc.pid);
+
+        proc.kill(sig);
+        const exitCode = await proc.exited;
+        expect(exitCode).toBe(130);
+
+        const keepOnCalls = requests.filter((r) => r.path === "/lua" && r.body.includes("Goals.on = true"));
+        const runnerOffCalls = requests.filter((r) => r.path === "/lua" && r.body.includes("Goals.on = false"));
+        expect(keepOnCalls.length).toBeGreaterThanOrEqual(1);
+        expect(runnerOffCalls.length).toBe(1);
+        expect(runnerOffCalls[0]!.ownerAtStart).toMatch(/^example:/);
+        expect(runnerOffCalls[0]!.pidAtStart).toBe(proc.pid);
+        expect(runnerOffCalls[0]!.ownerAtEnd).toBe(runnerOffCalls[0]!.ownerAtStart);
+        expect(runnerOffCalls[0]!.pidAtEnd).toBe(proc.pid);
+        expect(runnerOffCalls[0]!.runningAtEnd).toBe(proc.pid);
+
+        expect(clientLockOf(home, url)).toBeNull();
+        expect(runningOf(home, agent)).toBeNull();
+
+        releaseReplacement = acquireClientLock(home, url, { owner: "eval:claude:sonnet" });
+        const atHandoff = requests.length;
+        await Bun.sleep(120);
+        expect(requests.slice(atHandoff)).toEqual([]);
+      } finally {
+        releaseReplacement?.();
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+        srv.stop(true);
+      }
+    }
+  });
 });
