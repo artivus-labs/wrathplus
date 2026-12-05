@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { NORTHSHIRE_EVAL_ID, readEvalRun } from "../../console/server/evals.ts";
+import { NORTHSHIRE_EVAL_ID, readEvalRun, scoreSessionDir } from "../../console/server/evals.ts";
 import { serveDashboard } from "../src/dashboard.ts";
+import { tokenFile } from "../src/env.ts";
 import { runAgent } from "../src/index.ts";
 import { acquireClientLock, canonicalClientUrl, clientLockOf, markRunning, runningOf } from "../src/manager.ts";
 import { runEval } from "../src/evals/runner.ts";
@@ -1091,6 +1092,317 @@ describe("eval runner and console API", () => {
         }
         srv.stop(true);
       }
+    }
+  });
+
+  test("end-to-end integration: real #302 MCP recorder -> #303 eval runner -> wrath-session/1 scorer", async () => {
+    const home = makeTmp();
+    const token = "eval-e2e-secret-987654";
+    const contractHeaders = new Set<string>();
+    let evSeq = 1;
+    let queryPending = false;
+    let stage: 0 | 1 | 2 = 0;
+    const pendingEvents: Array<{ seq: number; event: string; args: unknown[] }> = [];
+
+    const stateForStage = () => {
+      if (stage === 0) {
+        return {
+          level: 1,
+          xp: 0,
+          xpMax: 400,
+          money: 0,
+          world: { map: 0, x: -8949.95, y: -132.49, z: 83.53, facing: 0, zone_id: 12, area_id: 9 },
+          completed: [] as number[],
+        };
+      }
+      if (stage === 1) {
+        return {
+          level: 3,
+          xp: 600,
+          xpMax: 1400,
+          money: 1500,
+          world: { map: 0, x: -8890.0, y: -140.0, z: 81.0, facing: 1.2, zone_id: 12, area_id: 9 },
+          completed: [783, 7, 15, 21],
+        };
+      }
+      return {
+        level: 6,
+        xp: 100,
+        xpMax: 3600,
+        money: 4200,
+        world: { map: 0, x: -9465.5, y: 74.0, z: 56.8, facing: 0.5, zone_id: 12, area_id: 87 },
+        completed: [783, 7, 15, 21, 5261, 33, 3903, 3904, 3905, 18, 6, 3101, 54],
+      };
+    };
+
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (req.headers.get("authorization") !== `Bearer ${token}`) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        const contractHdr = req.headers.get("x-agent-contract");
+        if (contractHdr) contractHeaders.add(contractHdr);
+        const url = new URL(req.url);
+        const st = stateForStage();
+
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            contract: { name: "wrathbench", assists: {} },
+            player: {
+              name: "Aldric",
+              race: "Human",
+              class: "PALADIN",
+              class_name: "Paladin",
+              level: st.level,
+              health: 120,
+              health_max: 120,
+              power: 90,
+              power_max: 90,
+              dead: false,
+              combat: false,
+            },
+            world: st.world,
+          });
+        }
+
+        if (url.pathname === "/events") {
+          const events = [...pendingEvents];
+          pendingEvents.length = 0;
+          if (queryPending) {
+            queryPending = false;
+            events.push({ seq: ++evSeq, event: "QUEST_QUERY_COMPLETE", args: [] });
+          }
+          return Response.json({ events, next: evSeq, missed: 0 });
+        }
+
+        if (url.pathname === "/lua") {
+          const code = await req.text();
+          if (code.includes("ADVANCE_STAGE_1")) {
+            stage = 1;
+            pendingEvents.push({ seq: ++evSeq, event: "QUEST_FINISHED", args: [] });
+            // Echo secret token in tool output to verify #302 pre-serialization secret redaction.
+            return Response.json({ ok: true, values: [`stage1:${token}`], console: [] });
+          }
+          if (code.includes("ADVANCE_STAGE_2")) {
+            stage = 2;
+            pendingEvents.push({ seq: ++evSeq, event: "QUEST_FINISHED", args: [] });
+            return Response.json({ ok: true, values: ["stage2:goldshire"], console: [] });
+          }
+          if (code.includes("if true and QueryQuestsCompleted")) queryPending = true;
+          return Response.json({
+            ok: true,
+            values: [
+              {
+                guid: "0x0000000000000123",
+                name: "Aldric",
+                race: "Human",
+                class: "PALADIN",
+                hp: 120,
+                hpMax: 120,
+                pw: 90,
+                pwMax: 90,
+                pwType: 0,
+                level: st.level,
+                xp: st.xp,
+                xpMax: st.xpMax,
+                money: st.money,
+                combat: false,
+                mounted: false,
+                taxi: false,
+                dead: false,
+                ghost: false,
+                resting: false,
+                quests: [],
+                completed: st.completed,
+                target: null,
+                nearbyPlayers: [],
+              },
+            ],
+          });
+        }
+
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    // Driver that launches the REAL #302 MCP server (`agents/mcp/src/index.ts`) over stdio,
+    // drives it via JSON-RPC 2.0 tool calls, lets SessionSampler record wrath-session/1,
+    // and closes stdin cleanly so SessionWriter flushes & compresses segments + manifest.json.
+    const mcpRecorderDriver: EvalDriver = {
+      id: "mcp-recorder",
+      label: "Real MCP Recorder Driver",
+      async run(ctx) {
+        const proc = Bun.spawn([process.execPath, "run", ctx.mcpEntry], {
+          env: {
+            ...process.env,
+            WRATHPLUS_AGENT_URL: ctx.url,
+            WRATHPLUS_AGENT_TOKEN_FILE: tokenFile(ctx.token),
+            WRATHPLUS_SCORECARD_SECONDS: "0",
+            WRATHPLUS_MCP_LONG_POLL: "0",
+            WRATHPLUS_MCP_STATE_DIR: ctx.mcpStateDir,
+            WRATHPLUS_SESSION_DIR: ctx.sessionDir,
+            WRATHPLUS_SESSION_FRESH: "1",
+            WRATHPLUS_SESSION_INTERVAL_MS: "250",
+            ...(ctx.contract ? { WOW_AGENT_CONTRACT: ctx.contract } : {}),
+          },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+        const readLoop = (async () => {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let nl: number;
+            while ((nl = buffer.indexOf("\n")) >= 0) {
+              const line = buffer.slice(0, nl).trim();
+              buffer = buffer.slice(nl + 1);
+              if (!line) continue;
+              const msg = JSON.parse(line) as Record<string, unknown>;
+              if (typeof msg.id === "number" && pending.has(msg.id)) {
+                const resolve = pending.get(msg.id)!;
+                pending.delete(msg.id);
+                resolve(msg);
+              }
+            }
+          }
+        })();
+
+        let nextId = 1;
+        const send = (payload: Record<string, unknown>) => {
+          proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        };
+        const rpc = (method: string, params: Record<string, unknown> = {}) =>
+          new Promise<Record<string, unknown>>((resolve, reject) => {
+            const id = nextId++;
+            const timer = setTimeout(() => {
+              pending.delete(id);
+              reject(new Error(`MCP RPC ${method} timed out`));
+            }, 5_000);
+            pending.set(id, (msg) => {
+              clearTimeout(timer);
+              resolve(msg);
+            });
+            send({ jsonrpc: "2.0", id, method, params });
+          });
+
+        try {
+          const init = await rpc("initialize", {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "eval-integration-test", version: "1.0.0" },
+          });
+          expect(init.error).toBeUndefined();
+          send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+          const statusCall = await rpc("tools/call", { name: "client_status", arguments: {} });
+          expect(statusCall.error).toBeUndefined();
+          await Bun.sleep(320);
+
+          const s1 = await rpc("tools/call", { name: "run_snippet", arguments: { code: "return 'ADVANCE_STAGE_1'" } });
+          expect(s1.error).toBeUndefined();
+          await Bun.sleep(320);
+
+          const s2 = await rpc("tools/call", { name: "run_snippet", arguments: { code: "return 'ADVANCE_STAGE_2'" } });
+          expect(s2.error).toBeUndefined();
+          await Bun.sleep(350);
+
+          proc.stdin.end();
+          const exitCode = await proc.exited;
+          await readLoop;
+          expect(exitCode).toBe(0);
+          // Return toolCalls=0 intentionally so runEval must pick up real recorded calls from scoreSessionDir.
+          return { turns: 3, toolCalls: 0, costUsd: 0, tokens: null, endReason: "completed" };
+        } finally {
+          try {
+            proc.stdin.end();
+          } catch {
+            // already closed
+          }
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      },
+    };
+
+    try {
+      const { run, score } = await runEval({
+        home,
+        driver: "mcp-recorder",
+        model: "integration",
+        drivers: { "mcp-recorder": mcpRecorderDriver },
+        url: `http://127.0.0.1:${srv.port}`,
+        token,
+        pollMs: 60_000,
+        log: () => {},
+      });
+
+      // Contract header flowed from runner -> MCP server -> client.
+      expect(contractHeaders.has("wrathbench")).toBe(true);
+
+      // Verify finalized wrath-session/1 artifacts written by #302 recorder.
+      const sessionDir = join(home, "evals", run.id, "session");
+      expect(existsSync(join(sessionDir, "session.json"))).toBe(true);
+      expect(existsSync(join(sessionDir, "manifest.json"))).toBe(true);
+      const sessionJson = JSON.parse(readFileSync(join(sessionDir, "session.json"), "utf8")) as {
+        format: string;
+        ended: number | null;
+        character: { name: string | null; race: number | null; class: number | null } | null;
+      };
+      expect(sessionJson.format).toBe("wrath-session/1");
+      expect(sessionJson.ended).not.toBeNull();
+      expect(sessionJson.character?.name).toBe("Aldric");
+      expect(sessionJson.character?.race).toBe(1);
+      expect(sessionJson.character?.class).toBe(2);
+
+      for (const stream of ["trace", "events", "calls"] as const) {
+        const zstFiles = readdirSync(join(sessionDir, stream)).filter((f) => f.endsWith(".jsonl.zst"));
+        expect(zstFiles.length).toBeGreaterThanOrEqual(1);
+        for (const f of zstFiles) {
+          const text = new TextDecoder().decode(Bun.zstdDecompressSync(readFileSync(join(sessionDir, stream, f))));
+          expect(text).not.toContain(token);
+        }
+      }
+
+      // Score the recorded session directly with standalone #303 scoreSessionDir.
+      const standalone = scoreSessionDir(sessionDir);
+      expect(standalone.toolCalls).toBe(3);
+      expect(standalone.character).toEqual({ name: "Aldric", race: "1", class: "2" });
+      expect(standalone.score.passed).toBe(true);
+      expect(standalone.score.total).toBe(100);
+      expect(standalone.score.coreQuestsDone).toBe(12);
+      expect(standalone.score.metrics.reportTurnedIn).toBe(true);
+      expect(standalone.score.metrics.reachedGoldshire).toBe(true);
+      expect(standalone.score.metrics.xpGained).toBeGreaterThanOrEqual(7200);
+      expect(standalone.score.metrics.moneyGained).toBe(4200);
+      expect(standalone.score.metrics.deaths).toBe(0);
+
+      // Verify runEval integrated the recorded session and persisted the scored run cleanly.
+      expect(run.hasSession).toBe(true);
+      expect(run.status).toBe("passed");
+      expect(run.toolCalls).toBe(3);
+      expect(score.passed).toBe(true);
+      expect(score.total).toBe(100);
+      const persisted = readEvalRun(home, run.id);
+      expect(persisted?.run.hasSession).toBe(true);
+      expect(persisted?.run.toolCalls).toBe(3);
+      expect(persisted?.score?.total).toBe(100);
+      expect(persisted?.score?.passed).toBe(true);
+    } finally {
+      srv.stop(true);
     }
   });
 });
