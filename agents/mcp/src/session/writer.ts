@@ -1,13 +1,14 @@
 // `wrath-session/1` session writer (issue #231): writes session.json, live.json, manifest.json
 // and the trace, events and calls streams from WrathPlus client samples and MCP tool calls.
 
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   atomicWriteJson,
   CALL_TOOL_MAX,
   type CallOpenRow,
   type CallOrigin,
+  CAPTURED_STREAMS,
   clampCallArgs,
   classIdOf,
   cutString,
@@ -27,6 +28,7 @@ import {
   type TraceState,
   type TraceTarget,
 } from "./format.ts";
+import { ForeignPlayerGate, parseGuid } from "./gate.ts";
 import { SegmentWriter } from "./segments.ts";
 
 /** Position + state + sheet snapshot observed from the WrathPlus client. */
@@ -163,8 +165,10 @@ export class SessionWriter {
   readonly #trace: SegmentWriter;
   readonly #events: SegmentWriter;
   readonly #calls: SegmentWriter;
+  readonly #gate = new ForeignPlayerGate();
 
   #session: SessionFile;
+  #boundGuid: bigint | null = null;
   #traceState: TraceState = emptyTraceState();
   #traceSheet: TraceSheet = emptyTraceSheet();
   #eventsState: EventsState = emptyEventsState();
@@ -178,25 +182,51 @@ export class SessionWriter {
   constructor(options: SessionWriterOptions) {
     this.dir = options.dir;
     this.#now = options.now ?? Date.now;
-    this.id = options.id ?? sessionIdFromToken(options.token);
+    const sessionPath = join(this.dir, "session.json");
+    const existing = this.#loadExistingSession(sessionPath);
+    const requestedId = options.id ?? (options.token ? sessionIdFromToken(options.token) : undefined);
+    this.id = requestedId ?? existing?.id ?? sessionIdFromToken();
     if (!/^[0-9a-f]{16}$/.test(this.id)) throw new Error(`session id must be 16 lowercase hex chars: ${this.id}`);
+
+    if (existing) {
+      if (existing.id !== this.id) {
+        throw new Error(`cannot reuse session directory ${this.dir}: existing session id ${existing.id} != requested ${this.id}`);
+      }
+      if (options.world && existing.world && existing.world !== options.world) {
+        throw new Error(`cannot reuse session directory ${this.dir}: existing world "${existing.world}" != "${options.world}"`);
+      }
+    } else if (this.#hasExistingSegments()) {
+      throw new Error(`cannot open session directory ${this.dir}: existing segments found without a valid session.json`);
+    }
+
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
 
     const secrets = [...(options.secrets ?? []), ...(options.token ? [options.token] : [])];
-    const started = Math.trunc(this.#now());
-    this.#session = {
-      format: SESSION_FORMAT,
-      id: this.id,
-      character: null,
-      stack: options.stack ?? { version: "wrathplus-0.1.0" },
-      module: null,
-      ...(options.owner ? { owner: options.owner } : {}),
-      ...(options.group ? { group: options.group } : {}),
-      ...(options.world ? { world: options.world } : {}),
-      started,
-      opened: started,
-      ended: null,
-    };
+    const now = Math.trunc(this.#now());
+    this.#session = existing
+      ? {
+          ...existing,
+          opened: now,
+          ended: null,
+        }
+      : {
+          format: SESSION_FORMAT,
+          id: this.id,
+          character: null,
+          stack: options.stack ?? { version: "wrathplus-0.1.0" },
+          module: null,
+          ...(options.owner ? { owner: options.owner } : {}),
+          ...(options.group ? { group: options.group } : {}),
+          ...(options.world ? { world: options.world } : {}),
+          started: now,
+          opened: now,
+          ended: null,
+        };
+
+    if (this.#session.character?.guid) {
+      this.#boundGuid = parseGuid(this.#session.character.guid);
+      this.#gate.setSelf(this.#session.character.guid, this.#session.character.name);
+    }
 
     this.#trace = new SegmentWriter({
       dir: this.dir,
@@ -224,11 +254,21 @@ export class SessionWriter {
       dir: this.dir,
       stream: "calls",
       secrets,
-      makeKey: (ts) => ({ ts, kind: "key", open: [...this.#openCalls.values()] }),
+      makeKey: (ts) => ({ ts, kind: "key", open: this.#gate.scrubValue([...this.#openCalls.values()]) }),
     });
 
     this.#writeSession();
-    this.#writeLive(started);
+    this.#writeLive(now);
+  }
+
+  /** Register observed foreign player identities (scrubbed from calls, results and key.open). */
+  notePlayers(players: Iterable<{ guid?: string | null; name?: string | null }>): void {
+    this.#gate.notePlayers(players);
+  }
+
+  /** Register another deployment session's player GUID as own (never scrubbed). */
+  noteOwn(guid: string): void {
+    this.#gate.noteOwn(guid);
   }
 
   get closed(): boolean {
@@ -239,19 +279,34 @@ export class SessionWriter {
     return this.#session;
   }
 
+  get boundGuid(): string | null {
+    return this.#session.character?.guid ?? null;
+  }
+
   /** Fold one client sample into `trace`, `events`, `session.json` and `live.json`. */
   observeSample(sample: SessionSample): void {
     if (this.#closed) return;
     const ts = Math.trunc(sample.ts);
 
-    // 1. Update session.json character metadata once known.
+    // 1. Bind & verify single character identity per session (`wrath-session/1`).
     if (sample.character?.guid) {
+      const incoming = parseGuid(sample.character.guid);
+      if (incoming === null) {
+        throw new Error(`invalid character guid: ${sample.character.guid}`);
+      }
+      if (this.#boundGuid !== null && this.#boundGuid !== incoming) {
+        throw new Error(
+          `character switch refused: session ${this.id} is bound to ${this.#session.character?.guid}, got ${sample.character.guid}`,
+        );
+      }
+      this.#boundGuid = incoming;
       const nextChar: SessionCharacter = {
-        guid: sample.character.guid,
+        guid: this.#session.character?.guid ?? sample.character.guid,
         name: sample.character.name ?? this.#session.character?.name ?? null,
         race: raceIdOf(sample.character.race) ?? this.#session.character?.race ?? null,
         class: classIdOf(sample.character.class) ?? this.#session.character?.class ?? null,
       };
+      this.#gate.setSelf(nextChar.guid, nextChar.name);
       if (JSON.stringify(nextChar) !== JSON.stringify(this.#session.character)) {
         this.#session = { ...this.#session, character: nextChar };
         this.#writeSession();
@@ -335,14 +390,14 @@ export class SessionWriter {
       id,
       origin,
       tool: cutString(tool, CALL_TOOL_MAX),
-      args: clampCallArgs(args ?? {}),
+      args: this.#gate.scrubValue(clampCallArgs(args ?? {})),
     };
     this.#calls.write(row as unknown as Record<string, unknown> & { ts: number });
     this.#openCalls.set(id, row);
     return id;
   }
 
-  /** Record the result of an earlier `callStart`. */
+  /** Record the result of an earlier `callStart` (full text preserved per wrath-session/1). */
   callEnd(id: number, text: string, isError: boolean, durationMs: number): void {
     if (this.#closed || id <= 0 || !this.#openCalls.has(id)) return;
     const ts = Math.max(Math.trunc(this.#now()), id);
@@ -351,7 +406,7 @@ export class SessionWriter {
       ts,
       kind: "result",
       id,
-      text: cutString(text, 65_536),
+      text: this.#gate.scrubText(text),
       error: isError,
       durationMs: Math.max(0, Math.round(durationMs)),
     });
@@ -451,6 +506,33 @@ export class SessionWriter {
         if (Number.isInteger(id) && id > 0) this.#events.write({ ts, kind: "quest", id });
       }
     }
+  }
+
+  #loadExistingSession(sessionPath: string): SessionFile | null {
+    if (!existsSync(sessionPath)) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(sessionPath, "utf8"));
+    } catch (err) {
+      throw new Error(`invalid existing session.json in ${this.dir}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`invalid existing session.json in ${this.dir}: not an object`);
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (obj.format !== SESSION_FORMAT || typeof obj.id !== "string" || !/^[0-9a-f]{16}$/.test(obj.id) || typeof obj.started !== "number") {
+      throw new Error(`invalid existing session.json in ${this.dir}: incompatible format or metadata`);
+    }
+    return obj as unknown as SessionFile;
+  }
+
+  #hasExistingSegments(): boolean {
+    for (const stream of CAPTURED_STREAMS) {
+      const dir = join(this.dir, stream);
+      if (!existsSync(dir)) continue;
+      if (readdirSync(dir).some((f) => /\.jsonl(\.zst)?$/.test(f))) return true;
+    }
+    return false;
   }
 
   #writeSession(): void {

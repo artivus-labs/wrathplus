@@ -40,6 +40,14 @@ if UnitExists and UnitExists("target") then
     target = { kind = "creature", hpPct = hpPct }
   end
 end
+local nearbyPlayers = {}
+if AgentNearby then
+  for _, u in ipairs(AgentNearby(100) or {}) do
+    if u.kind == "player" and u.guid and u.name then
+      nearbyPlayers[#nearbyPlayers + 1] = { guid = u.guid, name = u.name }
+    end
+  end
+end
 local _, raceToken = UnitRace("player")
 local _, classToken = UnitClass("player")
 return {
@@ -65,6 +73,7 @@ return {
   quests = quests,
   completed = completed,
   target = target,
+  nearbyPlayers = nearbyPlayers,
 }`;
 }
 
@@ -116,6 +125,7 @@ interface LuaSnapshot {
   quests?: number[][];
   completed?: number[] | null;
   target?: TraceTarget | null;
+  nearbyPlayers?: { guid?: string | null; name?: string | null }[];
 }
 
 interface EventEntry {
@@ -162,6 +172,7 @@ export class SessionSampler {
   #eventsCount = 0;
   #tickCount = 0;
   #needQuestQuery = true;
+  #questQueryReplied = false;
   #knownCompleted: Set<number> | null = null;
 
   constructor(options: SessionSamplerOptions) {
@@ -206,7 +217,7 @@ export class SessionSampler {
       const status = (await this.#port.status()) as ClientStatus | null;
       if (!status || !status.in_world || !status.player) return false;
 
-      // Poll UI events for quest completion triggers and own chat.
+      // Poll UI events for quest completion triggers, QUEST_QUERY_COMPLETE and chat.
       const evResp = (await this.#port.events({
         ...(this.#cursor !== undefined ? { since: this.#cursor } : {}),
         names: ["QUEST_", "PLAYER_DEAD", "CHAT_MSG_"],
@@ -217,15 +228,26 @@ export class SessionSampler {
       this.#eventsCount += evs.length;
 
       let sawQuestEvent = false;
+      let sawQueryComplete = false;
       const chat: [TraceChatKind, string][] = [];
+      const foreignPlayers: { guid?: string | null; name?: string | null }[] = [];
       const selfName = status.player.name ?? null;
       for (const e of evs) {
         if (e.event === "QUEST_FINISHED" || e.event === "QUEST_LOG_UPDATE") sawQuestEvent = true;
+        if (e.event === "QUEST_QUERY_COMPLETE") sawQueryComplete = true;
         const kind = e.event ? CHAT_EVENTS[e.event] : undefined;
-        if (kind && Array.isArray(e.args) && typeof e.args[0] === "string" && selfName && e.args[1] === selfName) {
-          chat.push([kind, e.args[0]]);
+        if (kind && Array.isArray(e.args) && typeof e.args[0] === "string") {
+          const sender = typeof e.args[1] === "string" ? e.args[1] : null;
+          if (selfName && sender === selfName) {
+            chat.push([kind, e.args[0]]);
+          } else if (sender) {
+            // Optional guid arg in 3.3.5a CHAT_MSG_* (arg12 in 1-based Lua = index 11).
+            const guid = typeof e.args[11] === "string" ? e.args[11] : undefined;
+            foreignPlayers.push({ name: sender, ...(guid ? { guid } : {}) });
+          }
         }
       }
+      if (sawQueryComplete) this.#questQueryReplied = true;
 
       this.#tickCount++;
       const doQuery = this.#needQuestQuery || sawQuestEvent || this.#tickCount % this.#questQueryEvery === 0;
@@ -234,16 +256,41 @@ export class SessionSampler {
       const luaResp = (await this.#port.lua(buildSampleLua(doQuery))) as { ok?: boolean; values?: unknown[] } | null;
       const snap = (luaResp?.ok && Array.isArray(luaResp.values) ? luaResp.values[0] : null) as LuaSnapshot | null;
 
+      // Guard against a character switch between /status and /lua: never fold mixed data.
+      if (snap?.name && status.player.name && snap.name !== status.player.name) {
+        this.#log(`session sample skipped: character changed mid-tick (${status.player.name} -> ${snap.name})`);
+        return false;
+      }
+
+      if (Array.isArray(snap?.nearbyPlayers)) {
+        for (const p of snap.nearbyPlayers) foreignPlayers.push(p);
+      }
+      if (foreignPlayers.length > 0) this.#writer.notePlayers(foreignPlayers);
+
       // Compute newly server-confirmed completed quests.
+      // QueryQuestsCompleted() is async: for non-fresh sessions, never establish an empty
+      // baseline before the initial QUEST_QUERY_COMPLETE response has arrived, or historical
+      // completions would be misclassified as earned during this session.
       const qdone: number[] = [];
       if (snap?.completed && Array.isArray(snap.completed)) {
-        if (this.#knownCompleted === null) {
-          this.#knownCompleted = new Set(this.#freshCharacter ? [] : snap.completed);
-        }
-        for (const id of snap.completed) {
-          if (!this.#knownCompleted.has(id)) {
-            this.#knownCompleted.add(id);
-            qdone.push(id);
+        if (this.#freshCharacter) {
+          if (this.#knownCompleted === null) this.#knownCompleted = new Set();
+          for (const id of snap.completed) {
+            if (!this.#knownCompleted.has(id)) {
+              this.#knownCompleted.add(id);
+              qdone.push(id);
+            }
+          }
+        } else if (this.#questQueryReplied) {
+          if (this.#knownCompleted === null) {
+            this.#knownCompleted = new Set(snap.completed);
+          } else {
+            for (const id of snap.completed) {
+              if (!this.#knownCompleted.has(id)) {
+                this.#knownCompleted.add(id);
+                qdone.push(id);
+              }
+            }
           }
         }
       }
@@ -300,7 +347,12 @@ export class SessionSampler {
       this.#writer.observeSample(sample);
       return true;
     } catch (err) {
-      this.#log(`session sample skipped: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#log(`session sample skipped: ${msg}`);
+      if (msg.includes("character switch refused") && this.#timer) {
+        clearInterval(this.#timer);
+        this.#timer = undefined;
+      }
       return false;
     }
   }

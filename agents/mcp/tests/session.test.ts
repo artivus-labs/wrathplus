@@ -208,17 +208,18 @@ describe("SessionWriter", () => {
 });
 
 describe("SessionSampler", () => {
-  test("samples client state and records only newly completed quests", async () => {
+  test("waits for QUEST_QUERY_COMPLETE before establishing non-fresh baseline (delayed historical quests not counted)", async () => {
     const dir = makeTmp();
     let now = 1_796_000_400_000;
     const writer = new SessionWriter({ dir, now: () => now });
 
-    let completed = [783]; // already done before session started
+    // Tick 1: QueryQuestsCompleted() was just sent; cache is still empty [] and QUEST_QUERY_COMPLETE has NOT arrived.
+    let completed: number[] = [];
     let evs: { seq: number; event: string; args: unknown[] }[] = [];
     const port: SamplePort = {
       status: async () => ({
         in_world: true,
-        player: { name: "Aldric", race: "Human", class: "PALADIN", level: 1, health: 52, health_max: 52, power: 60, power_max: 60, dead: false, combat: false },
+        player: { name: "Aldric", race: "Human", class: "PALADIN", level: 5, health: 120, health_max: 120, power: 90, power_max: 90, dead: false, combat: false },
         world: { map: 0, x: -8949, y: -132, z: 83, facing: 0.5, zone_id: 12, area_id: 9 },
       }),
       lua: async () => ({
@@ -228,14 +229,14 @@ describe("SessionSampler", () => {
           name: "Aldric",
           race: "Human",
           class: "PALADIN",
-          hp: 52,
-          hpMax: 52,
-          pw: 60,
-          pwMax: 60,
+          hp: 120,
+          hpMax: 120,
+          pw: 90,
+          pwMax: 90,
           pwType: 0,
-          level: 1,
+          level: 5,
           xp: 120,
-          xpMax: 400,
+          xpMax: 2800,
           money: 10,
           combat: false,
           mounted: false,
@@ -243,7 +244,7 @@ describe("SessionSampler", () => {
           dead: false,
           ghost: false,
           resting: false,
-          quests: [[1, 7, 0]],
+          quests: [[1, 15, 0]],
           completed: [...completed],
           target: null,
         }],
@@ -258,13 +259,19 @@ describe("SessionSampler", () => {
     const sampler = new SessionSampler({ port, writer, now: () => now, freshCharacter: false });
     expect(await sampler.tick()).toBe(true);
 
-    // Tick 2: quest 7 turns in, plus own say chat and another player's say chat (ignored).
+    // Tick 2: delayed QUEST_QUERY_COMPLETE arrives with historical quests [7, 783] -> baseline only, 0 new quests!
+    now += 2_000;
+    completed = [7, 783];
+    evs = [{ seq: 2, event: "QUEST_QUERY_COMPLETE", args: [] }];
+    expect(await sampler.tick()).toBe(true);
+
+    // Tick 3: quest 15 actually turns in during this session, plus own say chat and a stranger's say chat.
     now += 3_000;
-    completed = [783, 7];
+    completed = [7, 15, 783];
     evs = [
-      { seq: 2, event: "QUEST_FINISHED", args: [] },
-      { seq: 3, event: "CHAT_MSG_SAY", args: ["for the light", "Aldric"] },
-      { seq: 4, event: "CHAT_MSG_SAY", args: ["other player text", "Stranger"] },
+      { seq: 3, event: "QUEST_FINISHED", args: [] },
+      { seq: 4, event: "CHAT_MSG_SAY", args: ["for the light", "Aldric"] },
+      { seq: 5, event: "CHAT_MSG_SAY", args: ["other player text", "Stranger"] },
     ];
     expect(await sampler.tick()).toBe(true);
 
@@ -273,12 +280,65 @@ describe("SessionSampler", () => {
     const evFiles = readdirSync(join(dir, "events")).sort();
     const eventsRows = evFiles.flatMap((f) => readZstLines(join(dir, "events", f)));
     const questIds = eventsRows.filter((r) => r.kind === "quest").map((r) => r.id);
-    expect(questIds).toEqual([7]); // baseline 783 excluded, newly finished 7 recorded
+    expect(questIds).toEqual([15]); // historical 7 & 783 excluded, newly finished 15 recorded
 
     const traceFiles = readdirSync(join(dir, "trace")).sort();
     const traceRows = traceFiles.flatMap((f) => readZstLines(join(dir, "trace", f)));
     const chats = traceRows.flatMap((r) => ((r.data as { chat?: unknown[] } | undefined)?.chat ?? []));
     expect(chats).toEqual([["say", "for the light"]]);
+  });
+
+  test("handles truly empty quest history after QUEST_QUERY_COMPLETE and records subsequent turn-in", async () => {
+    const dir = makeTmp();
+    let now = 1_796_000_450_000;
+    const writer = new SessionWriter({ dir, now: () => now });
+    let completed: number[] = [];
+    let evs: { seq: number; event: string; args: unknown[] }[] = [];
+    const port: SamplePort = {
+      status: async () => ({
+        in_world: true,
+        player: { name: "Newbie", race: "Human", class: "PALADIN", level: 1, health: 52, health_max: 52 },
+        world: { map: 0, x: -8949, y: -132, z: 83, facing: 0, zone_id: 12, area_id: 9 },
+      }),
+      lua: async () => ({ ok: true, values: [{ guid: "0x100", name: "Newbie", completed: [...completed] }] }),
+      events: async () => {
+        const out = { events: evs, next: evs.length ? evs[evs.length - 1]!.seq : 1 };
+        evs = [];
+        return out;
+      },
+    };
+    const sampler = new SessionSampler({ port, writer, now: () => now, freshCharacter: false });
+    await sampler.tick(); // cache empty, no reply yet
+    now += 2_000;
+    evs = [{ seq: 2, event: "QUEST_QUERY_COMPLETE", args: [] }];
+    await sampler.tick(); // truly empty history confirmed
+    now += 2_000;
+    completed = [783];
+    await sampler.tick(); // new quest turned in
+    writer.close(now + 500);
+
+    const evFiles = readdirSync(join(dir, "events")).sort();
+    const eventsRows = evFiles.flatMap((f) => readZstLines(join(dir, "events", f)));
+    expect(eventsRows.filter((r) => r.kind === "quest").map((r) => r.id)).toEqual([783]);
+  });
+
+  test("drops mid-tick character switch between /status and /lua", async () => {
+    const dir = makeTmp();
+    const now = 1_796_000_460_000;
+    const writer = new SessionWriter({ dir, now: () => now });
+    const port: SamplePort = {
+      status: async () => ({
+        in_world: true,
+        player: { name: "CharA", level: 60 },
+        world: { map: 0, x: 1, y: 2, z: 3, facing: 0, zone_id: 12, area_id: 9 },
+      }),
+      lua: async () => ({ ok: true, values: [{ guid: "0x200", name: "CharB", level: 1 }] }),
+      events: async () => ({ events: [], next: 1 }),
+    };
+    const sampler = new SessionSampler({ port, writer, now: () => now });
+    expect(await sampler.tick()).toBe(false);
+    expect(writer.session.character).toBeNull();
+    writer.close(now + 100);
   });
 
   test("freshCharacter mode credits quests completed even before first tick", async () => {
@@ -291,7 +351,7 @@ describe("SessionSampler", () => {
         player: { name: "Aldric", race: "Human", class: "PALADIN", level: 1, health: 52, health_max: 52 },
         world: { map: 0, x: -8949, y: -132, z: 83, facing: 0, zone_id: 12, area_id: 9 },
       }),
-      lua: async () => ({ ok: true, values: [{ guid: "0x99", completed: [783] }] }),
+      lua: async () => ({ ok: true, values: [{ guid: "0x99", name: "Aldric", completed: [783] }] }),
       events: async () => ({ events: [], next: 1 }),
     };
     const sampler = new SessionSampler({ port, writer, now: () => now, freshCharacter: true });
@@ -301,6 +361,150 @@ describe("SessionSampler", () => {
     const evFiles = readdirSync(join(dir, "events")).sort();
     const eventsRows = evFiles.flatMap((f) => readZstLines(join(dir, "events", f)));
     expect(eventsRows.filter((r) => r.kind === "quest").map((r) => r.id)).toEqual([783]);
+  });
+});
+
+describe("SessionWriter security, identity, resume, and result fidelity", () => {
+  test("refuses character switch once bound to a character GUID (never mixes A and B)", () => {
+    const dir = makeTmp();
+    let now = 1_796_000_600_000;
+    const writer = new SessionWriter({ dir, now: () => now });
+    writer.observeSample({
+      ts: now,
+      character: { guid: "0x000000000000000A", name: "HighLevel", race: "Human", class: "WARRIOR" },
+      pos: { map: 0, x: 0, y: 0, z: 0, o: 0 },
+      state: { level: 60 },
+    });
+    now += 1_000;
+    expect(() =>
+      writer.observeSample({
+        ts: now,
+        character: { guid: "0x000000000000000B", name: "LowLevel", race: "Human", class: "PALADIN" },
+        pos: { map: 0, x: 1, y: 1, z: 1, o: 0 },
+        state: { level: 1 },
+      }),
+    ).toThrow("character switch refused");
+    writer.close(now + 500);
+
+    const session = JSON.parse(readFileSync(join(dir, "session.json"), "utf8")) as SessionFile;
+    expect(session.character?.guid).toBe("0x000000000000000A");
+    expect(session.character?.name).toBe("HighLevel");
+    const evFiles = readdirSync(join(dir, "events")).sort();
+    const eventsRows = evFiles.flatMap((f) => readZstLines(join(dir, "events", f)));
+    expect(eventsRows.some((r) => r.kind === "level" && r.from === 60 && r.to === 1)).toBe(false);
+  });
+
+  test("scrubs foreign player names and guids in args, results, and rollover key.open while preserving own identity", () => {
+    const dir = makeTmp();
+    const win0 = Math.floor(1_796_000_700_000 / SEGMENT_MS) * SEGMENT_MS;
+    let now = win0 + 10_000;
+    const writer = new SessionWriter({ dir, now: () => now });
+    writer.observeSample({
+      ts: now,
+      character: { guid: "0x0000000000000042", name: "Aldric", race: "Human", class: "PALADIN" },
+      state: { level: 1 },
+    });
+    writer.notePlayers([{ guid: "0x0000000000000077", name: "Stranger" }]);
+
+    // Call spans 5-min boundary so key.open also restates args.
+    now = win0 + SEGMENT_MS - 500;
+    const cid = writer.callStart("read_events", { note: "saw Stranger (guid 0x0000000000000077)", targetGuid: "0x0000000000000077", selfGuid: "0x0000000000000042", selfName: "Aldric" });
+
+    now = win0 + SEGMENT_MS + 1_000;
+    const chatJson = JSON.stringify({
+      events: [
+        { event: "CHAT_MSG_SAY", args: ["hi Aldric", "Stranger"], sender: "Stranger", senderGuid: "0x0000000000000077" },
+        { event: "CHAT_MSG_SAY", args: ["hi back", "Aldric"], senderGuid: "0x0000000000000042" },
+        { event: "CHAT_MSG_WHISPER", args: ["secret", "OtherGuy"], senderGuid: "99" },
+      ],
+    });
+    writer.callEnd(cid, chatJson, false, 1500);
+    writer.close(now + 100);
+
+    const callFiles = readdirSync(join(dir, "calls")).sort();
+    expect(callFiles.length).toBe(2);
+    const allCallRows = callFiles.flatMap((f) => readZstLines(join(dir, "calls", f)));
+    const serialized = JSON.stringify(allCallRows);
+    expect(serialized).not.toContain("Stranger");
+    expect(serialized).not.toContain("OtherGuy");
+    expect(serialized).not.toContain("0x0000000000000077");
+    expect(serialized).not.toContain('"senderGuid":"99"');
+    // Own identity must be preserved!
+    expect(serialized).toContain("Aldric");
+    expect(serialized).toContain("0x0000000000000042");
+  });
+
+  test("redacts JSON-escaped secrets (quotes, backslashes, newlines) and short secrets before serialization", () => {
+    const dir = makeTmp();
+    let now = 1_796_000_800_000;
+    const quoted = 'quoted"token';
+    const slashed = "back\\slash\nline";
+    const shortSec = "xyz";
+    const writer = new SessionWriter({ dir, secrets: [quoted, slashed, shortSec], now: () => now });
+    const cid = writer.callStart("run_snippet", { a: quoted, b: slashed, c: shortSec });
+    now += 100;
+    // Also test a pre-JSON-encoded secret embedded in result.text!
+    writer.callEnd(cid, JSON.stringify({ a: quoted, b: slashed, c: shortSec }), false, 100);
+    writer.close(now + 100);
+
+    const callFiles = readdirSync(join(dir, "calls")).sort();
+    const rows = callFiles.flatMap((f) => readZstLines(join(dir, "calls", f)));
+    const callRow = rows.find((r) => r.kind === "call") as { args: { a: string; b: string; c: string } };
+    const resRow = rows.find((r) => r.kind === "result") as { text: string };
+    expect(callRow.args.a).toBe("[REDACTED]");
+    expect(callRow.args.b).toBe("[REDACTED]");
+    expect(callRow.args.c).toBe("[REDACTED]");
+    expect(resRow.text).not.toContain(quoted);
+    expect(resRow.text).not.toContain('quoted\\"token');
+    expect(resRow.text).not.toContain(slashed);
+    expect(resRow.text).not.toContain("back\\\\slash\\nline");
+    expect(resRow.text).not.toContain(shortSec);
+  });
+
+  test("preserves compatible session metadata on resume and refuses incompatible id reuse", () => {
+    const dir = makeTmp();
+    let now = 1_796_000_900_000;
+    const w1 = new SessionWriter({ dir, token: "tok-alpha", world: "WrathBench", now: () => now });
+    w1.observeSample({
+      ts: now,
+      character: { guid: "0x42", name: "Aldric", race: "Human", class: "PALADIN" },
+      state: { level: 1 },
+    });
+    w1.close(now + 5_000);
+
+    // Different token/id on same directory must be refused!
+    expect(() => new SessionWriter({ dir, token: "tok-different", now: () => now + 10_000 })).toThrow("cannot reuse session directory");
+
+    // Compatible resume with same token preserves original `started`, `id`, and `character`, updates `opened`.
+    now += 20_000;
+    const w2 = new SessionWriter({ dir, token: "tok-alpha", world: "WrathBench", now: () => now });
+    expect(w2.session.started).toBe(1_796_000_900_000);
+    expect(w2.session.opened).toBe(1_796_000_920_000);
+    expect(w2.session.character?.guid).toBe("0x42");
+    expect(w2.session.ended).toBeNull();
+    // Resumed writer still enforces bound character GUID!
+    expect(() =>
+      w2.observeSample({ ts: now + 1_000, character: { guid: "0x99", name: "Other" }, state: { level: 1 } }),
+    ).toThrow("character switch refused");
+    const manifest = w2.close(now + 2_000);
+    expect(manifest.segments.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("preserves full result.text above 65,536 chars without silent truncation", () => {
+    const dir = makeTmp();
+    let now = 1_796_001_000_000;
+    const writer = new SessionWriter({ dir, now: () => now });
+    const big = "A".repeat(70_000);
+    const cid = writer.callStart("run_snippet", { code: "return big" });
+    now += 50;
+    writer.callEnd(cid, big, false, 50);
+    writer.close(now + 50);
+
+    const callFiles = readdirSync(join(dir, "calls")).sort();
+    const rows = callFiles.flatMap((f) => readZstLines(join(dir, "calls", f)));
+    const resRow = rows.find((r) => r.kind === "result") as { text: string };
+    expect(resRow.text.length).toBe(70_000);
+    expect(resRow.text).toBe(big);
   });
 });
 

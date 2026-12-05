@@ -229,13 +229,54 @@ export function clampCallArgs(args: unknown): unknown {
   return walk(args);
 }
 
-/** Strip every registered non-empty secret from a serialized line before writing to disk. */
+/** Build literal + JSON-escaped variants of every non-empty registered secret. */
+function secretVariants(secrets: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const s of secrets) {
+    if (!s || s.length === 0) continue;
+    for (const v of [s, JSON.stringify(s).slice(1, -1)]) {
+      if (v.length > 0 && !seen.has(v)) {
+        seen.add(v);
+        out.push(v);
+      }
+    }
+  }
+  // Longer secrets first so a shorter prefix never leaves a fragment behind.
+  return out.sort((a, b) => b.length - a.length);
+}
+
+/** Strip every registered non-empty secret (plain or JSON-escaped) from a string. */
 export function scrubSecrets(text: string, secrets: readonly string[]): string {
+  const variants = secretVariants(secrets);
+  if (variants.length === 0) return text;
   let out = text;
-  for (const secret of secrets) {
-    if (secret.length >= 4) out = out.split(secret).join("[REDACTED]");
+  for (const variant of variants) {
+    out = out.split(variant).join("[REDACTED]");
   }
   return out;
+}
+
+/** Recursively strip registered secrets from every string value and object key before serialization. */
+export function scrubSecretsValue<T>(value: T, secrets: readonly string[]): T {
+  const variants = secretVariants(secrets);
+  if (variants.length === 0) return value;
+  const scrub = (s: string): string => {
+    let out = s;
+    for (const v of variants) out = out.split(v).join("[REDACTED]");
+    return out;
+  };
+  const walk = (v: unknown): unknown => {
+    if (typeof v === "string") return scrub(v);
+    if (v === null || typeof v !== "object") return v;
+    if (Array.isArray(v)) return v.map(walk);
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      out[scrub(k)] = walk(val);
+    }
+    return out;
+  };
+  return walk(value) as T;
 }
 
 /** Rewrite a JSON file atomically via a sibling temporary file + rename. */

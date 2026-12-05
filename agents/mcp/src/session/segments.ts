@@ -4,7 +4,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type ManifestSegment, scrubSecrets, SEGMENT_MS, type StreamName } from "./format.ts";
+import { type ManifestSegment, scrubSecretsValue, SEGMENT_MS, type StreamName } from "./format.ts";
 
 export interface SegmentWriterOptions {
   dir: string;
@@ -137,7 +137,8 @@ export class SegmentWriter {
 
   #appendLine(row: Record<string, unknown>): void {
     if (this.#stem === null) throw new Error(`${this.stream}: no active segment`);
-    const line = scrubSecrets(JSON.stringify(row), this.#secrets);
+    const scrubbed = scrubSecretsValue(row, this.#secrets);
+    const line = JSON.stringify(scrubbed);
     appendFileSync(join(this.streamDir, this.#stem), `${line}\n`, { mode: 0o600 });
   }
 }
