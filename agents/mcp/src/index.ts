@@ -106,7 +106,10 @@ if (import.meta.main) {
   const shutdown = async () => {
     if (exiting) return;
     exiting = true;
-    await sessionSampler?.stop();
+    // Cancel in-flight control-port requests immediately so a stalled sampler tick cannot block
+    // `session.close()` past the host's shutdown deadline.
+    client.cancelAll();
+    await sessionSampler?.stop(1_500);
     session?.close();
     process.exit(0);
   };

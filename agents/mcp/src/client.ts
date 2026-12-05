@@ -49,12 +49,20 @@ export class AgentClient {
   readonly contract: Contract | undefined;
   readonly #token: string;
   readonly #guard: ContractGuard | undefined;
+  readonly #shutdown = new AbortController();
 
   constructor(baseUrl: string, token: string, contract?: Contract) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.#token = token;
     this.contract = contract;
     this.#guard = contract ? new ContractGuard(contract, { status: () => this.#json("GET", "/status") }) : undefined;
+  }
+
+  /** Abort every in-flight and future control-port request (called during MCP shutdown). */
+  cancelAll(): void {
+    if (!this.#shutdown.signal.aborted) {
+      this.#shutdown.abort(new Error("MCP server shutting down"));
+    }
   }
 
   /** `GET /status`: client state and, in world, the player. */
@@ -177,7 +185,7 @@ export class AgentClient {
           ...(body === undefined ? {} : { "Content-Type": "text/plain; charset=utf-8" }),
         },
         body,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), this.#shutdown.signal]),
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

@@ -33,9 +33,11 @@ interface PendingRequest {
   reject: (err: Error) => void;
 }
 
-interface JsonRpcResponse {
-  jsonrpc?: string;
-  id?: number | string | null;
+interface JsonRpcMessage {
+  jsonrpc?: unknown;
+  id?: unknown;
+  method?: unknown;
+  params?: unknown;
   result?: unknown;
   error?: { code?: number; message?: string; data?: unknown };
 }
@@ -242,6 +244,22 @@ export class McpStdioClient {
     });
   }
 
+  private rejectAllPending(err: Error): void {
+    for (const [id, req] of this.pending) {
+      this.pending.delete(id);
+      req.reject(err);
+    }
+  }
+
+  private writeJsonRpc(msg: Record<string, unknown>): void {
+    if (this.closed) return;
+    try {
+      this.proc.stdin.write(`${JSON.stringify(msg)}\n`);
+    } catch {
+      // Stdin closed during shutdown.
+    }
+  }
+
   private async readStdout(): Promise<void> {
     const reader = this.proc.stdout.getReader();
     const decoder = new TextDecoder();
@@ -261,26 +279,55 @@ export class McpStdioClient {
       }
       const tail = (buffer + decoder.decode()).trim();
       if (tail) this.handleLine(tail);
-    } catch {
-      // Stream closed during shutdown.
+    } catch (err) {
+      if (!this.closed) {
+        this.rejectAllPending(
+          err instanceof Error ? err : new Error(`MCP stdout reader failed: ${String(err)}`),
+        );
+      }
     } finally {
       reader.releaseLock();
     }
   }
 
   private handleLine(line: string): void {
-    let msg: JsonRpcResponse;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(line) as JsonRpcResponse;
+      parsed = JSON.parse(line);
     } catch {
       return;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const msg = parsed as JsonRpcMessage;
+
+    // Server-initiated request or notification (has `method`): never consume a pending client request.
+    if (typeof msg.method === "string") {
+      if (msg.id !== undefined && msg.id !== null) {
+        if (msg.method === "ping") {
+          this.writeJsonRpc({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else {
+          this.writeJsonRpc({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32601, message: `Method not supported by client: ${msg.method}` },
+          });
+        }
+      }
+      return;
+    }
+
+    // Client response envelope: must carry numeric id and either `result` or `error`.
     if (typeof msg.id !== "number") return;
+    const hasResult = Object.prototype.hasOwnProperty.call(msg, "result");
+    const hasError = Object.prototype.hasOwnProperty.call(msg, "error") && msg.error != null;
+    if (!hasResult && !hasError) return;
+
     const req = this.pending.get(msg.id);
     if (!req) return;
     this.pending.delete(msg.id);
-    if (msg.error) {
-      req.reject(new Error(msg.error.message || `MCP error ${msg.error.code ?? "unknown"}`));
+    if (hasError) {
+      const errObj = typeof msg.error === "object" ? msg.error : undefined;
+      req.reject(new Error(errObj?.message || `MCP error ${errObj?.code ?? "unknown"}`));
     } else {
       req.resolve(msg.result);
     }

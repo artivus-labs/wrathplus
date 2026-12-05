@@ -1,12 +1,11 @@
 // OpenAI / ChatGPT Codex Responses API wire helpers: URL normalization, request body building,
-// SSE stream parsing, and byte-budget context trimming that preserves function_call pairs.
+// incremental CRLF-safe SSE stream parsing, and coherent byte-budget context trimming.
 
 import type { McpToolDef } from "./mcp-client.ts";
 
 export const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 export const DEFAULT_REQUEST_BODY_BUDGET_BYTES = 350_000;
 const KEEP_RECENT_IMAGES = 2;
-const KEEP_RECENT_TOOL_OUTPUTS = 24;
 const OLD_TOOL_OUTPUT_MAX_CHARS = 1_200;
 
 export type InputContentPart =
@@ -82,50 +81,139 @@ export function repairToolPairs(items: ResponseInputItem[]): ResponseInputItem[]
   return paired.filter((item, idx) => {
     if (item.type !== "reasoning") return true;
     const next = paired[idx + 1];
-    return Boolean(next && (next.type === "function_call" || (next.type === "message" && next.role === "assistant")));
+    return Boolean(
+      next && (next.type === "function_call" || (next.type === "message" && next.role === "assistant")),
+    );
   });
 }
 
-function stripOldImages(items: ResponseInputItem[]): ResponseInputItem[] {
-  let seenImages = 0;
-  const result = items.slice();
-  for (let i = result.length - 1; i >= 0; i--) {
-    const item = result[i]!;
-    if (item.type !== "message" || item.role !== "user") continue;
-    const hasImage = item.content.some((p) => p.type === "input_image");
-    if (!hasImage) continue;
-    seenImages++;
-    if (seenImages <= KEEP_RECENT_IMAGES) continue;
-    const replaced: InputContentPart[] = item.content.map((p) =>
-      p.type === "input_image" ? { type: "input_text", text: "[earlier screenshot omitted]" } : p,
-    );
-    result[i] = { ...item, content: replaced };
-  }
-  return result;
+function isImageUserMessage(item: ResponseInputItem): boolean {
+  return item.type === "message" && item.role === "user" && item.content.some((p) => p.type === "input_image");
 }
 
-function compactOldToolOutputs(items: ResponseInputItem[]): ResponseInputItem[] {
-  let seenOutputs = 0;
-  const result = items.slice();
-  for (let i = result.length - 1; i >= 0; i--) {
-    const item = result[i]!;
-    if (item.type !== "function_call_output") continue;
-    seenOutputs++;
-    if (seenOutputs <= KEEP_RECENT_TOOL_OUTPUTS) continue;
-    if (item.output.length <= OLD_TOOL_OUTPUT_MAX_CHARS) continue;
-    result[i] = {
-      ...item,
-      output: `${item.output.slice(0, OLD_TOOL_OUTPUT_MAX_CHARS)}\n...[truncated ${item.output.length - OLD_TOOL_OUTPUT_MAX_CHARS} chars]`,
-    };
+function replaceMessageImages(item: ResponseInputItem, notice: string): ResponseInputItem {
+  if (item.type !== "message" || item.role !== "user") return item;
+  if (!item.content.some((p) => p.type === "input_image")) return item;
+  return {
+    ...item,
+    content: item.content.map((p) =>
+      p.type === "input_image" ? { type: "input_text", text: notice } : p,
+    ),
+  };
+}
+
+/** Group items after `input[0]` into coherent conversational exchanges so trimming never tears a
+ *  tool call away from its output or attached screenshot. */
+function groupIntoExchanges(tail: ResponseInputItem[]): ResponseInputItem[][] {
+  const exchanges: ResponseInputItem[][] = [];
+  let i = 0;
+  while (i < tail.length) {
+    const start = tail[i]!;
+    if (start.type === "message" && start.role === "user") {
+      exchanges.push([start]);
+      i++;
+      continue;
+    }
+    const group: ResponseInputItem[] = [];
+    while (i < tail.length && tail[i]!.type === "reasoning") {
+      group.push(tail[i++]!);
+    }
+    while (i < tail.length) {
+      const cur = tail[i]!;
+      if (cur.type === "message" && cur.role === "assistant") {
+        group.push(cur);
+        i++;
+      } else {
+        break;
+      }
+    }
+    const callIds = new Set<string>();
+    while (i < tail.length && tail[i]!.type === "function_call") {
+      const fc = tail[i++]!;
+      if (fc.type === "function_call") callIds.add(fc.call_id);
+      group.push(fc);
+    }
+    while (i < tail.length && tail[i]!.type === "function_call_output") {
+      group.push(tail[i++]!);
+    }
+    if (callIds.size > 0 && i < tail.length && isImageUserMessage(tail[i]!)) {
+      group.push(tail[i++]!);
+    }
+    if (group.length === 0) {
+      group.push(tail[i++]!);
+    }
+    exchanges.push(group);
   }
-  return result;
+  return exchanges;
+}
+
+function stripImagesBeyond(exchanges: ResponseInputItem[][], keepCount: number, notice: string): ResponseInputItem[][] {
+  let seen = 0;
+  const out = exchanges.map((ex) => ex.slice());
+  for (let ei = out.length - 1; ei >= 0; ei--) {
+    const ex = out[ei]!;
+    for (let ii = ex.length - 1; ii >= 0; ii--) {
+      if (!isImageUserMessage(ex[ii]!)) continue;
+      seen++;
+      if (seen <= keepCount) continue;
+      ex[ii] = replaceMessageImages(ex[ii]!, notice);
+    }
+  }
+  return out;
+}
+
+function compactToolOutputsInExchanges(
+  exchanges: ResponseInputItem[][],
+  includeLatest: boolean,
+  maxChars: number,
+): ResponseInputItem[][] {
+  const limit = includeLatest ? exchanges.length : Math.max(0, exchanges.length - 1);
+  return exchanges.map((ex, idx) => {
+    if (idx >= limit) return ex;
+    return ex.map((item) => {
+      if (item.type !== "function_call_output" || item.output.length <= maxChars) return item;
+      return {
+        ...item,
+        output: `${item.output.slice(0, maxChars)}\n...[truncated ${item.output.length - maxChars} chars]`,
+      };
+    });
+  });
+}
+
+function truncateTextPartsInExchanges(exchanges: ResponseInputItem[][], maxChars: number): ResponseInputItem[][] {
+  return exchanges.map((ex) =>
+    ex.map((item) => {
+      if (item.type === "function_call_output" && item.output.length > maxChars) {
+        return {
+          ...item,
+          output: `${item.output.slice(0, maxChars)}\n...[truncated ${item.output.length - maxChars} chars]`,
+        };
+      }
+      if (item.type === "message") {
+        return {
+          ...item,
+          content: item.content.map((p) => {
+            if ((p.type === "input_text" || p.type === "output_text") && p.text.length > maxChars) {
+              return {
+                ...p,
+                text: `${p.text.slice(0, maxChars)}\n...[truncated ${p.text.length - maxChars} chars]`,
+              };
+            }
+            return p;
+          }),
+        };
+      }
+      return item;
+    }),
+  );
 }
 
 function encodedBytes(obj: unknown): number {
   return Buffer.byteLength(JSON.stringify(obj), "utf8");
 }
 
-/** Build the Codex Responses request body, trimming old history to stay within `budgetBytes`. */
+/** Build the Codex Responses request body, trimming coherent exchanges and oversized payloads
+ *  to stay strictly within `budgetBytes` (or throwing if even mandatory content exceeds budget). */
 export function buildCodexRequestBody(params: {
   model: string;
   instructions: string;
@@ -153,37 +241,55 @@ export function buildCodexRequestBody(params: {
     ...(params.effort ? { reasoning: { effort: params.effort, summary: "auto" } } : {}),
   });
 
-  // Always drop stale screenshots first beyond the latest two.
-  let current = stripOldImages(params.input);
-  let body = makeBody(current);
+  const head = params.input.length > 0 ? [params.input[0]!] : [];
+  let exchanges = groupIntoExchanges(params.input.slice(1));
+
+  const assemble = (exs: ResponseInputItem[][]): Record<string, unknown> =>
+    makeBody(repairToolPairs([...head, ...exs.flat()]));
+
+  // 1. Always strip screenshots beyond the latest two.
+  exchanges = stripImagesBeyond(exchanges, KEEP_RECENT_IMAGES, "[earlier screenshot omitted]");
+  let body = assemble(exchanges);
   if (encodedBytes(body) <= budget) return body;
 
-  current = compactOldToolOutputs(current);
-  body = makeBody(current);
+  // 2. Compact oversized tool outputs in older exchanges (keep latest exchange untouched).
+  exchanges = compactToolOutputsInExchanges(exchanges, false, OLD_TOOL_OUTPUT_MAX_CHARS);
+  body = assemble(exchanges);
   if (encodedBytes(body) <= budget) return body;
 
-  // Drop oldest items after the initial user task message (index 0) while preserving tool pairs.
-  const head = current.length > 0 ? [current[0]!] : [];
-  let tail = current.slice(1);
-  while (tail.length > 2 && encodedBytes(makeBody(repairToolPairs([...head, ...tail]))) > budget) {
-    // Drop a chunk from the front of tail (at least 1 item, or 20% of tail for fast convergence).
-    const drop = Math.max(1, Math.min(tail.length - 2, Math.floor(tail.length * 0.2)));
-    tail = tail.slice(drop);
-    // Avoid leading orphaned reasoning items.
-    while (tail.length > 2 && tail[0]?.type === "reasoning") tail = tail.slice(1);
+  // 3. Drop oldest complete exchanges while preserving head + latest exchange intact.
+  while (exchanges.length > 1 && encodedBytes(body) > budget) {
+    exchanges = exchanges.slice(1);
+    body = assemble(exchanges);
   }
-  let finalInput = repairToolPairs([...head, ...tail]);
-  if (encodedBytes(makeBody(finalInput)) > budget) {
-    finalInput = finalInput.map((item) =>
-      item.type === "function_call_output" && item.output.length > OLD_TOOL_OUTPUT_MAX_CHARS
-        ? {
-            ...item,
-            output: `${item.output.slice(0, OLD_TOOL_OUTPUT_MAX_CHARS)}\n...[truncated ${item.output.length - OLD_TOOL_OUTPUT_MAX_CHARS} chars]`,
-          }
-        : item,
-    );
+  if (encodedBytes(body) <= budget) return body;
+
+  // 4. Latest exchange itself exceeds budget: omit oversized screenshot images with an explanation
+  //    before touching the latest tool call/output pair.
+  exchanges = stripImagesBeyond(
+    exchanges,
+    0,
+    "[screenshot omitted: image exceeded request body byte budget; retry take_screenshot with a smaller scale]",
+  );
+  body = assemble(exchanges);
+  if (encodedBytes(body) <= budget) return body;
+
+  // 5. Progressively shrink oversized tool outputs / text in the remaining exchange while keeping pairs.
+  for (const cap of [OLD_TOOL_OUTPUT_MAX_CHARS, 400, 120]) {
+    exchanges = truncateTextPartsInExchanges(exchanges, cap);
+    body = assemble(exchanges);
+    if (encodedBytes(body) <= budget) return body;
   }
-  return makeBody(finalInput);
+
+  // 6. Drop reasoning blobs from the remaining exchange if still over budget.
+  exchanges = exchanges.map((ex) => ex.filter((item) => item.type !== "reasoning"));
+  body = assemble(exchanges);
+  if (encodedBytes(body) <= budget) return body;
+
+  const actual = encodedBytes(body);
+  throw new Error(
+    `Codex request body budget (${budget} bytes) cannot be satisfied by mandatory prompt/tools/latest exchange (${actual} bytes)`,
+  );
 }
 
 function asInt(v: unknown): number {
@@ -220,7 +326,15 @@ function fallbackOutputText(output: unknown): string {
   return parts.join("");
 }
 
-/** Consume an SSE response stream from the Codex Responses API into a single structured turn. */
+interface TrackedCall {
+  callId: string;
+  name: string;
+  arguments: string;
+  finalized: boolean;
+}
+
+/** Consume an SSE response stream from the Codex Responses API into a single structured turn.
+ *  Fails closed if EOF arrives before a terminal `response.completed` or `response.incomplete` event. */
 export async function readCodexSseTurn(
   response: Response,
   hooks?: { onFirstEvent?: () => void },
@@ -230,19 +344,20 @@ export async function readCodexSseTurn(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let currentDataLines: string[] = [];
   let sawEvent = false;
   let sawCompleted = false;
-  let text = "";
   let incomplete = false;
+  let text = "";
   let usage = { input: 0, output: 0, cacheRead: 0 };
 
-  // Track function calls by item_id / call_id in insertion order.
-  const callsByKey = new Map<string, ParsedFunctionCall>();
+  // Track function calls by call_id in insertion order with explicit finalization state.
+  const callsByKey = new Map<string, TrackedCall>();
   const itemToKey = new Map<string, string>();
   const reasoningItems: Extract<ResponseInputItem, { type: "reasoning" }>[] = [];
   const seenReasoning = new Set<string>();
 
-  const rememberCall = (item: Record<string, unknown>) => {
+  const rememberCall = (item: Record<string, unknown>, finalize: boolean) => {
     const itemId = typeof item.id === "string" ? item.id : undefined;
     const callId =
       (typeof item.call_id === "string" && item.call_id) ||
@@ -251,13 +366,16 @@ export async function readCodexSseTurn(
     const key = callId;
     if (itemId) itemToKey.set(itemId, key);
     const existing = callsByKey.get(key);
+    const name = (typeof item.name === "string" && item.name) || existing?.name || "";
+    const args =
+      typeof item.arguments === "string" && item.arguments.length > 0
+        ? item.arguments
+        : (existing?.arguments ?? "");
     callsByKey.set(key, {
       callId,
-      name: (typeof item.name === "string" && item.name) || existing?.name || "unknown_tool",
-      arguments:
-        typeof item.arguments === "string" && item.arguments.length > 0
-          ? item.arguments
-          : (existing?.arguments ?? ""),
+      name,
+      arguments: args,
+      finalized: Boolean(existing?.finalized || (finalize && name.length > 0)),
     });
   };
 
@@ -281,7 +399,7 @@ export async function readCodexSseTurn(
     let event: Record<string, unknown>;
     try {
       const parsed = JSON.parse(payload) as unknown;
-      if (!parsed || typeof parsed !== "object") return;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
       event = parsed as Record<string, unknown>;
     } catch {
       return;
@@ -300,7 +418,7 @@ export async function readCodexSseTurn(
 
     if (type === "response.output_item.added") {
       const item = event.item as Record<string, unknown> | undefined;
-      if (item?.type === "function_call") rememberCall(item);
+      if (item?.type === "function_call") rememberCall(item, false);
       return;
     }
 
@@ -309,7 +427,7 @@ export async function readCodexSseTurn(
       const itemId = typeof event.item_id === "string" ? event.item_id : "";
       const key = itemToKey.get(itemId) ?? (typeof event.call_id === "string" ? event.call_id : itemId);
       if (key && delta) {
-        const existing = callsByKey.get(key) ?? { callId: key, name: "unknown_tool", arguments: "" };
+        const existing = callsByKey.get(key) ?? { callId: key, name: "", arguments: "", finalized: false };
         existing.arguments += delta;
         callsByKey.set(key, existing);
       }
@@ -320,9 +438,10 @@ export async function readCodexSseTurn(
       const itemId = typeof event.item_id === "string" ? event.item_id : "";
       const key = itemToKey.get(itemId) ?? (typeof event.call_id === "string" ? event.call_id : itemId);
       if (key) {
-        const existing = callsByKey.get(key) ?? { callId: key, name: "unknown_tool", arguments: "" };
+        const existing = callsByKey.get(key) ?? { callId: key, name: "", arguments: "", finalized: false };
         if (typeof event.name === "string" && event.name) existing.name = event.name;
         if (typeof event.arguments === "string") existing.arguments = event.arguments;
+        if (existing.name) existing.finalized = true;
         callsByKey.set(key, existing);
       }
       return;
@@ -330,13 +449,12 @@ export async function readCodexSseTurn(
 
     if (type === "response.output_item.done") {
       const item = event.item as Record<string, unknown> | undefined;
-      if (item?.type === "function_call") rememberCall(item);
+      if (item?.type === "function_call") rememberCall(item, true);
       else if (item?.type === "reasoning") rememberReasoning(item);
       return;
     }
 
     if (type === "response.completed") {
-      sawCompleted = true;
       const resp = event.response as Record<string, unknown> | undefined;
       if (!resp) return;
       const u = resp.usage as Record<string, unknown> | undefined;
@@ -355,17 +473,22 @@ export async function readCodexSseTurn(
         const fallback = fallbackOutputText(resp.output);
         if (fallback) text = fallback;
       }
+      if (resp.status === "incomplete") {
+        incomplete = true;
+        return;
+      }
+      if (resp.status === "failed") throw new Error(extractErrorMessage(event));
+      if (resp.status === "cancelled") throw new Error("Codex response cancelled");
+
+      sawCompleted = true;
       if (Array.isArray(resp.output)) {
         for (const item of resp.output) {
           if (!item || typeof item !== "object") continue;
           const rec = item as Record<string, unknown>;
-          if (rec.type === "function_call") rememberCall(rec);
+          if (rec.type === "function_call") rememberCall(rec, true);
           else if (rec.type === "reasoning") rememberReasoning(rec);
         }
       }
-      if (resp.status === "incomplete") incomplete = true;
-      else if (resp.status === "failed") throw new Error(extractErrorMessage(event));
-      else if (resp.status === "cancelled") throw new Error("Codex response cancelled");
       return;
     }
 
@@ -379,44 +502,100 @@ export async function readCodexSseTurn(
     }
   };
 
-  const drainFrame = (frame: string) => {
-    const dataLines: string[] = [];
-    for (const line of frame.split("\n")) {
-      const trimmed = line.trimStart();
-      if (trimmed.startsWith("data:")) {
-        dataLines.push(trimmed.slice(5).trim());
+  const handleLine = (line: string) => {
+    if (line === "") {
+      if (currentDataLines.length > 0) {
+        const payload = currentDataLines.join("\n").trim();
+        currentDataLines = [];
+        if (payload) processEvent(payload);
+      }
+      return;
+    }
+    if (line.startsWith("data:")) {
+      const value = line.slice(5);
+      currentDataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+    }
+  };
+
+  const drainLines = (eof: boolean) => {
+    let pos = 0;
+    while (pos < buffer.length) {
+      let nl = -1;
+      for (let i = pos; i < buffer.length; i++) {
+        const ch = buffer.charCodeAt(i);
+        if (ch === 10 || ch === 13) {
+          nl = i;
+          break;
+        }
+      }
+      if (nl === -1) break;
+      const ch = buffer.charCodeAt(nl);
+      if (ch === 13) {
+        if (nl + 1 >= buffer.length) {
+          // Lone trailing CR before EOF: wait for next chunk in case LF follows.
+          if (!eof) break;
+          handleLine(buffer.slice(pos, nl));
+          pos = nl + 1;
+          continue;
+        }
+        handleLine(buffer.slice(pos, nl));
+        pos = buffer.charCodeAt(nl + 1) === 10 ? nl + 2 : nl + 1;
+      } else {
+        handleLine(buffer.slice(pos, nl));
+        pos = nl + 1;
       }
     }
-    if (dataLines.length > 0) processEvent(dataLines.join("\n"));
+    buffer = buffer.slice(pos);
+    if (eof) {
+      if (buffer.length > 0) {
+        handleLine(buffer);
+        buffer = "";
+      }
+      if (currentDataLines.length > 0) {
+        const payload = currentDataLines.join("\n").trim();
+        currentDataLines = [];
+        if (payload) processEvent(payload);
+      }
+    }
   };
 
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-      let sep: number;
-      while ((sep = buffer.indexOf("\n\n")) !== -1) {
-        const frame = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        if (frame.trim()) drainFrame(frame);
-      }
+      buffer += decoder.decode(value, { stream: true });
+      drainLines(false);
     }
-    const tail = (buffer + decoder.decode()).replace(/\r\n/g, "\n").trim();
-    if (tail) drainFrame(tail);
+    buffer += decoder.decode();
+    drainLines(true);
   } finally {
     reader.releaseLock();
   }
 
-  const trimmedText = text.trim();
-  const calls = [...callsByKey.values()];
-  if (!sawCompleted && !incomplete && !trimmedText && calls.length === 0) {
-    throw new Error("Codex Responses API stream closed without a completed response");
+  // Fail closed on unexpected EOF before a terminal completion/incomplete event.
+  if (!sawCompleted && !incomplete) {
+    throw new Error("Codex Responses API stream closed before terminal response completion");
+  }
+
+  // On incomplete/truncated responses, never surface partial tool calls for execution.
+  const finalizedCalls: ParsedFunctionCall[] = incomplete
+    ? []
+    : [...callsByKey.values()]
+        .filter((c) => c.finalized && c.name.length > 0)
+        .map(({ callId, name, arguments: args }) => ({ callId, name, arguments: args }));
+
+  if (sawCompleted && !incomplete) {
+    const unfinalized = [...callsByKey.values()].filter((c) => !c.finalized);
+    if (unfinalized.length > 0) {
+      throw new Error(
+        `Codex response completed with ${unfinalized.length} unfinalized tool call(s)`,
+      );
+    }
   }
 
   return {
-    text: trimmedText,
-    functionCalls: calls,
+    text: text.trim(),
+    functionCalls: finalizedCalls,
     reasoningItems,
     usage,
     incomplete,

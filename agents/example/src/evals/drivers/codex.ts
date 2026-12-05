@@ -313,6 +313,32 @@ export function createCodexDriver(opts: CodexDriverOptions = {}): EvalDriver {
           }
 
           // Append assistant response items to conversation state.
+          // On incomplete/truncated turns, never execute partial tool calls; nudge cleanly instead.
+          if (turn.incomplete) {
+            ctx.log("[codex] response was truncated (incomplete); requesting continuation without executing partial actions");
+            if (turn.text) {
+              input.push({
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text: turn.text }],
+              });
+            }
+            emit();
+            await abortableSleep(opts.nudgeDelayMs ?? 2_000, ctx.signal);
+            if (ctx.signal.aborted) break;
+            input.push({
+              type: "message",
+              role: "user",
+              content: [
+                {
+                  type: "input_text",
+                  text: "Your previous response was truncated (incomplete) before finishing; no tool calls from it were executed. Continue cleanly with a concise next step.",
+                },
+              ],
+            });
+            continue;
+          }
+
           for (const reasoning of turn.reasoningItems) input.push(reasoning);
           if (turn.text) {
             input.push({

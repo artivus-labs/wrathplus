@@ -2,20 +2,34 @@
 // `mcp-client.ts`, `codex.ts`, and `runEval({ driver: "codex" })`).
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { scoreSessionDir } from "../../console/server/evals.ts";
 import { loadCodexCredentials } from "../src/evals/drivers/codex-auth.ts";
 import {
   buildCodexRequestBody,
+  DEFAULT_REQUEST_BODY_BUDGET_BYTES,
   normalizeResponsesUrl,
   readCodexSseTurn,
   repairToolPairs,
   type ResponseInputItem,
 } from "../src/evals/drivers/codex-wire.ts";
 import { createCodexDriver, DEFAULT_CODEX_MODEL } from "../src/evals/drivers/codex.ts";
-import { EVAL_MCP_TOOL_NAMES } from "../src/evals/drivers/shared.ts";
+import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
+import { EVAL_MCP_TOOL_NAMES, EVAL_MCP_TOOL_SET } from "../src/evals/drivers/shared.ts";
 import { EVAL_DRIVERS, runEval } from "../src/evals/runner.ts";
 
 const tempDirs: string[] = [];
@@ -181,6 +195,74 @@ describe("codex-auth", () => {
     expect(thrown).not.toContain(secretRefresh);
     expect(thrown).not.toContain(secretUpstreamBody);
   });
+
+  test("recovers abandoned dead-PID and ownerless locks without stealing a live 15s refresher", async () => {
+    const dir = makeTempDir("codex-auth-lock-");
+    const authPath = join(dir, "auth.json");
+    const lockDir = `${authPath}.wrathplus-refresh-lock`;
+    const nowSec = 1_700_000_000;
+    const oldToken = makeJwt({ exp: nowSec + 10 });
+    const newToken = makeJwt({ exp: nowSec + 7200 });
+    writeFileSync(
+      authPath,
+      JSON.stringify({ tokens: { access_token: oldToken, refresh_token: "ref_lock" } }),
+      { mode: 0o600 },
+    );
+
+    // 1. Dead PID lock is reclaimed cleanly.
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(
+      join(lockDir, "owner.json"),
+      JSON.stringify({ pid: 999_999, host: hostname(), token: "dead", createdAtMs: Date.now() }),
+    );
+    const recovered = await loadCodexCredentials({
+      authPath,
+      now: () => nowSec,
+      isPidAlive: () => false,
+      fetch: (async () =>
+        Response.json({ access_token: newToken, refresh_token: "ref_lock_2" })) as unknown as typeof fetch,
+    });
+    expect(recovered.accessToken).toBe(newToken);
+    expect(existsSync(lockDir)).toBe(false);
+
+    // 2. Ownerless crashed lock older than ownerGraceMs is reclaimed cleanly.
+    const nextToken = makeJwt({ exp: nowSec + 10_800 });
+    mkdirSync(lockDir, { mode: 0o700 });
+    const past = new Date(Date.now() - 5_000);
+    utimesSync(lockDir, past, past);
+    const recoveredOwnerless = await loadCodexCredentials({
+      authPath,
+      now: () => nowSec,
+      forceRefresh: true,
+      ownerGraceMs: 100,
+      fetch: (async () =>
+        Response.json({ access_token: nextToken, refresh_token: "ref_lock_3" })) as unknown as typeof fetch,
+    });
+    expect(recoveredOwnerless.accessToken).toBe(nextToken);
+
+    // 3. Live owner mid-refresh (even 15s old) is NEVER stolen.
+    mkdirSync(lockDir, { mode: 0o700 });
+    const liveRecord = { pid: process.pid, host: hostname(), token: "live_owner", createdAtMs: Date.now() - 15_000 };
+    writeFileSync(join(lockDir, "owner.json"), JSON.stringify(liveRecord));
+    let fetchCalled = false;
+    await expect(
+      loadCodexCredentials({
+        authPath,
+        now: () => nowSec,
+        forceRefresh: true,
+        lockTimeoutMs: 120,
+        staleLockMs: 60_000,
+        isPidAlive: () => true,
+        fetch: (async () => {
+          fetchCalled = true;
+          return Response.json({ access_token: "should_not_happen" });
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow("lock timed out");
+    expect(fetchCalled).toBe(false);
+    // Live owner's lock directory and owner.json are untouched.
+    expect(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8"))).toEqual(liveRecord);
+  });
 });
 
 describe("codex-wire", () => {
@@ -274,6 +356,117 @@ describe("codex-wire", () => {
     expect(turn.reasoningItems).toEqual([{ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "enc_blob" }]);
     expect(turn.usage).toEqual({ input: 500, output: 120, cacheRead: 1000 });
     expect(turn.incomplete).toBe(false);
+  });
+
+  test("parses CRLF SSE streams even when chunks split directly between CR and LF", async () => {
+    const raw =
+      `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "hello" })}\r\n\r\n` +
+      `data: ${JSON.stringify({
+        type: "response.completed",
+        response: { status: "completed", usage: { input_tokens: 42, output_tokens: 1 }, output: [] },
+      })}\r\n\r\n`;
+    // Split immediately after every single '\r' so every CRLF straddles a chunk boundary.
+    const pieces: string[] = [];
+    let start = 0;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === "\r") {
+        pieces.push(raw.slice(start, i + 1));
+        start = i + 1;
+      }
+    }
+    if (start < raw.length) pieces.push(raw.slice(start));
+
+    const enc = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const p of pieces) controller.enqueue(enc.encode(p));
+        controller.close();
+      },
+    });
+    const res = new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    const turn = await readCodexSseTurn(res);
+    expect(turn.text).toBe("hello");
+    expect(turn.usage).toEqual({ input: 42, output: 1, cacheRead: 0 });
+  });
+
+  test("fails closed on EOF after output_item.added or argument deltas, and drops calls on response.incomplete", async () => {
+    // 1. Truncated immediately after output_item.added with empty args.
+    const eofAfterAdded = makeSseResponse([
+      {
+        type: "response.output_item.added",
+        item: { id: "fc_1", type: "function_call", call_id: "c_shot", name: "take_screenshot", arguments: "" },
+      },
+    ]);
+    await expect(readCodexSseTurn(eofAfterAdded)).rejects.toThrow("before terminal response completion");
+
+    // 2. Truncated after complete-looking argument delta without response.completed.
+    const eofAfterDelta = makeSseResponse([
+      {
+        type: "response.output_item.added",
+        item: { id: "fc_2", type: "function_call", call_id: "c_lua", name: "run_snippet", arguments: "" },
+      },
+      { type: "response.function_call_arguments.delta", item_id: "fc_2", delta: "{\"code\":\"return 1\"}" },
+    ]);
+    await expect(readCodexSseTurn(eofAfterDelta)).rejects.toThrow("before terminal response completion");
+
+    // 3. response.incomplete drops partial/observed calls so the driver never executes them.
+    const incompleteRes = makeSseResponse([
+      {
+        type: "response.output_item.added",
+        item: { id: "fc_3", type: "function_call", call_id: "c_inc", name: "take_screenshot", arguments: "" },
+      },
+      { type: "response.incomplete", response: { status: "incomplete" } },
+    ]);
+    const incTurn = await readCodexSseTurn(incompleteRes);
+    expect(incTurn.incomplete).toBe(true);
+    expect(incTurn.functionCalls).toEqual([]);
+  });
+
+  test("preserves latest tool exchange when omitting a 400KB screenshot to meet budget, and rejects unsatisfiable budgets", () => {
+    const input: ResponseInputItem[] = [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "Initial task" }] },
+      { type: "function_call", call_id: "c_big_shot", name: "take_screenshot", arguments: "{\"scale\":1}" },
+      { type: "function_call_output", call_id: "c_big_shot", output: "Captured 1 image(s) from take_screenshot." },
+      {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_text", text: "Screenshot captured by tool call:" },
+          { type: "input_image", detail: "auto", image_url: `data:image/png;base64,${"A".repeat(400_000)}` },
+        ],
+      },
+    ];
+
+    const body = buildCodexRequestBody({
+      model: DEFAULT_CODEX_MODEL,
+      instructions: "System instructions",
+      input,
+      tools: [{ name: "take_screenshot", description: "Take screenshot", inputSchema: { type: "object", properties: {} } }],
+      runId: "run-big-shot",
+      budgetBytes: DEFAULT_REQUEST_BODY_BUDGET_BYTES,
+    });
+
+    expect(Buffer.byteLength(JSON.stringify(body), "utf8")).toBeLessThanOrEqual(DEFAULT_REQUEST_BODY_BUDGET_BYTES);
+    const outInput = body.input as ResponseInputItem[];
+    // Latest tool call and its output survive intact!
+    expect(outInput.some((i) => i.type === "function_call" && i.call_id === "c_big_shot")).toBe(true);
+    expect(outInput.some((i) => i.type === "function_call_output" && i.call_id === "c_big_shot")).toBe(true);
+    // The 400KB image was replaced with an explicit omission notice.
+    const serialized = JSON.stringify(outInput);
+    expect(serialized).toContain("screenshot omitted");
+    expect(serialized).not.toContain("input_image");
+
+    // Unsatisfiable budget fails explicitly instead of silently exceeding budgetBytes.
+    expect(() =>
+      buildCodexRequestBody({
+        model: DEFAULT_CODEX_MODEL,
+        instructions: "System instructions",
+        input: [input[0]!],
+        tools: [{ name: "take_screenshot", description: "Take screenshot", inputSchema: { type: "object", properties: {} } }],
+        runId: "run-tiny",
+        budgetBytes: 100,
+      }),
+    ).toThrow("cannot be satisfied");
   });
 });
 
@@ -630,5 +823,242 @@ describe("codex driver E2E over real WrathPlus MCP", () => {
       codexServer.stop(true);
       client.stop();
     }
+  });
+
+  test("does not execute tool calls on response.incomplete and requests continuation", async () => {
+    const home = makeTempDir("codex-inc-home-");
+    const authDir = makeTempDir("codex-inc-auth-");
+    const authPath = join(authDir, "auth.json");
+    writeFileSync(
+      authPath,
+      JSON.stringify({ tokens: { access_token: makeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 }) } }),
+      { mode: 0o600 },
+    );
+
+    const clientToken = "eval-inc-token";
+    const client = startMockClient(clientToken);
+    const seenInputs: ResponseInputItem[][] = [];
+    let hits = 0;
+
+    const codexServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const body = (await req.json()) as { input: ResponseInputItem[] };
+        seenInputs.push(body.input);
+        hits++;
+        if (hits === 1) {
+          return makeSseResponse([
+            {
+              type: "response.output_item.added",
+              item: { id: "fc_1", type: "function_call", call_id: "c_inc_1", name: "take_screenshot", arguments: "" },
+            },
+            { type: "response.incomplete", response: { status: "incomplete" } },
+          ]);
+        }
+        return makeSseResponse([
+          { type: "response.output_text.delta", delta: "Retrying concisely." },
+          {
+            type: "response.completed",
+            response: { status: "completed", usage: { input_tokens: 50, output: 10 }, output: [] },
+          },
+        ]);
+      },
+    });
+
+    try {
+      const driver = createCodexDriver({
+        baseUrl: `http://127.0.0.1:${codexServer.port}`,
+        auth: { authPath },
+        nudgeDelayMs: 20,
+      });
+
+      const { run } = await runEval({
+        home,
+        driver: "codex",
+        model: DEFAULT_CODEX_MODEL,
+        url: client.url,
+        token: clientToken,
+        pollMs: 100,
+        maxTurns: 2,
+        drivers: { codex: driver },
+        log: () => {},
+      });
+
+      expect(run.turns).toBe(2);
+      expect(run.toolCalls).toBe(0);
+      expect(seenInputs.length).toBe(2);
+      const last = seenInputs[1]![seenInputs[1]!.length - 1]!;
+      expect(last.type === "message" && last.content[0]?.type === "input_text" && last.content[0].text).toContain(
+        "truncated (incomplete)",
+      );
+    } finally {
+      codexServer.stop(true);
+      client.stop();
+    }
+  });
+
+  test("finalizes wrath-session/1 (manifest.json + zstd segments) promptly even when sampler request stalls 12s", async () => {
+    const dir = makeTempDir("mcp-delayed-sampler-");
+    const sessionDir = join(dir, "session");
+    const mcpStateDir = join(dir, "mcp-state");
+    const tokenPath = join(dir, "token");
+    const token = "delayed-sampler-test-token";
+    writeFileSync(tokenPath, token, { mode: 0o600 });
+
+    let luaCount = 0;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const stalledClient = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            ui_ready: true,
+            cinematic: false,
+            player: { name: "Slowtest", race: "Human", class: "PALADIN", level: 1, dead: false, combat: false },
+            world: { map: 0, x: -8949.95, y: -132.49, z: 83.53, facing: 0, zone_id: 12, area_id: 9 },
+          });
+        }
+        if (url.pathname === "/events") {
+          return Response.json({ events: [], next: 1 });
+        }
+        if (url.pathname === "/lua") {
+          luaCount++;
+          if (luaCount >= 2) {
+            // Delay the second sampler tick by 12s (longer than close()'s 5s+2s escalation).
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 12_000);
+              timers.push(t);
+              req.signal.addEventListener("abort", () => {
+                clearTimeout(t);
+                resolve();
+              }, { once: true });
+            });
+          }
+          return Response.json({
+            ok: true,
+            values: [
+              {
+                guid: "0x0000000000000002",
+                name: "Slowtest",
+                race: "Human",
+                class: "PALADIN",
+                hp: 100,
+                hpMax: 100,
+                pw: 80,
+                pwMax: 80,
+                pwType: 0,
+                level: 1,
+                xp: 0,
+                xpMax: 400,
+                money: 0,
+                dead: false,
+                ghost: false,
+                combat: false,
+                mounted: false,
+                taxi: false,
+                resting: false,
+                quests: [],
+                completed: [],
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const mcpEntry = join(import.meta.dir, "..", "..", "mcp", "src", "index.ts");
+    try {
+      const mcp = await McpStdioClient.connect({
+        mcpEntry,
+        env: {
+          WRATHPLUS_AGENT_URL: `http://127.0.0.1:${stalledClient.port}`,
+          WRATHPLUS_AGENT_TOKEN_FILE: tokenPath,
+          WRATHPLUS_SCORECARD_SECONDS: "0",
+          WRATHPLUS_MCP_STATE_DIR: mcpStateDir,
+          WRATHPLUS_SESSION_DIR: sessionDir,
+          WRATHPLUS_SESSION_INTERVAL_MS: "250",
+          WRATHPLUS_SESSION_FRESH: "1",
+        },
+        allowedTools: EVAL_MCP_TOOL_SET,
+      });
+
+      await mcp.callTool("client_status", {});
+      // Wait for the second sampler tick to enter the 12s stall.
+      const waitDeadline = Date.now() + 3_000;
+      while (luaCount < 2 && Date.now() < waitDeadline) {
+        await Bun.sleep(30);
+      }
+      expect(luaCount).toBeGreaterThanOrEqual(2);
+
+      const closeStarted = Date.now();
+      await mcp.close();
+      const closeElapsedMs = Date.now() - closeStarted;
+
+      // Must abort the stalled sampler and finalize cleanly well under 3s (not SIGKILL at ~7s).
+      expect(closeElapsedMs).toBeLessThan(3_000);
+      expect(existsSync(join(sessionDir, "session.json"))).toBe(true);
+      expect(existsSync(join(sessionDir, "manifest.json"))).toBe(true);
+      const callZsts = readdirSync(join(sessionDir, "calls")).filter((f) => f.endsWith(".jsonl.zst"));
+      expect(callZsts.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      stalledClient.stop(true);
+    }
+  });
+
+  test("McpStdioClient handles JSON null and server-initiated ping with colliding numeric id", async () => {
+    const dir = makeTempDir("mcp-jsonrpc-");
+    const fakeServer = join(dir, "fake-mcp.ts");
+    const logPath = join(dir, "server-rx.jsonl");
+    writeFileSync(
+      fakeServer,
+      `import { appendFileSync } from "node:fs";
+const logPath = ${JSON.stringify(logPath)};
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    appendFileSync(logPath, line + "\\n");
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fake", version: "1" } } }) + "\\n");
+    } else if (msg.method === "tools/list") {
+      // Send a JSON null line + a server-initiated ping using the EXACT same numeric id as tools/list!
+      process.stdout.write("null\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "ping" }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "client_status", description: "ok", inputSchema: { type: "object", properties: {} } }] } }) + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const mcp = await McpStdioClient.connect({
+      mcpEntry: fakeServer,
+      env: {},
+      allowedTools: EVAL_MCP_TOOL_SET,
+    });
+    try {
+      const tools = await mcp.listTools();
+      expect(tools.map((t) => t.name)).toEqual(["client_status"]);
+    } finally {
+      await mcp.close();
+    }
+    const rx = readFileSync(logPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rx.some((m) => m.id === 2 && m.result && typeof m.result === "object")).toBe(true);
   });
 });
