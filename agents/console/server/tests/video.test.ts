@@ -70,7 +70,11 @@ test("clips are named by time, listed newest first, and nothing outside the fold
   // A fresh `.part` may be someone recording; an old one is a recorder that died.
   expect(sweepPartials(home)).toBe(0);
   utimesSync(join(dir, "20261204T000000Z.mp4.part"), new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
-  expect(sweepPartials(home)).toBe(1);
+  const evalRecDir = join(home, "evals", "northshire-goldshire-claude-opus-2026-12-05-090921-90d86e", "recordings");
+  mkdirSync(evalRecDir, { recursive: true });
+  writeFileSync(join(evalRecDir, "20261205T000000Z.mp4.part"), "x");
+  utimesSync(join(evalRecDir, "20261205T000000Z.mp4.part"), new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
+  expect(sweepPartials(home)).toBe(2);
   expect(maxSeconds({})).toBe(600);
   expect(maxSeconds({ WRATHPLUS_RECORD_MAX_SECONDS: "45" })).toBe(45);
   expect(maxSeconds({ WRATHPLUS_RECORD_MAX_SECONDS: "nope" })).toBe(600);
