@@ -68,4 +68,9 @@ export const api = {
   evalFrame: (id: string, scale: number) => `/api/evals/${at(id)}/frame?scale=${scale}`,
   evalStream: (id: string, scale: number) => `/api/evals/${at(id)}/stream?scale=${scale}&fps=30&quality=75`,
   evalNearby: (id: string, yards: number) => get<NearbyAnswer>(`/api/evals/${at(id)}/nearby?yards=${yards}`),
+  evalRecordings: (id: string) => get<Recordings>(`/api/evals/${at(id)}/recordings`),
+  evalClip: (id: string, name: string, download = false) => `/api/evals/${at(id)}/recordings/${at(name)}${download ? "?download=1" : ""}`,
+  evalRecord: (id: string, seconds?: number) => send<{ recording: string; seconds: number }>("POST", `/api/evals/${at(id)}/record`, seconds ? { seconds } : {}),
+  evalStopRecording: (id: string) => send<{ clip: string | null; error: string | null }>("POST", `/api/evals/${at(id)}/record/stop`, {}),
+  evalDeleteClip: (id: string, name: string) => send<unknown>("DELETE", `/api/evals/${at(id)}/recordings/${at(name)}`, {}),
 };

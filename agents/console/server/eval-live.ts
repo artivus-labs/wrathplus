@@ -64,6 +64,11 @@ export function normalizeLoopbackOrigin(raw: string): string | null {
   }
 }
 
+/** Folder for MP4 clips recorded from a live eval run (`<home>/evals/<runId>/recordings`). */
+export function evalRecordingsDir(home: string, runId: string): string {
+  return join(evalRunDir(home, runId), "recordings");
+}
+
 /** Save a server-private pointer to the eval's control client (normalized origin + tokenFile path, never raw token). */
 export function writeEvalClientLink(home: string, runId: string, link: EvalClientLink): void {
   const origin = normalizeLoopbackOrigin(link.url);
