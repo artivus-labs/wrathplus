@@ -532,6 +532,15 @@ fieldset:disabled .choice { cursor: default; opacity: 0.6; }
 .eval-quests li.goal { border-color: rgb(217 178 106 / 0.4); }
 .eval-quests li.done .q-mark { color: var(--ok); font-weight: 700; }
 .q-mark { width: 16px; text-align: center; }
+.eval-ov { margin-top: var(--s4); }
+.eval-act-tabs { display: flex; gap: 4px; }
+.eval-act-tabs button { padding: 3px 9px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--bg-2); color: var(--dim); font-size: var(--fs-xs); cursor: pointer; }
+.eval-act-tabs button.on { color: var(--fg); border-color: var(--accent); background: rgb(125 207 255 / 0.12); }
+.eval-act-list { max-height: 360px; overflow-y: auto; padding-right: 4px; }
+.eval-act-detail { margin-top: 2px !important; font-size: var(--fs-xs); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.eval-act-detail.bad { color: var(--err); }
+.eval-meters { display: grid; gap: 8px; }
+.eval-vital-row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); font-size: var(--fs-sm); }
 @media (max-width: 960px) {
   .eval-grid { grid-template-columns: 1fr; }
 }

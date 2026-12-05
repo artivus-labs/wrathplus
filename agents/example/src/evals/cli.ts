@@ -93,6 +93,7 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
 
     let url = values.url?.trim();
     let token: string | undefined;
+    let tokenFilePath: string | null = null;
     let agentId: string | null = null;
 
     if (values.agent) {
@@ -103,7 +104,8 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       token = tokenFor(home, target);
       agentId = target.account;
     } else if (url && values["token-file"]) {
-      token = readFileSync(resolve(values["token-file"]), "utf8").trim();
+      tokenFilePath = resolve(values["token-file"]);
+      token = readFileSync(tokenFilePath, "utf8").trim();
     } else {
       throw new Error("pass either --agent <name> or both --url <url> and --token-file <path>");
     }
@@ -122,6 +124,7 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       effort,
       url,
       token,
+      tokenFile: tokenFilePath,
       agentId,
       contract: values["no-contract"] ? null : "wrathbench",
       autoplay: Boolean(values["allow-autoplay"]),

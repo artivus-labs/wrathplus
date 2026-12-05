@@ -12,14 +12,15 @@ import { createConnection } from "node:net";
 import { extname, join, normalize, sep } from "node:path";
 import { type LogSource, logSourceOf } from "../../console/server/log-source.ts";
 import { listEvalRuns, readEvalRun } from "../../console/server/evals.ts";
+import { readEvalActivity, readEvalClientLink, readEvalLastPose } from "../../console/server/eval-live.ts";
 import { type Attached, effectiveSettings, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig } from "./agent-config.ts";
 import { mutate } from "./console-api.ts";
 import { HarnessLogs, type HarnessView } from "../../console/server/harness.ts";
 import { type ExportCommand, MapCache, type Runner } from "../../console/server/maps.ts";
 import { NearbyReader, yardsOf } from "../../console/server/nearby.ts";
 import { Recorder, type Source } from "../../console/server/recordings.ts";
-import { videoRoute } from "../../console/server/video.ts";
-import { agentDir, loadAgents, type ManagedAgent, mapExportCommand, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
+import { proxyStream, videoRoute } from "../../console/server/video.ts";
+import { agentDir, canonicalClientUrl, loadAgents, type ManagedAgent, mapExportCommand, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
 
 /** An agent the console shows: a launcher agent, or an attached client (its id as `account`), and
  *  where its harness logs are (`logs` in its agent.json or its attached entry; log-source.ts). */
@@ -252,6 +253,73 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
       return null;
     }
   };
+  const lastEvalStatus = new Map<string, Status>();
+  const evalSourceOf = (runId: string): Source | null => {
+    const view = readEvalRun(home, runId);
+    if (!view || view.run.status !== "running") return null;
+    const link = readEvalClientLink(home, runId);
+    if (link) {
+      // Recorded canonical client origin is authoritative: never redirect to a different client
+      // if a mutable attached/managed registry id is retargeted after the eval started.
+      const pinnedCanonical = canonicalClientUrl(link.url);
+      if (link.tokenFile && existsSync(link.tokenFile)) {
+        try {
+          const token = readFileSync(link.tokenFile, "utf8").trim();
+          if (token) return { url: link.url, token };
+        } catch {
+          // Fall through to canonical-matched registry target.
+        }
+      }
+      const registryId = link.agentId ?? view.run.agentId;
+      if (registryId) {
+        const byId = targets(home).find((t) => t.account === registryId);
+        if (byId && canonicalClientUrl(urlOf(byId)) === pinnedCanonical) {
+          try {
+            return { url: link.url, token: tokenFor(home, byId) };
+          } catch {
+            return null;
+          }
+        }
+      }
+      const matched = targets(home).find((t) => canonicalClientUrl(urlOf(t)) === pinnedCanonical);
+      if (matched) {
+        try {
+          return { url: link.url, token: tokenFor(home, matched) };
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+    return view.run.agentId ? sourceOf(view.run.agentId) : null;
+  };
+  async function probeSource(source: Source): Promise<Probe> {
+    try {
+      const response = await fetch(`${source.url}/status`, {
+        headers: { Authorization: `Bearer ${source.token}` },
+        signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+      });
+      return response.ok ? { ok: true, status: (await response.json()) as Status } : { ok: false, why: "error" };
+    } catch (error) {
+      return { ok: false, why: error instanceof Error && error.name === "TimeoutError" ? "timeout" : "refused" };
+    }
+  }
+  async function proxyFrame(source: Source, scale: string | null): Promise<Response> {
+    const s = Math.min(1, Math.max(0.1, Number(scale) || 0.5));
+    try {
+      const response = await fetch(`${source.url}/screenshot?format=jpeg&quality=85&scale=${s}`, {
+        headers: { Authorization: `Bearer ${source.token}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) return new Response(null, { status: 502 });
+      const headers = new Headers({ "Content-Type": "image/jpeg", "Cache-Control": "no-store" });
+      const meta = response.headers.get("X-Agent-Frame");
+      if (meta) headers.set("X-Agent-Frame", meta);
+      return new Response(response.body, { headers });
+    } catch {
+      return new Response(null, { status: 502 });
+    }
+  }
 
   async function check(agent: Target): Promise<Probe> {
     let token: string;
@@ -270,17 +338,8 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
   }
 
   async function frame(agent: Target, scale: string | null): Promise<Response> {
-    const s = Math.min(1, Math.max(0.1, Number(scale) || 0.5));
     try {
-      const response = await fetch(`${urlOf(agent)}/screenshot?format=jpeg&quality=85&scale=${s}`, {
-        headers: { Authorization: `Bearer ${tokenFor(home, agent)}` },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) return new Response(null, { status: 502 });
-      const headers = new Headers({ "Content-Type": "image/jpeg", "Cache-Control": "no-store" });
-      const meta = response.headers.get("X-Agent-Frame");
-      if (meta) headers.set("X-Agent-Frame", meta);
-      return new Response(response.body, { headers });
+      return await proxyFrame({ url: urlOf(agent), token: tokenFor(home, agent) }, scale);
     } catch {
       return new Response(null, { status: 502 });
     }
@@ -325,12 +384,63 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
       if (path === "/api/evals") {
         return Response.json(listEvalRuns(home), { headers: { "Cache-Control": "no-store" } });
       }
-      const evalMatch = path.match(/^\/api\/evals\/([^/]+)$/);
+      const evalMatch = path.match(/^\/api\/evals\/([^/]+)(?:\/(live|stream|frame|nearby))?$/);
       if (evalMatch) {
-        const found = readEvalRun(home, decodeURIComponent(evalMatch[1]!));
-        return found
-          ? Response.json(found, { headers: { "Cache-Control": "no-store" } })
-          : Response.json({ error: "no such eval run" }, { status: 404 });
+        const runId = decodeURIComponent(evalMatch[1]!);
+        const sub = evalMatch[2];
+        const found = readEvalRun(home, runId);
+        if (!found) return Response.json({ error: "no such eval run" }, { status: 404 });
+        if (!sub) return Response.json(found, { headers: { "Cache-Control": "no-store" } });
+        const source = evalSourceOf(runId);
+        if (sub === "stream") {
+          if (!source) return Response.json({ error: "eval client not live" }, { status: 404 });
+          const pinnedCanonical = canonicalClientUrl(source.url);
+          return proxyStream(source, url, request.signal, () => {
+            const current = evalSourceOf(runId);
+            return current !== null && canonicalClientUrl(current.url) === pinnedCanonical;
+          });
+        }
+        if (sub === "frame") {
+          return source ? proxyFrame(source, url.searchParams.get("scale")) : new Response(null, { status: 404 });
+        }
+        if (sub === "nearby") {
+          if (!source) return Response.json({ state: "offline", units: [] }, { headers: { "Cache-Control": "no-store" } });
+          const read = await nearby.read(
+            `eval:${runId}`,
+            (p) => fetch(`${source.url}${p}`, { headers: { Authorization: `Bearer ${source.token}` }, signal: AbortSignal.timeout(5_000) }),
+            yardsOf(url.searchParams.get("yards")),
+          );
+          return Response.json(read, { headers: { "Cache-Control": "no-store" } });
+        }
+        // GET /api/evals/:id/live
+        const limit = Number(url.searchParams.get("limit") ?? 80);
+        const activity = readEvalActivity(home, runId, Number.isFinite(limit) ? limit : 80);
+        if (source) {
+          const read = await probeSource(source);
+          if (read.ok) lastEvalStatus.set(runId, read.status);
+          const status = read.ok ? read.status : (lastEvalStatus.get(runId) ?? null);
+          return Response.json(
+            { live: read.ok, badge: badgeOf(read), status, activity },
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+        const pose = readEvalLastPose(home, runId);
+        const fallbackStatus = pose
+          ? {
+              state: "Recorded",
+              in_world: true,
+              player: {
+                name: found.run.character?.name ?? found.run.model,
+                class: found.run.character?.class ?? undefined,
+                level: found.score?.metrics.level ?? 1,
+              },
+              world: pose,
+            }
+          : null;
+        return Response.json(
+          { live: false, badge: "offline" as Badge, status: fallbackStatus, activity },
+          { headers: { "Cache-Control": "no-store" } },
+        );
       }
       if (path === "/api/agents") {
         const runs = loadRuns(home);

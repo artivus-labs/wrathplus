@@ -13,6 +13,13 @@ import {
   writeEvalRun,
   writeEvalScore,
 } from "../evals.ts";
+import {
+  appendEvalActivity,
+  readEvalActivity,
+  readEvalClientLink,
+  readEvalLastPose,
+  writeEvalClientLink,
+} from "../eval-live.ts";
 
 const temps: string[] = [];
 function makeTmp(): string {
@@ -284,5 +291,80 @@ describe("wrath-session/1 scorer and eval store", () => {
     expect(list.map((v) => v.run.id)).toEqual(["eval-new", "eval-old"]);
     expect(readEvalRun(home, "eval-old")?.score?.coreQuestsDone).toBe(1);
     expect(readEvalRun(home, "../escape")).toBeNull();
+  });
+
+  test("reads merged eval activity (narration, calls, events), last trace pose, and loopback-only client links", () => {
+    const home = makeTmp();
+    const runId = "eval-live-test";
+    const t0 = 1_796_000_000_000;
+    const stem = String(Math.floor(t0 / 300_000) * 300_000).padStart(13, "0");
+
+    // Loopback origin-only validation: reject non-loopback, userinfo, query, fragment, or path; normalize trailing slash.
+    for (const bad of [
+      "https://example.com:17985",
+      "http://user:secret@127.0.0.1:17985",
+      "http://127.0.0.1:17985/?token=leak",
+      "http://127.0.0.1:17985/#frag",
+      "http://127.0.0.1:17985/prefix",
+    ]) {
+      writeEvalClientLink(home, runId, { url: bad, tokenFile: "/tmp/tok" });
+      expect(readEvalClientLink(home, runId)).toBeNull();
+    }
+    writeEvalClientLink(home, runId, { url: "http://127.0.0.1:17985/", tokenFile: "/tmp/tok", agentId: null });
+    expect(readEvalClientLink(home, runId)).toEqual({ url: "http://127.0.0.1:17985", tokenFile: "/tmp/tok", agentId: null });
+
+    appendEvalActivity(home, runId, { ts: t0 + 1000, kind: "planner", text: "Heading to Deputy Willem." });
+
+    const sessionDir = join(home, "evals", runId, "session");
+    mkdirSync(join(sessionDir, "calls"), { recursive: true });
+    mkdirSync(join(sessionDir, "events"), { recursive: true });
+    mkdirSync(join(sessionDir, "trace"), { recursive: true });
+
+    writeFileSync(
+      join(sessionDir, "calls", `${stem}.jsonl`),
+      [
+        { ts: t0 + 2000, kind: "call", id: 10, origin: { type: "tool" }, tool: "run_snippet", args: { code: "AgentMoveTo(-8920, -135)" } },
+        { ts: t0 + 2025, kind: "result", id: 10, text: "ok (25ms)\n=> true", error: false, durationMs: 25 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+    );
+    writeFileSync(
+      join(sessionDir, "events", `${stem}.jsonl`),
+      [
+        { ts: t0 + 3000, kind: "quest", id: 783 },
+        { ts: t0 + 4000, kind: "area", to: 87 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+    );
+    writeFileSync(
+      join(sessionDir, "trace", `${stem}.jsonl`),
+      [
+        { ts: t0 + 1000, kind: "pos", map: 0, x: -8949, y: -132, z: 83, o: 1.5 },
+        { ts: t0 + 4000, kind: "pos", map: 0, x: -9465.5, y: 74.0, z: 56.8, o: 0.7 },
+        { ts: t0 + 4000, kind: "state", data: { zone: 12, area: 87 } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+    );
+
+    const activity = readEvalActivity(home, runId);
+    expect(activity.map((a) => a.kind)).toEqual(["zone", "quest", "tool", "planner"]);
+    expect(activity[0]!.text).toContain("Goldshire");
+    expect(activity[1]!.text).toContain("A Threat Within");
+    expect(activity[2]!.text).toContain("run_snippet: AgentMoveTo(-8920, -135)");
+    expect(activity[2]!.detail).toContain("25ms");
+    expect(activity[3]!.text).toBe("Heading to Deputy Willem.");
+
+    expect(readEvalLastPose(home, runId)).toEqual({
+      map: 0,
+      x: -9465.5,
+      y: 74.0,
+      z: 56.8,
+      facing: 0.7,
+      zone_id: 12,
+      area_id: 87,
+    });
   });
 });
