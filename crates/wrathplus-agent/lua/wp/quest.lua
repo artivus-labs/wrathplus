@@ -181,7 +181,15 @@ function Q.list()
         local text, kind, done = GetQuestLogLeaderBoard(j, i)
         objectives[#objectives + 1] = { text = text, kind = kind, done = done and true or false }
       end
-      out[#out + 1] = { id = id, title = title, level = level, complete = complete == 1, objectives = objectives }
+      local ready = complete == 1
+      -- Build 12340's GetQuestLogTitle uses the strict done test, returning nil for zero-objective
+      -- "Speak with X" / class-intro quests even though the quest tracker and POI mask mark them
+      -- ready to hand in (objective == -1).
+      if not ready and complete ~= -1 and #objectives == 0 and id and Q.where then
+        local w = Q.where(id)
+        ready = w ~= nil and w.hand_in ~= nil
+      end
+      out[#out + 1] = { id = id, title = title, level = level, complete = ready, objectives = objectives }
     end
   end
   return out

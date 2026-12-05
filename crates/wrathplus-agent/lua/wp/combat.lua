@@ -82,8 +82,10 @@ local C = {
   face_within = 0.6, stall = 4,
   -- End a fight as "no_progress" after this many seconds in reach without a scratch on the target,
   -- our actions on it refused and our health falling (false: never); leave that unit to the
-  -- planner for `no_progress_hold` seconds.
-  no_progress = 12, no_progress_hold = 60,
+  -- planner for `no_progress_hold` seconds. `chase_stall`: seconds closing on an out-of-reach
+  -- target without advancing or closing the gap before giving up (blocked terrain, perched mob).
+  -- `loot_stall`: seconds trying to walk to a corpse before leaving it.
+  no_progress = 12, no_progress_hold = 60, chase_stall = 12, loot_stall = 12,
   given_up = {},
   -- Give up running after this long with a mob still on us, and fight it out.
   flee_for = 20,
@@ -103,6 +105,13 @@ local hurt_hp, hurt_at
 -- Since the target's health last dropped (in reach): when, its health, ours, the rotation's failed
 -- casts so far, and the game's refusals since ({ [message] = n }).
 local still
+-- Closing progress while the target is beyond `reach`: where we were, how far it was, and when.
+local chase_at
+
+local function moving()
+  local s = AgentWalk().status
+  return s == "walking" or s == "routing"
+end
 
 local function find(guid)
   for _, u in ipairs(AgentNearby(C.sight)) do
@@ -167,7 +176,7 @@ local function done(outcome, why, attackers)
   local guid = C.active
   local seconds = started and math.floor(GetTime() - started) or 0
   local hp_lost = (hp_at_start or 0) - (UnitHealth("player") or 0)
-  C.active, C.state, aimed, swung, seen_at, faced, still = nil, nil, nil, nil, nil, nil, nil
+  C.active, C.state, aimed, swung, seen_at, faced, still, chase_at = nil, nil, nil, nil, nil, nil, nil, nil
   died_at, opened_at, emptied_at, opens = nil, nil, nil, 0
   C.last = { guid = guid, outcome = outcome, why = why, attackers = attackers }
   -- By guid as well: a fight `defend` starts at once (an attacker still on us) clears C.last, and an
@@ -201,7 +210,7 @@ end
 -- Start the fight with a unit in sight. Defence comes straight here: no pull check.
 local function begin(u)
   C.active, aimed, swung, seen_at, faced = u.guid, nil, nil, GetTime(), nil
-  C.last, C.fleeing, hurt_hp, hurt_at, still = nil, nil, nil, nil, nil
+  C.last, C.fleeing, hurt_hp, hurt_at, still, chase_at = nil, nil, nil, nil, nil, nil
   name_of, started, hp_at_start, target_health = u.name, GetTime(), UnitHealth("player"), u.health_max
   if C.auto_reach then
     local _, class = UnitClass("player")
@@ -322,7 +331,7 @@ local function flee_tick(now)
     local snare = Survive and Survive.snare()
     if snare and Rotation.cast(snare) then f.snare = snare end
   end
-  if AgentWalk().status ~= "walking" and now - (f.leg or 0) >= 1 then run_leg(now) end
+  if not moving() and now - (f.leg or 0) >= 1 then run_leg(now) end
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -339,7 +348,8 @@ local function loot_kill(u, now)
     return
   end
   if u.distance > C.reach then
-    if AgentWalk().status ~= "walking" then AgentMoveTo(u.x, u.y, u.z) end
+    if C.loot_stall and now - died_at >= C.loot_stall then return done("killed") end
+    if not moving() then AgentMoveTo(u.x, u.y, u.z) end
     C.state = "walking to loot " .. (u.name or "the kill")
     return
   end
@@ -459,20 +469,30 @@ local function tick(now)
     end
   end
   if u.distance > C.reach then
-    -- Chase: aim at where it stands, and again whenever it has moved on.
-    if not aimed or far(aimed, u) > C.drift or AgentWalk().status ~= "walking" then
+    -- Chase: aim at where it stands, and again whenever it has moved on (without canceling an
+    -- in-flight realm route request).
+    if not aimed or far(aimed, u) > C.drift or not moving() then
       AgentMoveTo(u.x, u.y, u.z)
       aimed = { x = u.x, y = u.y }
     end
     swung, hurt_hp, still = nil, nil, nil
+    if C.chase_stall then
+      local me = AgentPosition and AgentPosition()
+      if not chase_at or (me and chase_at.x and far(me, chase_at) >= 2) or u.distance <= chase_at.dist - 2 then
+        chase_at = { at = now, x = me and me.x, y = me and me.y, dist = u.distance }
+      elseif now - chase_at.at >= C.chase_stall then
+        return give_up(string.format("could not reach %s (%d yd away, no closing progress for %ds)",
+          u.name or "the target", math.floor(u.distance), math.floor(now - chase_at.at)))
+      end
+    end
     -- An opener on the way in (Charge has a range band; melee spells wait for reach).
     local cast = u.distance <= 30 and rotate(u) or nil
     C.state = string.format("closing on %s (%d yd)%s", u.name or "the target", u.distance, cast and (": " .. cast) or "")
     return
   end
+  chase_at = nil
   -- In reach: stop the chase, a route still coming from the realm included.
-  local chase = AgentWalk().status
-  if chase == "walking" or chase == "routing" then AgentStop() end
+  if moving() then AgentStop() end
   aimed = nil
   if C.ranged then
     -- From range: turn to it (a cast needs facing), without the attack's walk into melee.

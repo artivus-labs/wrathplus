@@ -524,6 +524,11 @@ function G.learn_places(list, opts)
   return n, skipped
 end
 
+-- Inactive game-event spawns (holiday NPCs whose event is off) are unlikely to be in the world.
+local function place_active(p)
+  return not (p.event and p.event_active == false)
+end
+
 -- The nearest remembered place of a kind on this continent, else nil.
 local function place(kind)
   local pos, best, best_d = me(), nil, math.huge
@@ -610,7 +615,7 @@ local function hub_target(zone)
   local reach = (Quests and Quests.reach) or 30
   for _, p in ipairs(hubs()) do
     local d = pos and far(pos, p) or 0
-    if not (pos and p.map and pos.map ~= p.map) and (not pos or d > reach) and d < best_d
+    if place_active(p) and not (pos and p.map and pos.map ~= p.map) and (not pos or d > reach) and d < best_d
       and (zone == nil or p.zone == zone) and zone_suits(p.zone) and not hub_cooling(p) then
       best, best_d = p, d
     end
