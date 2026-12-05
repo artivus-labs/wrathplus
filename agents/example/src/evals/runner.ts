@@ -142,6 +142,7 @@ async function ensureReadyInWorld(
   log: (line: string) => void,
 ): Promise<ClientStatus> {
   const deadline = Date.now() + 90_000;
+  let created = false;
   let entered = false;
 
   while (Date.now() < deadline) {
@@ -170,23 +171,32 @@ async function ensureReadyInWorld(
       if (!charName) {
         throw new Error("client is at CharSelect; pass --character <name> (and --fresh to create if missing)");
       }
-      log(`[eval] staging character ${charName} (${evalDef.start.raceName} ${evalDef.start.className})`);
-      const stageLua = `
+      // Check Character.list() first; Character.create is async, so wait for it to appear before entering.
+      const checkLua = `
 local name = ${JSON.stringify(charName)}
-local exists = false
 for _, c in ipairs(Character.list() or {}) do
-  if c.name == name then exists = true break end
+  if c.name == name then return { found = true } end
 end
-if not exists then
-  if not ${options.fresh ? "true" : "false"} then return { ok = false, why = "character not found and --fresh not set" } end
-  local ok, why = Character.create({ name = name, race = ${evalDef.start.race}, class = ${evalDef.start.class}, sex = "male" })
-  if not ok then return { ok = false, why = why or "create failed" } end
-end
-local ok, why = Character.enter(name)
-return { ok = ok and true or false, why = why }`;
-      const staged = (await clientLua(options.url, options.token, contract, stageLua)) as { ok?: boolean; why?: string } | null;
-      if (!staged?.ok) throw new Error(`character staging failed: ${staged?.why ?? "unknown"}`);
-      entered = true;
+return { found = false }`;
+      const check = (await clientLua(options.url, options.token, contract, checkLua)) as { found?: boolean } | null;
+      if (check?.found) {
+        log(`[eval] entering world as ${charName}`);
+        const enter = (await clientLua(
+          options.url,
+          options.token,
+          contract,
+          `local ok, why = Character.enter(${JSON.stringify(charName)}); return { ok = ok and true or false, why = why }`,
+        )) as { ok?: boolean; why?: string } | null;
+        if (!enter?.ok) throw new Error(`character entry failed: ${enter?.why ?? "unknown"}`);
+        entered = true;
+      } else if (!created) {
+        if (!options.fresh) throw new Error(`character "${charName}" not found at CharSelect and --fresh not set`);
+        log(`[eval] creating fresh character ${charName} (${evalDef.start.raceName} ${evalDef.start.className})`);
+        const createLua = `local ok, why = Character.create({ name = ${JSON.stringify(charName)}, race = ${evalDef.start.race}, class = ${evalDef.start.class}, sex = "male" }); return { ok = ok and true or false, why = why }`;
+        const resCreate = (await clientLua(options.url, options.token, contract, createLua)) as { ok?: boolean; why?: string } | null;
+        if (!resCreate?.ok) throw new Error(`character create failed: ${resCreate?.why ?? "unknown"}`);
+        created = true;
+      }
     }
 
     await Bun.sleep(1_500);
