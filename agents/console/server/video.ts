@@ -164,7 +164,7 @@ export async function proxyStream(
 }
 
 /** A clip, whole or the byte range asked for. */
-function clip(file: string, name: string, request: Request, download: boolean): Response {
+export function serveClip(file: string, name: string, request: Request, download: boolean): Response {
   const whole = Bun.file(file);
   const headers = new Headers({ "Content-Type": "video/mp4", "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
   if (download) headers.set("Content-Disposition", `attachment; filename="${name}"`);
@@ -190,5 +190,5 @@ export async function videoRoute(request: Request, url: URL, home: string, recor
   const name = decodeURIComponent(match[3]);
   const file = clipFile(home, id, name);
   if (!file) return Response.json({ error: "no such clip" }, { status: 404 });
-  return clip(file, name, request, url.searchParams.get("download") === "1");
+  return serveClip(file, name, request, url.searchParams.get("download") === "1");
 }

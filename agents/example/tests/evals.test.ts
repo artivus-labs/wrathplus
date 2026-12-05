@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -1792,6 +1792,149 @@ describe("eval runner and console API", () => {
       expect(run.character?.name).toBe("Freshzone");
     } finally {
       srv.stop(true);
+    }
+  });
+
+  test("eval recording starts while running, auto-stops on eval completion, and serves/deletes clips afterward", async () => {
+    const home = makeTmp();
+    const dist = join(home, "dist");
+    mkdirSync(dist, { recursive: true });
+    writeFileSync(join(dist, "index.html"), "<html><head></head><body></body></html>");
+
+    // Fake ffmpeg that copies stdin frames directly to the output path (last argv).
+    const fakeFfmpeg = join(home, "fake-ffmpeg.sh");
+    writeFileSync(fakeFfmpeg, '#!/bin/sh\nout=""\nfor a in "$@"; do out="$a"; done\ncat > "$out"\n');
+    chmodSync(fakeFfmpeg, 0o755);
+
+    const token = "eval-rec-secret-tok";
+    const tokFile = join(home, "rec-tok");
+    writeFileSync(tokFile, `${token}\n`, { mode: 0o600 });
+
+    const timers: ReturnType<typeof setInterval>[] = [];
+    const client = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
+        const u = new URL(req.url);
+        if (u.pathname === "/stream") {
+          const enc = new TextEncoder();
+          const jpeg = new Uint8Array([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9]);
+          let frame = 0;
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const push = () => {
+                frame++;
+                const hdr = enc.encode(
+                  `--b\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\nX-Agent-Frame: ${JSON.stringify({ frame, time: frame / 10, width: 64, height: 36 })}\r\n\r\n`,
+                );
+                const tail = enc.encode("\r\n");
+                const buf = new Uint8Array(hdr.length + jpeg.length + tail.length);
+                buf.set(hdr, 0);
+                buf.set(jpeg, hdr.length);
+                buf.set(tail, hdr.length + jpeg.length);
+                try {
+                  controller.enqueue(buf);
+                } catch {
+                  // closed
+                }
+              };
+              push();
+              const t = setInterval(push, 40);
+              timers.push(t);
+              req.signal.addEventListener("abort", () => { clearInterval(t); try { controller.close(); } catch {} }, { once: true });
+            },
+          });
+          return new Response(body, { headers: { "Content-Type": "multipart/x-mixed-replace; boundary=b" } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    // Intentionally > 64 chars to ensure long eval run IDs work cleanly without AGENT regex truncation.
+    const runId = "northshire-goldshire-claude-opus-4-6-2026-12-05-090921-90d86e-longrunid";
+    writeEvalRun(home, {
+      id: runId,
+      evalId: NORTHSHIRE_EVAL_ID,
+      lane: "wrathplus",
+      driver: "claude",
+      model: "opus",
+      contract: "wrathbench",
+      autoplay: false,
+      standard: true,
+      status: "running",
+      endReason: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      maxDurationMs: 5_400_000,
+      character: { name: "Opusbase", race: "Human", class: "PALADIN" },
+      agentId: null,
+      turns: 5,
+      toolCalls: 4,
+      costUsd: 0,
+      tokens: null,
+      hasSession: false,
+    });
+    writeEvalClientLink(home, runId, { url: `http://127.0.0.1:${client.port}`, tokenFile: tokFile });
+
+    const prevFfmpeg = process.env.WRATHPLUS_FFMPEG;
+    process.env.WRATHPLUS_FFMPEG = fakeFfmpeg;
+    const dash = serveDashboard(0, { home, dist });
+    try {
+      const base = `http://127.0.0.1:${dash.port}`;
+      const html = await (await fetch(`${base}/`)).text();
+      const consoleTok = /name="console-token" content="([^"]+)"/.exec(html)?.[1] ?? "";
+      expect(consoleTok.length).toBeGreaterThan(10);
+
+      // CSRF protection: missing token/origin is refused.
+      const unauth = await fetch(`${base}/api/evals/${runId}/record`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      expect(unauth.status).toBe(403);
+
+      const authHeaders = { Origin: base, "X-Console-Token": consoleTok, "Content-Type": "application/json" };
+      const started = await fetch(`${base}/api/evals/${runId}/record`, { method: "POST", headers: authHeaders, body: JSON.stringify({ seconds: 30 }) });
+      expect(started.status).toBe(201);
+      const { recording: clipName } = (await started.json()) as { recording: string };
+      expect(clipName).toMatch(/\.mp4$/);
+
+      await Bun.sleep(160);
+      // Complete the eval while recording is active -> keepAlive must auto-stop and finalize the clip.
+      writeEvalRun(home, { ...readEvalRun(home, runId)!.run, status: "passed", endedAt: new Date().toISOString() });
+
+      let clips: Array<{ name: string; bytes: number }> = [];
+      for (let i = 0; i < 30; i++) {
+        const list = (await (await fetch(`${base}/api/evals/${runId}/recordings`)).json()) as {
+          active: unknown;
+          clips: Array<{ name: string; bytes: number }>;
+        };
+        if (!list.active && list.clips.length > 0) {
+          clips = list.clips;
+          break;
+        }
+        await Bun.sleep(50);
+      }
+      expect(clips.length).toBe(1);
+      expect(clips[0]!.name).toBe(clipName);
+      expect(clips[0]!.bytes).toBeGreaterThan(0);
+
+      // Starting a new recording after eval completion is rejected (409).
+      const after = await fetch(`${base}/api/evals/${runId}/record`, { method: "POST", headers: authHeaders, body: "{}" });
+      expect(after.status).toBe(409);
+
+      // Completed eval clip can still be played (with byte ranges), downloaded, and deleted; traversal rejected.
+      const play = await fetch(`${base}/api/evals/${runId}/recordings/${clipName}`, { headers: { Range: "bytes=0-3" } });
+      expect(play.status).toBe(206);
+      expect(play.headers.get("content-type")).toBe("video/mp4");
+      expect((await fetch(`${base}/api/evals/${runId}/recordings/..%2Frun.json`)).status).toBe(404);
+
+      const del = await fetch(`${base}/api/evals/${runId}/recordings/${clipName}`, { method: "DELETE", headers: authHeaders, body: "{}" });
+      expect(del.status).toBe(200);
+      const afterDel = (await (await fetch(`${base}/api/evals/${runId}/recordings`)).json()) as { clips: unknown[] };
+      expect(afterDel.clips).toEqual([]);
+    } finally {
+      if (prevFfmpeg === undefined) delete process.env.WRATHPLUS_FFMPEG;
+      else process.env.WRATHPLUS_FFMPEG = prevFfmpeg;
+      for (const t of timers) clearInterval(t);
+      dash.stop(true);
+      client.stop(true);
     }
   });
 });

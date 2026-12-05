@@ -12,14 +12,14 @@ import { createConnection } from "node:net";
 import { extname, join, normalize, sep } from "node:path";
 import { type LogSource, logSourceOf } from "../../console/server/log-source.ts";
 import { listEvalRuns, readEvalRun } from "../../console/server/evals.ts";
-import { readEvalActivity, readEvalClientLink, readEvalLastPose } from "../../console/server/eval-live.ts";
+import { evalRecordingsDir, readEvalActivity, readEvalClientLink, readEvalLastPose } from "../../console/server/eval-live.ts";
 import { type Attached, effectiveSettings, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig } from "./agent-config.ts";
 import { mutate } from "./console-api.ts";
 import { HarnessLogs, type HarnessView } from "../../console/server/harness.ts";
 import { type ExportCommand, MapCache, type Runner } from "../../console/server/maps.ts";
 import { NearbyReader, yardsOf } from "../../console/server/nearby.ts";
-import { Recorder, type Source } from "../../console/server/recordings.ts";
-import { proxyStream, videoRoute } from "../../console/server/video.ts";
+import { clipFileInDir, listClipsInDir, Recorder, type Source } from "../../console/server/recordings.ts";
+import { proxyStream, serveClip, videoRoute } from "../../console/server/video.ts";
 import { agentDir, canonicalClientUrl, loadAgents, type ManagedAgent, mapExportCommand, runningOf, stateHome, tokenOf, urlOf } from "./manager.ts";
 
 /** An agent the console shows: a launcher agent, or an attached client (its id as `account`), and
@@ -377,20 +377,35 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
           const run = maps.start();
           return run.started ? Response.json(maps.answer(), { status: 202 }) : Response.json({ error: run.error }, { status: 409 });
         };
-        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running, exportMaps, recorder, sourceOf });
+        const done = await mutate(request, path, { home, port: server.port!, consoleToken, manager: options.manager, stillRunning: running, exportMaps, recorder, sourceOf, evalSourceOf });
         return done ?? new Response("Method not allowed", { status: 405 });
       }
       if (path === "/api/harnesses") return Response.json(HARNESSES);
       if (path === "/api/evals") {
         return Response.json(listEvalRuns(home), { headers: { "Cache-Control": "no-store" } });
       }
-      const evalMatch = path.match(/^\/api\/evals\/([^/]+)(?:\/(live|stream|frame|nearby))?$/);
+      const evalMatch = path.match(/^\/api\/evals\/([^/]+)(?:\/(live|stream|frame|nearby|recordings)(?:\/([^/]+))?)?$/);
       if (evalMatch) {
         const runId = decodeURIComponent(evalMatch[1]!);
         const sub = evalMatch[2];
+        const arg = evalMatch[3];
         const found = readEvalRun(home, runId);
         if (!found) return Response.json({ error: "no such eval run" }, { status: 404 });
         if (!sub) return Response.json(found, { headers: { "Cache-Control": "no-store" } });
+        if (sub === "recordings") {
+          const dir = evalRecordingsDir(home, runId);
+          if (!arg) {
+            return Response.json(
+              { clips: listClipsInDir(dir), ...recorder.status(`eval:${runId}`) },
+              { headers: { "Cache-Control": "no-store" } },
+            );
+          }
+          const name = decodeURIComponent(arg);
+          const file = clipFileInDir(dir, name);
+          if (!file) return Response.json({ error: "no such clip" }, { status: 404 });
+          return serveClip(file, name, request, url.searchParams.get("download") === "1");
+        }
+        if (arg) return Response.json({ error: "not found" }, { status: 404 });
         const source = evalSourceOf(runId);
         if (sub === "stream") {
           if (!source) return Response.json({ error: "eval client not live" }, { status: 404 });

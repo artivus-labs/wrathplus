@@ -3,6 +3,7 @@ import { createMemo, createResource, createSignal, For, onCleanup, Show } from "
 import { Meter, powerKind } from "../components/Bits";
 import { Frame } from "../components/Frame";
 import { Icon } from "../components/Icon";
+import { Recordings } from "../components/Recordings";
 import { ZoneMap } from "../components/ZoneMap";
 import { api } from "../lib/api";
 import { ago, compact, model as fmtModel, money } from "../lib/format";
@@ -45,14 +46,20 @@ export default function EvalRun() {
   const params = useParams();
   const [view, { refetch }] = createResource(() => params.id, (id) => api.evalRun(id));
   const [live, { refetch: refetchLive }] = createResource(() => params.id, (id) => api.evalLive(id, 100));
+  const [rec, { refetch: refetchRec }] = createResource(() => params.id, (id) => api.evalRecordings(id));
+  const [recError, setRecError] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
   const [filter, setFilter] = createSignal<ActivityFilter>("all");
 
+  const actRec = (change: Promise<unknown>) =>
+    change.then(() => setRecError(null), (e: Error) => setRecError(e.message)).finally(() => void refetchRec());
+
   const poll = setInterval(() => {
     setNow(Date.now());
-    if (view.latest?.run.status === "running") {
+    if (view.latest?.run.status === "running" || rec.latest?.active) {
       void refetch();
       void refetchLive();
+      void refetchRec();
     }
   }, REFRESH_MS);
   onCleanup(() => clearInterval(poll));
@@ -133,10 +140,19 @@ export default function EvalRun() {
               </Show>
             </header>
 
+            <Show when={recError()}><div class="banner err">{recError()}</div></Show>
+
             <div class="ov eval-ov">
               <div class="ov-main">
                 <Show when={showVideo()}>
-                  <Frame a={mapTarget()} urls={EVAL_FEED_URLS} now={now()} />
+                  <Frame
+                    a={mapTarget()}
+                    urls={EVAL_FEED_URLS}
+                    rec={rec.latest}
+                    now={now()}
+                    onRecord={() => void actRec(api.evalRecord(run().id))}
+                    onStop={() => void actRec(api.evalStopRecording(run().id))}
+                  />
                 </Show>
 
                 <section class="panel eval-activity">
@@ -210,6 +226,13 @@ export default function EvalRun() {
                     </div>
                   </section>
                 </Show>
+                <Recordings
+                  id={run().id}
+                  rec={rec.latest}
+                  clipUrl={api.evalClip}
+                  deleteClip={api.evalDeleteClip}
+                  onChange={() => void refetchRec()}
+                />
               </div>
             </div>
 
