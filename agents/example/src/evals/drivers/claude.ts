@@ -2,60 +2,18 @@
 // subscription login by default, or WRATHPLUS_ANTHROPIC_API_KEY when set).
 
 import { query, type Options, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import { claudeAuth, claudeEnv, tokenFile } from "../../env.ts";
+import { claudeAuth, claudeEnv } from "../../env.ts";
 import type { DriverContext, DriverProgress, DriverResult, EvalDriver } from "../types.ts";
+import {
+  abortableSleep,
+  asNumber,
+  buildEvalMcpEnv,
+  EVAL_MCP_TOOLS,
+  evalSystemPrompt,
+  formatNudge,
+} from "./shared.ts";
 
-/** Clean eval tool surface on our WrathPlus MCP server (no judge/propose tools, no local shell). */
-export const EVAL_MCP_TOOLS = [
-  "run_snippet",
-  "state_summary",
-  "read_events",
-  "client_status",
-  "write_scratchpad",
-  "read_scratchpad",
-  "edit_scratchpad",
-  "list_files",
-  "read_file",
-  "write_file",
-  "edit_file",
-  "delete_file",
-  "search_lua",
-  "read_lua_doc",
-  "take_screenshot",
-  "world_point",
-].map((name) => `mcp__wrathplus__${name}`);
-
-function evalSystemPrompt(autoplay: boolean): string {
-  return [
-    "You are an autonomous agent being evaluated in World of Warcraft (3.3.5a) through the WrathPlus MCP server.",
-    "You have NO shell, local filesystem, or web tools — act only through the `mcp__wrathplus__*` tools.",
-    "Use `run_snippet` (Lua) for actions and reading game state, `state_summary` and `client_status` for snapshots, `read_events` (with `wait_ms` up to 25000 ms) to wait for `AGENT_WALK_DONE`, `AGENT_COMBAT_DONE`, `AGENT_QUESTS_DONE`, `QUEST_LOG_UPDATE`, etc., and `write_scratchpad` / `edit_scratchpad` to track your plan.",
-    autoplay
-      ? "Built-in Lua helpers and policies (`Goals.on`, custom Lua modules via `write_file`) are permitted in this eval mode."
-      : "Direct-driving eval mode: built-in `Goals.on` autoplay is DISABLED and disallowed. Do NOT set `Goals.on = true`; drive navigation, combat, and questing yourself using `AgentMoveTo`, `AgentInteract`, `AgentNearby`, `Combat`/`Quests` calls, stock WoW Lua APIs, or your own Lua modules.",
-    "Keep working continuously toward the objective until it is completed. Never stop to ask the user questions.",
-  ].join("\n");
-}
-
-function formatNudge(ctx: DriverContext, elapsedMs: number): string {
-  const s = ctx.latestScore();
-  const remMin = Math.max(0, (ctx.evalDef.maxDurationMs - elapsedMs) / 60_000);
-  if (!s) {
-    return `Status check: ${remMin.toFixed(1)} min remaining. Continue working toward the objective.`;
-  }
-  const doneTitles = s.quests.filter((q) => q.done).map((q) => q.title);
-  return [
-    `Status check (${remMin.toFixed(1)} min remaining):`,
-    `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
-    `- Core Northshire quests completed: ${s.coreQuestsDone}/${s.coreQuestsTotal}${doneTitles.length ? ` (${doneTitles.join(", ")})` : ""}`,
-    `- Report to Goldshire turned in: ${s.metrics.reportTurnedIn ? "yes" : "no"}`,
-    "Continue playing until Report to Goldshire is turned in to Marshal Dughan in Goldshire.",
-  ].join("\n");
-}
-
-function asNumber(v: unknown): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : 0;
-}
+export { EVAL_MCP_TOOLS };
 
 export const claudeDriver: EvalDriver = {
   id: "claude",
@@ -87,16 +45,7 @@ export const claudeDriver: EvalDriver = {
       return progress;
     };
 
-    const mcpEnv: Record<string, string> = {
-      WRATHPLUS_AGENT_URL: ctx.url,
-      WRATHPLUS_AGENT_TOKEN_FILE: tokenFile(ctx.token),
-      WRATHPLUS_SCORECARD_SECONDS: "0",
-      WRATHPLUS_MCP_LONG_POLL: "1",
-      WRATHPLUS_MCP_STATE_DIR: ctx.mcpStateDir,
-      WRATHPLUS_SESSION_DIR: ctx.sessionDir,
-      WRATHPLUS_SESSION_FRESH: "1",
-      ...(ctx.contract ? { WOW_AGENT_CONTRACT: ctx.contract } : {}),
-    };
+    const mcpEnv = buildEvalMcpEnv(ctx);
 
     const baseOptions: Options = {
       model: ctx.model,
@@ -197,7 +146,7 @@ export const claudeDriver: EvalDriver = {
           break;
         }
         // Small pause before nudging a new turn if the model returned without finishing.
-        await Bun.sleep(2_000);
+        await abortableSleep(2_000, ctx.signal);
       }
     } catch (err) {
       if (!ctx.signal.aborted) {

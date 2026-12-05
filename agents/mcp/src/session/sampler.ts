@@ -169,6 +169,7 @@ export class SessionSampler {
 
   #timer: ReturnType<typeof setInterval> | undefined;
   #inFlight: Promise<boolean> | undefined;
+  #stopped = false;
   #cursor: number | undefined;
   #eventsCount = 0;
   #tickCount = 0;
@@ -187,7 +188,7 @@ export class SessionSampler {
   }
 
   start(): void {
-    if (this.#timer) return;
+    if (this.#timer || this.#stopped) return;
     void this.tick();
     this.#timer = setInterval(() => {
       void this.tick();
@@ -195,16 +196,53 @@ export class SessionSampler {
     this.#timer.unref?.();
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: number | { timeoutMs?: number; finalSample?: boolean; onTimeout?: () => void }): Promise<void> {
+    const opts = typeof options === "number" ? { timeoutMs: options } : (options ?? {});
+    const timeoutMs = opts.timeoutMs ?? 1_500;
     if (this.#timer) {
       clearInterval(this.#timer);
       this.#timer = undefined;
     }
-    if (this.#inFlight) await this.#inFlight.catch(() => {});
+
+    const deadline = Date.now() + timeoutMs;
+    const awaitBounded = async (p: Promise<unknown>): Promise<boolean> => {
+      const remaining = Math.max(1, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          p.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              opts.onTimeout?.();
+              resolve();
+            }, remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      return !timedOut;
+    };
+
+    if (this.#inFlight) {
+      const finished = await awaitBounded(this.#inFlight);
+      if (!finished) {
+        this.#stopped = true;
+        return;
+      }
+    }
+
+    if (opts.finalSample && !this.#stopped && !this.#writer.closed) {
+      await awaitBounded(this.tick());
+    }
+    this.#stopped = true;
   }
 
   /** Take one sample; overlapping calls return the in-flight tick. */
   tick(): Promise<boolean> {
+    if (this.#stopped) return Promise.resolve(false);
     if (this.#inFlight) return this.#inFlight;
     this.#inFlight = this.#runTick().finally(() => {
       this.#inFlight = undefined;
@@ -213,7 +251,7 @@ export class SessionSampler {
   }
 
   async #runTick(): Promise<boolean> {
-    if (this.#writer.closed) return false;
+    if (this.#stopped || this.#writer.closed) return false;
     try {
       const status = (await this.#port.status()) as ClientStatus | null;
       if (!status || !status.in_world || !status.player) return false;
@@ -352,6 +390,7 @@ export class SessionSampler {
         stream: { connected: true, events: this.#eventsCount, seq: this.#cursor ?? 0 },
       };
 
+      if (this.#stopped || this.#writer.closed) return false;
       this.#writer.observeSample(sample);
       return true;
     } catch (err) {

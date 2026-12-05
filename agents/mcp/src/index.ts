@@ -106,7 +106,15 @@ if (import.meta.main) {
   const shutdown = async () => {
     if (exiting) return;
     exiting = true;
-    await sessionSampler?.stop();
+    // Capture one final sample if the client responds quickly so late goal turn-ins between
+    // ticks are recorded, but abort any stalled control-port fetch after 1s so `session.close()`
+    // always finishes well inside the host's shutdown deadline.
+    await sessionSampler?.stop({
+      timeoutMs: 1_000,
+      finalSample: true,
+      onTimeout: () => client.cancelAll(),
+    });
+    client.cancelAll();
     session?.close();
     process.exit(0);
   };

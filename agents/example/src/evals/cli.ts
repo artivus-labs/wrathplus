@@ -6,12 +6,13 @@ import { parseArgs } from "node:util";
 import { listEvalRuns, NORTHSHIRE_EVAL_ID, scoreSessionDir, type EvalScore } from "../../../console/server/evals.ts";
 import { targets, tokenFor } from "../dashboard.ts";
 import { stateHome, urlOf } from "../manager.ts";
+import { DEFAULT_CODEX_MODEL } from "./drivers/codex.ts";
 import { EVAL_DRIVERS, runEval } from "./runner.ts";
 
 const EVAL_USAGE = `Usage:
   bun run agent eval list
   bun run agent eval score <wrath-session-dir>
-  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}] [--driver claude|stub] [--model sonnet|<id>]
+  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                          [--agent <name> | --url <http://127.0.0.1:PORT> --token-file <path>]
                          [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>]
                          [--allow-autoplay] [--allow-existing] [--no-contract] [--effort low|medium|high|max]`;
@@ -89,7 +90,8 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
     if (!EVAL_DRIVERS[driver]) {
       throw new Error(`unknown --driver "${driver}" (available: ${Object.keys(EVAL_DRIVERS).join(", ")})`);
     }
-    const model = values.model ?? (driver === "stub" ? "stub" : "sonnet");
+    const defaultModel = driver === "stub" ? "stub" : driver === "codex" ? DEFAULT_CODEX_MODEL : "sonnet";
+    const model = values.model ?? defaultModel;
 
     let url = values.url?.trim();
     let token: string | undefined;
