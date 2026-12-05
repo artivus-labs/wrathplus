@@ -11,6 +11,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { extname, join, normalize, sep } from "node:path";
 import { type LogSource, logSourceOf } from "../../console/server/log-source.ts";
+import { listEvalRuns, readEvalRun } from "../../console/server/evals.ts";
 import { type Attached, effectiveSettings, HARNESSES, loadAttached, loadRuns, readConfig, type RunConfig } from "./agent-config.ts";
 import { mutate } from "./console-api.ts";
 import { HarnessLogs, type HarnessView } from "../../console/server/harness.ts";
@@ -321,6 +322,16 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
         return done ?? new Response("Method not allowed", { status: 405 });
       }
       if (path === "/api/harnesses") return Response.json(HARNESSES);
+      if (path === "/api/evals") {
+        return Response.json(listEvalRuns(home), { headers: { "Cache-Control": "no-store" } });
+      }
+      const evalMatch = path.match(/^\/api\/evals\/([^/]+)$/);
+      if (evalMatch) {
+        const found = readEvalRun(home, decodeURIComponent(evalMatch[1]!));
+        return found
+          ? Response.json(found, { headers: { "Cache-Control": "no-store" } })
+          : Response.json({ error: "no such eval run" }, { status: 404 });
+      }
       if (path === "/api/agents") {
         const runs = loadRuns(home);
         return Response.json(await Promise.all(targets(home).map((a) => read(a, runs))));

@@ -486,3 +486,52 @@ fieldset:disabled .choice { cursor: default; opacity: 0.6; }
   .rule > .badge { grid-column: 2; justify-self: start; }
   .rule-history { margin-left: 0; }
 }
+
+/* Evals */
+.eval-table-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
+.eval-table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); }
+.eval-table th { text-align: left; padding: 10px 14px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); border-bottom: 1px solid var(--line); white-space: nowrap; }
+.eval-table td { padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.eval-table th.num, .eval-table td.num { text-align: right; }
+.eval-row { cursor: pointer; transition: background 0.12s; }
+.eval-row:hover { background: var(--raised); }
+.eval-row:last-child td { border-bottom: 0; }
+.eval-model { font-weight: 600; color: var(--fg); }
+.eval-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: var(--fs-xs); font-weight: 600; border: 1px solid var(--line); background: var(--raised); }
+.eval-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.eval-pill.tone-ok { color: var(--ok); border-color: rgb(158 206 106 / 0.35); background: rgb(158 206 106 / 0.1); }
+.eval-pill.tone-info { color: var(--info); border-color: rgb(125 207 255 / 0.35); background: rgb(125 207 255 / 0.1); }
+.eval-pill.tone-warn { color: var(--warn); border-color: rgb(224 175 104 / 0.35); background: rgb(224 175 104 / 0.1); }
+.eval-pill.tone-err { color: var(--err); border-color: rgb(247 118 142 / 0.35); background: rgb(247 118 142 / 0.1); }
+.tone-text-ok { color: var(--ok); font-weight: 550; }
+.tone-text-gold { color: var(--gold); font-weight: 550; }
+.tone-text-dim { color: var(--dim); }
+.eval-score-cell { display: flex; align-items: center; gap: 10px; min-width: 112px; }
+.eval-score-num { font-weight: 650; width: 36px; text-align: right; }
+.eval-bar { flex: 1; height: 6px; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--line); overflow: hidden; }
+.eval-bar.wide { height: 8px; margin: 6px 0 4px; }
+.eval-bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }
+.eval-bar-fill.tone-ok { background: var(--ok); }
+.eval-bar-fill.tone-gold { background: var(--gold); }
+.eval-bar-fill.tone-dim { background: var(--faint); }
+.eval-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.eval-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: var(--s5); margin-top: var(--s4); }
+.eval-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: var(--s5); box-shadow: var(--shadow); }
+.eval-card h2 { margin: 0 0 var(--s4); font-size: var(--fs-lg); font-weight: 600; }
+.eval-subhead { margin-top: var(--s6) !important; padding-top: var(--s5); border-top: 1px solid var(--line); }
+.rubric-list { display: grid; gap: var(--s4); }
+.rubric-head { display: flex; justify-content: space-between; align-items: baseline; font-size: var(--fs-md); }
+.eval-meta { display: grid; gap: 10px; margin: 0; }
+.eval-meta > div { display: flex; justify-content: space-between; gap: 16px; padding-bottom: 8px; border-bottom: 1px solid var(--line); font-size: var(--fs-md); }
+.eval-meta > div:last-child { border-bottom: 0; padding-bottom: 0; }
+.eval-meta dt { color: var(--dim); }
+.eval-meta dd { margin: 0; text-align: right; color: var(--fg); }
+.eval-quests { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.eval-quests li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--r-sm); background: var(--bg-2); border: 1px solid var(--line); font-size: var(--fs-md); color: var(--dim); }
+.eval-quests li.done { color: var(--fg); border-color: rgb(158 206 106 / 0.35); background: rgb(158 206 106 / 0.08); }
+.eval-quests li.goal { border-color: rgb(217 178 106 / 0.4); }
+.eval-quests li.done .q-mark { color: var(--ok); font-weight: 700; }
+.q-mark { width: 16px; text-align: center; }
+@media (max-width: 960px) {
+  .eval-grid { grid-template-columns: 1fr; }
+}

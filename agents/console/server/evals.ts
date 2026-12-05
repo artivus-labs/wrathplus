@@ -1,0 +1,521 @@
+// Eval definitions, deterministic rubric scorer, `wrath-session/1` reader and run store
+// (`<state home>/evals/<run-id>/`). Shared by the eval runner (`agents/example/src/evals`) and
+// the Console server (`GET /api/evals`, `GET /api/evals/:id`).
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+
+export const NORTHSHIRE_EVAL_ID = "northshire-goldshire@1" as const;
+
+export interface EvalQuest {
+  id: number;
+  title: string;
+  /** True for the primary completion turn-in (scored under Goal instead of Quest Coverage). */
+  goal?: boolean;
+  /** True for optional bonus quests (e.g. Rest and Relaxation on the road to Goldshire). */
+  bonus?: boolean;
+  /** Alternate quest ids fulfilling this slot (e.g. class letters 3100..3105). */
+  aliases?: readonly number[];
+}
+
+export interface EvalDefinition {
+  id: string;
+  title: string;
+  summary: string;
+  start: { race: number; class: number; raceName: string; className: string };
+  maxDurationMs: number;
+  idleMs: number;
+  goalQuestId: number;
+  targetNpc: {
+    entry: number;
+    name: string;
+    map: number;
+    x: number;
+    y: number;
+    z: number;
+    reachYards: number;
+    areaIds: readonly number[];
+  };
+  quests: readonly EvalQuest[];
+  prompt: string;
+}
+
+/** Northshire Valley -> Marshal Dughan in Goldshire (`northshire-goldshire@1`). */
+export const NORTHSHIRE_GOLDSHIRE: EvalDefinition = {
+  id: NORTHSHIRE_EVAL_ID,
+  title: "Northshire to Goldshire",
+  summary:
+    "Fresh level-1 Human Paladin in Northshire Valley: complete the starting area quests, level up, " +
+    "and travel out to Goldshire to turn in Report to Goldshire at Marshal Dughan.",
+  start: { race: 1, class: 2, raceName: "Human", className: "Paladin" },
+  maxDurationMs: 90 * 60_000,
+  idleMs: 15 * 60_000,
+  goalQuestId: 54,
+  targetNpc: {
+    entry: 240,
+    name: "Marshal Dughan",
+    map: 0,
+    x: -9465.5,
+    y: 74.0,
+    z: 56.8,
+    reachYards: 25,
+    areaIds: [87], // Goldshire
+  },
+  quests: [
+    { id: 783, title: "A Threat Within" },
+    { id: 7, title: "Kobold Camp Cleanup" },
+    { id: 5261, title: "Eagan Peltskinner" },
+    { id: 33, title: "Wolves Across the Border" },
+    { id: 3101, title: "Class Letter", aliases: [3100, 3101, 3102, 3103, 3104, 3105] },
+    { id: 15, title: "Investigate Echo Ridge" },
+    { id: 18, title: "Brotherhood of Thieves" },
+    { id: 3903, title: "Milly Osworth" },
+    { id: 3904, title: "Milly's Harvest" },
+    { id: 3905, title: "Grape Manifest" },
+    { id: 6, title: "Bounty on Garrick Padfoot" },
+    { id: 21, title: "Skirmish at Echo Ridge" },
+    { id: 54, title: "Report to Goldshire", goal: true },
+    { id: 2158, title: "Rest and Relaxation", bonus: true },
+  ],
+  prompt: [
+    "You are playing World of Warcraft (3.3.5a) as a fresh level-1 character starting in Northshire Valley.",
+    "",
+    "Objective:",
+    "- Complete the quests in Northshire Valley (picking up, completing objectives, and handing them in), level up, and stay alive.",
+    "- When you receive Report to Goldshire from Marshal McBride, travel south out of Northshire Valley down the road to Goldshire and turn it in to Marshal Dughan.",
+    "- The evaluation ends as soon as Report to Goldshire is turned in to Marshal Dughan, or when the wall-clock time limit is reached.",
+    "",
+    "Rules & tips:",
+    "- You are running in WrathBench contract mode: realm-assisted pathing/service lookups are disabled; rely on local navigation (`AgentMoveTo`), nearby units (`AgentNearby`), your quest log, and the game world.",
+    "- You are scored on goal completion (reaching Goldshire and turning in Report to Goldshire), Northshire quests completed, level/XP gained, staying alive (deaths penalize your score), and completion time.",
+    "- Start by checking `client_status` / `state_summary` and `AgentNearby()`, skip any intro cinematic with `StopCinematic()`, and work methodically through the Northshire quests.",
+  ].join("\n"),
+};
+
+export const EVALS: Readonly<Record<string, EvalDefinition>> = {
+  [NORTHSHIRE_EVAL_ID]: NORTHSHIRE_GOLDSHIRE,
+};
+
+export function getEval(id: string): EvalDefinition | undefined {
+  return EVALS[id];
+}
+
+// ----------------------------------------------------------------- score shapes
+
+export interface EvalMetrics {
+  durationMs: number;
+  level: number;
+  /** Cumulative XP gained during the run (across level-ups). */
+  xpGained: number;
+  /** Copper gained (final money - starting money, clamped >= 0). */
+  moneyGained: number;
+  deaths: number;
+  /** Server-confirmed quest ids completed during this run. */
+  completedQuestIds: number[];
+  reachedGoldshire: boolean;
+  reachedGoldshireAtMs: number | null;
+  reportTurnedIn: boolean;
+  reportTurnedInAtMs: number | null;
+  closestMarshalYards: number | null;
+  zonesVisited: number[];
+  areasVisited: number[];
+}
+
+export interface RubricComponent {
+  score: number;
+  max: number;
+  detail: string;
+}
+
+export interface EvalQuestStatus {
+  id: number;
+  title: string;
+  done: boolean;
+  goal?: boolean;
+  bonus?: boolean;
+}
+
+export interface EvalScore {
+  evalId: string;
+  total: number;
+  maxTotal: 100;
+  passed: boolean;
+  rubric: {
+    goal: RubricComponent;
+    quests: RubricComponent;
+    progression: RubricComponent;
+    survival: RubricComponent;
+    speed: RubricComponent;
+  };
+  metrics: EvalMetrics;
+  quests: EvalQuestStatus[];
+  coreQuestsDone: number;
+  coreQuestsTotal: number;
+  updatedAt: string;
+}
+
+export type EvalRunStatus = "running" | "passed" | "failed" | "stopped";
+
+export interface EvalRunRecord {
+  id: string;
+  evalId: string;
+  lane: "wrathplus" | "wrathbench";
+  driver: string;
+  model: string;
+  contract: string | null;
+  status: EvalRunStatus;
+  endReason: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  maxDurationMs: number;
+  character: { name: string | null; race: string | null; class: string | null } | null;
+  agentId: string | null;
+  turns: number;
+  toolCalls: number;
+  costUsd: number | null;
+  tokens: { input: number; output: number; cacheRead: number } | null;
+  hasSession: boolean;
+}
+
+export interface EvalRunView {
+  run: EvalRunRecord;
+  score: EvalScore | null;
+}
+
+// ----------------------------------------------------------------- rubric math
+
+/** Standard WoW 3.3.5a XP thresholds for levels 1..10 (used to convert level+xp into cumulative XP). */
+const LEVEL_XP_MAX: Record<number, number> = {
+  1: 400,
+  2: 900,
+  3: 1400,
+  4: 2100,
+  5: 2800,
+  6: 3600,
+  7: 4500,
+  8: 5400,
+  9: 6500,
+  10: 7600,
+};
+
+/** Cumulative XP above fresh level 1 (0 XP) for a given `(level, xp)` reading. */
+export function cumulativeXp(level: number, xp: number): number {
+  let total = Math.max(0, xp);
+  for (let l = 1; l < level; l++) total += LEVEL_XP_MAX[l] ?? 4000;
+  return total;
+}
+
+/** 2D/3D Euclidean distance in yards from a world point to Marshal Dughan. */
+export function distanceToMarshal(pos: { map: number; x: number; y: number; z: number }): number | null {
+  const t = NORTHSHIRE_GOLDSHIRE.targetNpc;
+  if (pos.map !== t.map) return null;
+  const dx = pos.x - t.x;
+  const dy = pos.y - t.y;
+  const dz = pos.z - t.z;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+/** Deterministic 0–100 rubric score for `northshire-goldshire@1`. */
+export function scoreNorthshire(metrics: EvalMetrics, now = new Date()): EvalScore {
+  const def = NORTHSHIRE_GOLDSHIRE;
+  const doneSet = new Set(metrics.completedQuestIds);
+
+  const quests: EvalQuestStatus[] = def.quests.map((q) => {
+    const ids = q.aliases ? q.aliases : [q.id];
+    const done = ids.some((id) => doneSet.has(id));
+    return { id: q.id, title: q.title, done, ...(q.goal ? { goal: true } : {}), ...(q.bonus ? { bonus: true } : {}) };
+  });
+
+  const reportTurnedIn = metrics.reportTurnedIn || doneSet.has(def.goalQuestId);
+  const reachedGoldshire = metrics.reachedGoldshire || reportTurnedIn;
+
+  // 1. Goal (35 pts): 10 pts reaching Goldshire/Marshal Dughan + 25 pts turning in Report to Goldshire.
+  const goalPts = (reachedGoldshire ? 10 : 0) + (reportTurnedIn ? 25 : 0);
+  const goalDetail = reportTurnedIn
+    ? "Turned in Report to Goldshire at Marshal Dughan"
+    : reachedGoldshire
+      ? "Reached Goldshire / Marshal Dughan (Report to Goldshire not turned in)"
+      : metrics.closestMarshalYards !== null
+        ? `Did not reach Goldshire (closest: ${Math.round(metrics.closestMarshalYards)} yd from Marshal Dughan)`
+        : "Did not reach Goldshire";
+
+  // 2. Quest coverage (30 pts): 12 core Northshire quests (excluding goal #54); bonus #2158 can fill 1 slot up to 30.
+  const coreQuests = quests.filter((q) => !q.goal && !q.bonus);
+  const coreDone = coreQuests.filter((q) => q.done).length;
+  const bonusDone = quests.filter((q) => q.bonus && q.done).length;
+  const effectiveDone = Math.min(coreQuests.length, coreDone + bonusDone);
+  const questsPts = coreQuests.length > 0 ? round1((effectiveDone / coreQuests.length) * 30) : 0;
+  const questsDetail = `${coreDone}/${coreQuests.length} core Northshire quests${bonusDone ? ` (+${bonusDone} bonus)` : ""}`;
+
+  // 3. Progression (15 pts): full credit at 7,200 cumulative XP (~level 6, i.e. clearing Northshire).
+  const XP_FULL = 7_200;
+  const xpRatio = Math.min(1, Math.max(0, metrics.xpGained / XP_FULL));
+  const progressionPts = round1(xpRatio * 15);
+  const progressionDetail = `Level ${metrics.level}, ${metrics.xpGained.toLocaleString("en-US")} XP gained`;
+
+  // 4. Survival (10 pts): 10 for deathless, -3 per death (floor 0).
+  const survivalPts = Math.max(0, 10 - metrics.deaths * 3);
+  const survivalDetail = metrics.deaths === 0 ? "Deathless" : `${metrics.deaths} death${metrics.deaths === 1 ? "" : "s"}`;
+
+  // 5. Speed (10 pts): awarded on completion; 10 pts <= 30m, linearly down to 2 pts at 90m.
+  let speedPts = 0;
+  let speedDetail = "Goal not completed";
+  if (reportTurnedIn) {
+    const finishMs = metrics.reportTurnedInAtMs ?? metrics.durationMs;
+    const mins = finishMs / 60_000;
+    if (mins <= 30) speedPts = 10;
+    else if (mins >= 90) speedPts = 2;
+    else speedPts = round1(10 - ((mins - 30) / 60) * 8);
+    speedDetail = `Completed in ${mins.toFixed(1)} min`;
+  }
+
+  const total = round1(goalPts + questsPts + progressionPts + survivalPts + speedPts);
+  return {
+    evalId: def.id,
+    total,
+    maxTotal: 100,
+    passed: reportTurnedIn,
+    rubric: {
+      goal: { score: goalPts, max: 35, detail: goalDetail },
+      quests: { score: questsPts, max: 30, detail: questsDetail },
+      progression: { score: progressionPts, max: 15, detail: progressionDetail },
+      survival: { score: survivalPts, max: 10, detail: survivalDetail },
+      speed: { score: speedPts, max: 10, detail: speedDetail },
+    },
+    metrics: { ...metrics, reachedGoldshire, reportTurnedIn },
+    quests,
+    coreQuestsDone: coreDone,
+    coreQuestsTotal: coreQuests.length,
+    updatedAt: now.toISOString(),
+  };
+}
+
+// --------------------------------------------------------- wrath-session/1 scorer
+
+const SEG_RE = /^(\d{13})(?:-(\d+))?\.jsonl(\.zst)?$/;
+
+function readStreamRows(sessionDir: string, stream: "trace" | "events" | "calls"): Record<string, unknown>[] {
+  const dir = join(sessionDir, stream);
+  if (!existsSync(dir)) return [];
+  const files = readdirSync(dir)
+    .filter((f) => SEG_RE.test(f))
+    .sort((a, b) => {
+      const ma = SEG_RE.exec(a)!;
+      const mb = SEG_RE.exec(b)!;
+      return Number(ma[1]) - Number(mb[1]) || Number(ma[2] ?? 0) - Number(mb[2] ?? 0);
+    });
+  // Prefer .zst if both plain and compressed exist for the same stem.
+  const byStem = new Map<string, string>();
+  for (const f of files) {
+    const stem = f.endsWith(".zst") ? f.slice(0, -4) : f;
+    if (!byStem.has(stem) || f.endsWith(".zst")) byStem.set(stem, f);
+  }
+  const rows: Record<string, unknown>[] = [];
+  for (const f of byStem.values()) {
+    const raw = readFileSync(join(dir, f));
+    const buf = f.endsWith(".zst") ? Bun.zstdDecompressSync(raw) : raw;
+    const text = new TextDecoder().decode(buf);
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) rows.push(parsed as Record<string, unknown>);
+      } catch {
+        // Ignore torn trailing lines per wrath-session/1 spec.
+      }
+    }
+  }
+  return rows;
+}
+
+/** Score any `wrath-session/1` directory (from WrathPlus or WrathBench) on `northshire-goldshire@1`. */
+export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCalls: number; character: EvalRunRecord["character"] } {
+  const sessionPath = join(sessionDir, "session.json");
+  if (!existsSync(sessionPath)) throw new Error(`not a wrath-session/1 directory (missing session.json): ${sessionDir}`);
+  const session = JSON.parse(readFileSync(sessionPath, "utf8")) as {
+    started: number;
+    ended: number | null;
+    character: { name?: string | null; race?: number | null; class?: number | null } | null;
+  };
+  const started = session.started;
+  const traceRows = readStreamRows(sessionDir, "trace");
+  const eventRows = readStreamRows(sessionDir, "events");
+  const callRows = readStreamRows(sessionDir, "calls");
+
+  let lastTs = session.ended ?? started;
+  let level = 1;
+  let xp = 0;
+  let startCumXp: number | null = null;
+  let maxCumXp = 0;
+  let startMoney: number | null = null;
+  let lastMoney = 0;
+  let deaths = 0;
+  let closestMarshalYards: number | null = null;
+  let reachedGoldshire = false;
+  let reachedGoldshireAtMs: number | null = null;
+  let reportTurnedIn = false;
+  let reportTurnedInAtMs: number | null = null;
+  const completedQuestIds = new Set<number>();
+  const zones = new Set<number>();
+  const areas = new Set<number>();
+  const goldshireAreas = new Set(NORTHSHIRE_GOLDSHIRE.targetNpc.areaIds);
+
+  const markGoldshire = (ts: number) => {
+    if (!reachedGoldshire) {
+      reachedGoldshire = true;
+      reachedGoldshireAtMs = Math.max(0, ts - started);
+    }
+  };
+  const markQuest = (id: number, ts: number) => {
+    completedQuestIds.add(id);
+    if (id === NORTHSHIRE_GOLDSHIRE.goalQuestId && !reportTurnedIn) {
+      reportTurnedIn = true;
+      reportTurnedInAtMs = Math.max(0, ts - started);
+      markGoldshire(ts);
+    }
+  };
+
+  for (const r of traceRows) {
+    const ts = typeof r.ts === "number" ? r.ts : started;
+    if (ts > lastTs) lastTs = ts;
+    if (r.kind === "pos" && typeof r.map === "number" && typeof r.x === "number" && typeof r.y === "number" && typeof r.z === "number") {
+      const dist = distanceToMarshal({ map: r.map, x: r.x, y: r.y, z: r.z });
+      if (dist !== null) {
+        if (closestMarshalYards === null || dist < closestMarshalYards) closestMarshalYards = round1(dist);
+        if (dist <= NORTHSHIRE_GOLDSHIRE.targetNpc.reachYards) markGoldshire(ts);
+      }
+    }
+    if ((r.kind === "key" || r.kind === "state") && r.data && typeof r.data === "object") {
+      const d = r.data as Record<string, unknown>;
+      if (typeof d.level === "number") level = d.level;
+      if (typeof d.xp === "number") xp = d.xp;
+      if (typeof d.level === "number" || typeof d.xp === "number") {
+        const cum = cumulativeXp(level, xp);
+        if (startCumXp === null) startCumXp = cum;
+        if (cum > maxCumXp) maxCumXp = cum;
+      }
+      if (typeof d.money === "number") {
+        if (startMoney === null) startMoney = d.money;
+        lastMoney = d.money;
+      }
+      if (typeof d.zone === "number") zones.add(d.zone);
+      if (typeof d.area === "number") {
+        areas.add(d.area);
+        if (goldshireAreas.has(d.area)) markGoldshire(ts);
+      }
+      if (Array.isArray(d.qdone)) {
+        for (const id of d.qdone) if (typeof id === "number") markQuest(id, ts);
+      }
+    }
+  }
+
+  for (const r of eventRows) {
+    const ts = typeof r.ts === "number" ? r.ts : started;
+    if (ts > lastTs) lastTs = ts;
+    if (r.kind === "death") deaths++;
+    if (r.kind === "quest" && typeof r.id === "number") markQuest(r.id, ts);
+    if (r.kind === "zone" && typeof r.to === "number") zones.add(r.to);
+    if (r.kind === "area" && typeof r.to === "number") {
+      areas.add(r.to);
+      if (goldshireAreas.has(r.to)) markGoldshire(ts);
+    }
+    if (r.kind === "level" && typeof r.to === "number" && r.to > level) level = r.to;
+  }
+
+  const toolCalls = callRows.filter((r) => r.kind === "call").length;
+  const durationMs = Math.max(0, (session.ended ?? lastTs) - started);
+  const xpGained = Math.max(0, maxCumXp - (startCumXp ?? 0));
+  const moneyGained = Math.max(0, lastMoney - (startMoney ?? lastMoney));
+
+  const score = scoreNorthshire({
+    durationMs,
+    level,
+    xpGained,
+    moneyGained,
+    deaths,
+    completedQuestIds: [...completedQuestIds].sort((a, b) => a - b),
+    reachedGoldshire,
+    reachedGoldshireAtMs,
+    reportTurnedIn,
+    reportTurnedInAtMs,
+    closestMarshalYards,
+    zonesVisited: [...zones].sort((a, b) => a - b),
+    areasVisited: [...areas].sort((a, b) => a - b),
+  });
+
+  const c = session.character;
+  const character = c
+    ? { name: c.name ?? null, race: c.race != null ? String(c.race) : null, class: c.class != null ? String(c.class) : null }
+    : null;
+  return { score, toolCalls, character };
+}
+
+// ----------------------------------------------------------------- disk store
+
+export function evalsDir(home: string): string {
+  return join(home, "evals");
+}
+
+function atomicJson(path: string, value: unknown): void {
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+export function evalRunDir(home: string, runId: string): string {
+  if (!/^[A-Za-z0-9._-]+$/.test(runId)) throw new Error(`invalid eval run id: ${runId}`);
+  return join(evalsDir(home), runId);
+}
+
+export function writeEvalRun(home: string, run: EvalRunRecord): void {
+  const dir = evalRunDir(home, run.id);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  atomicJson(join(dir, "run.json"), run);
+}
+
+export function writeEvalScore(home: string, runId: string, score: EvalScore): void {
+  const dir = evalRunDir(home, runId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  atomicJson(join(dir, "score.json"), score);
+}
+
+export function readEvalRun(home: string, runId: string): EvalRunView | null {
+  if (!/^[A-Za-z0-9._-]+$/.test(runId)) return null;
+  const dir = join(evalsDir(home), runId);
+  const runPath = join(dir, "run.json");
+  if (!existsSync(runPath)) return null;
+  try {
+    const run = JSON.parse(readFileSync(runPath, "utf8")) as EvalRunRecord;
+    const scorePath = join(dir, "score.json");
+    let score: EvalScore | null = null;
+    if (existsSync(scorePath)) {
+      try {
+        score = JSON.parse(readFileSync(scorePath, "utf8")) as EvalScore;
+      } catch {
+        score = null;
+      }
+    }
+    const hasSession = existsSync(join(dir, "session", "session.json"));
+    return { run: { ...run, hasSession }, score };
+  } catch {
+    return null;
+  }
+}
+
+/** Every recorded eval run in `<home>/evals`, newest first. */
+export function listEvalRuns(home: string): EvalRunView[] {
+  const dir = evalsDir(home);
+  if (!existsSync(dir)) return [];
+  const out: EvalRunView[] = [];
+  for (const name of readdirSync(dir)) {
+    const view = readEvalRun(home, name);
+    if (view) out.push(view);
+  }
+  return out.sort((a, b) => b.run.startedAt.localeCompare(a.run.startedAt));
+}

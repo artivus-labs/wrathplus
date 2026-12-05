@@ -20,6 +20,7 @@ import { parseArgs } from "node:util";
 import { clipName, ffmpegBinary, maxSeconds, recordingsDir, startRecording } from "../../console/server/recordings.ts";
 import { effectiveSettings } from "./agent-config.ts";
 import { ensureBuilt, serveDashboard, targets, tokenFor } from "./dashboard.ts";
+import { evalCommand } from "./evals/cli.ts";
 import { claudeAuth, envFile, loadEnv } from "./env.ts";
 import { runAgent, type Config } from "./index.ts";
 import { sendNote } from "./outside.ts";
@@ -50,6 +51,7 @@ const usage = () => `Usage:
   bun run agent note <name> <text...>
   bun run agent dashboard [--port 17900]
   bun run agent record <name> [--seconds 30] [--out clip.mp4] [--scale 1]
+  bun run agent eval <run|list|score> [options]
 
 Agents are shared with the Manager's Agents page. Keys: ${envFile()}`;
 
@@ -226,6 +228,8 @@ async function main(): Promise<void> {
     case "record":
       console.log(await record(rest));
       return;
+    case "eval":
+      return evalCommand(rest);
     case "dashboard": {
       const { values } = parseArgs({ args: rest, options: { port: { type: "string" } } });
       ensureBuilt();
