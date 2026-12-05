@@ -196,24 +196,48 @@ export class SessionSampler {
     this.#timer.unref?.();
   }
 
-  async stop(timeoutMs = 1_500): Promise<void> {
-    this.#stopped = true;
+  async stop(options?: number | { timeoutMs?: number; finalSample?: boolean; onTimeout?: () => void }): Promise<void> {
+    const opts = typeof options === "number" ? { timeoutMs: options } : (options ?? {});
+    const timeoutMs = opts.timeoutMs ?? 1_500;
     if (this.#timer) {
       clearInterval(this.#timer);
       this.#timer = undefined;
     }
-    if (!this.#inFlight) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        this.#inFlight.catch(() => {}),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+
+    const deadline = Date.now() + timeoutMs;
+    const awaitBounded = async (p: Promise<unknown>): Promise<boolean> => {
+      const remaining = Math.max(1, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          p.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              opts.onTimeout?.();
+              resolve();
+            }, remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      return !timedOut;
+    };
+
+    if (this.#inFlight) {
+      const finished = await awaitBounded(this.#inFlight);
+      if (!finished) {
+        this.#stopped = true;
+        return;
+      }
     }
+
+    if (opts.finalSample && !this.#stopped && !this.#writer.closed) {
+      await awaitBounded(this.tick());
+    }
+    this.#stopped = true;
   }
 
   /** Take one sample; overlapping calls return the in-flight tick. */

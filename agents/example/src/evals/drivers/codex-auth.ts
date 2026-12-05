@@ -229,19 +229,21 @@ function isAbandonedLock(
     // Owner file may still be in the middle of being written by a live contender; wait grace period.
     return nowMs - st.mtimeMs >= opts.ownerGraceMs;
   }
-  if (owner.host === hostname() && !opts.isPidAlive(owner.pid)) {
-    return true;
+  if (owner.host === hostname()) {
+    // Known-live local PID: NEVER steal the lock regardless of elapsed age.
+    return !opts.isPidAlive(owner.pid);
   }
   return nowMs - owner.createdAtMs >= opts.staleLockMs;
 }
 
 /** Atomically move an abandoned lock aside under a short-lived reclaim guard, re-verifying
- *  abandonment inside the guard so two contenders can never steal a freshly acquired live lock. */
+ *  abandonment inside the guard so two contenders can never steal a freshly acquired live lock.
+ *  Returns true only if the abandoned lock was actually removed. */
 function reclaimAbandonedLock(
   lockDir: string,
   ownerPath: string,
   opts: { ownerGraceMs: number; staleLockMs: number; isPidAlive: (pid: number) => boolean },
-): void {
+): boolean {
   const reclaimLock = `${lockDir}.reclaim`;
   let acquired = false;
   try {
@@ -259,23 +261,24 @@ function reclaimAbandonedLock(
         // Already gone.
       }
     }
-    return;
+    return false;
   }
-  if (!acquired) return;
+  if (!acquired) return false;
   try {
     // Re-check abandonment while holding reclaimLock before touching lockDir.
-    if (!isAbandonedLock(lockDir, ownerPath, opts)) return;
+    if (!isAbandonedLock(lockDir, ownerPath, opts)) return false;
     const graveyard = `${lockDir}.stale-${randomBytes(6).toString("hex")}`;
     try {
       renameSync(lockDir, graveyard);
     } catch {
-      return;
+      return false;
     }
     try {
       rmSync(graveyard, { recursive: true, force: true });
     } catch {
       // Best-effort cleanup.
     }
+    return true;
   } finally {
     try {
       rmSync(reclaimLock, { recursive: true, force: true });
@@ -309,8 +312,8 @@ async function withDirLock<T>(
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "EEXIST") {
         if (isAbandonedLock(lockDir, ownerPath, opts)) {
-          reclaimAbandonedLock(lockDir, ownerPath, opts);
-          continue;
+          const reclaimed = reclaimAbandonedLock(lockDir, ownerPath, opts);
+          if (reclaimed && Date.now() < deadline) continue;
         }
         if (Date.now() < deadline) {
           await abortableSleep(15, opts.signal);

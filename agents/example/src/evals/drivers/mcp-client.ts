@@ -20,6 +20,8 @@ export interface McpCallResult {
 
 export interface McpConnectOptions {
   mcpEntry: string;
+  /** Optional argv override (defaults to `["bun", "run", mcpEntry]`). */
+  command?: string[];
   env: Record<string, string>;
   allowedTools?: ReadonlySet<string>;
   onStderr?: (line: string) => void;
@@ -49,12 +51,13 @@ export class McpStdioClient {
   private nextId = 1;
   private closed = false;
   private processExited = false;
+  private stdoutClosed = false;
   private closePromise: Promise<void> | null = null;
   private readonly stdoutLoop: Promise<void>;
   private readonly stderrLoop: Promise<void>;
 
   get isAlive(): boolean {
-    return !this.closed && !this.processExited;
+    return !this.closed && !this.processExited && !this.stdoutClosed;
   }
 
   private constructor(
@@ -78,7 +81,7 @@ export class McpStdioClient {
   }
 
   static async connect(opts: McpConnectOptions): Promise<McpStdioClient> {
-    const proc = Bun.spawn(["bun", "run", opts.mcpEntry], {
+    const proc = Bun.spawn(opts.command ?? ["bun", "run", opts.mcpEntry], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -209,7 +212,7 @@ export class McpStdioClient {
     params: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    if (this.closed) return Promise.reject(new Error("MCP client is closed"));
+    if (this.closed || this.stdoutClosed) return Promise.reject(new Error("MCP client is closed"));
     if (signal?.aborted) return Promise.reject(new Error("MCP request aborted"));
 
     const id = this.nextId++;
@@ -279,7 +282,12 @@ export class McpStdioClient {
       }
       const tail = (buffer + decoder.decode()).trim();
       if (tail) this.handleLine(tail);
+      this.stdoutClosed = true;
+      if (!this.closed) {
+        this.rejectAllPending(new Error("MCP server closed stdout unexpectedly"));
+      }
     } catch (err) {
+      this.stdoutClosed = true;
       if (!this.closed) {
         this.rejectAllPending(
           err instanceof Error ? err : new Error(`MCP stdout reader failed: ${String(err)}`),

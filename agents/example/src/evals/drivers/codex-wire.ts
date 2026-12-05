@@ -454,8 +454,7 @@ export async function readCodexSseTurn(
       return;
     }
 
-    if (type === "response.completed") {
-      const resp = event.response as Record<string, unknown> | undefined;
+    const applyTerminalMetadata = (resp: Record<string, unknown> | undefined) => {
       if (!resp) return;
       const u = resp.usage as Record<string, unknown> | undefined;
       if (u) {
@@ -473,6 +472,12 @@ export async function readCodexSseTurn(
         const fallback = fallbackOutputText(resp.output);
         if (fallback) text = fallback;
       }
+    };
+
+    if (type === "response.completed") {
+      const resp = event.response as Record<string, unknown> | undefined;
+      if (!resp) return;
+      applyTerminalMetadata(resp);
       if (resp.status === "incomplete") {
         incomplete = true;
         return;
@@ -493,6 +498,7 @@ export async function readCodexSseTurn(
     }
 
     if (type === "response.incomplete") {
+      applyTerminalMetadata(event.response as Record<string, unknown> | undefined);
       incomplete = true;
       return;
     }

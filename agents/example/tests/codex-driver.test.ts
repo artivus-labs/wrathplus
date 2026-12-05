@@ -240,9 +240,9 @@ describe("codex-auth", () => {
     });
     expect(recoveredOwnerless.accessToken).toBe(nextToken);
 
-    // 3. Live owner mid-refresh (even 15s old) is NEVER stolen.
+    // 3. Known-live local owner is NEVER stolen even when older than staleLockMs (e.g. 120s > 60s).
     mkdirSync(lockDir, { mode: 0o700 });
-    const liveRecord = { pid: process.pid, host: hostname(), token: "live_owner", createdAtMs: Date.now() - 15_000 };
+    const liveRecord = { pid: process.pid, host: hostname(), token: "live_owner", createdAtMs: Date.now() - 120_000 };
     writeFileSync(join(lockDir, "owner.json"), JSON.stringify(liveRecord));
     let fetchCalled = false;
     await expect(
@@ -262,6 +262,62 @@ describe("codex-auth", () => {
     expect(fetchCalled).toBe(false);
     // Live owner's lock directory and owner.json are untouched.
     expect(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8"))).toEqual(liveRecord);
+  });
+
+  test("contended reclaim guard honors lockTimeoutMs, abort signal, and yields to event loop", async () => {
+    const dir = makeTempDir("codex-auth-reclaim-spin-");
+    const authPath = join(dir, "auth.json");
+    const lockDir = `${authPath}.wrathplus-refresh-lock`;
+    const reclaimDir = `${lockDir}.reclaim`;
+    const nowSec = 1_700_000_000;
+    writeFileSync(
+      authPath,
+      JSON.stringify({ tokens: { access_token: makeJwt({ exp: nowSec + 10 }), refresh_token: "ref_spin" } }),
+      { mode: 0o600 },
+    );
+
+    // Abandoned main lock + live/fresh .reclaim guard held by another contender.
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(
+      join(lockDir, "owner.json"),
+      JSON.stringify({ pid: 999_999, host: hostname(), token: "dead", createdAtMs: Date.now() }),
+    );
+    mkdirSync(reclaimDir, { mode: 0o700 });
+
+    let timerFired = false;
+    const t = setTimeout(() => {
+      timerFired = true;
+    }, 20);
+    const t0 = Date.now();
+    await expect(
+      loadCodexCredentials({
+        authPath,
+        now: () => nowSec,
+        lockTimeoutMs: 60,
+        ownerGraceMs: 2_000,
+        isPidAlive: () => false,
+      }),
+    ).rejects.toThrow("lock timed out");
+    const elapsed = Date.now() - t0;
+    clearTimeout(t);
+    expect(timerFired).toBe(true);
+    expect(elapsed).toBeLessThan(500);
+
+    // Abort signal interrupts promptly even with a long lockTimeoutMs.
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 25);
+    const t1 = Date.now();
+    await expect(
+      loadCodexCredentials({
+        authPath,
+        now: () => nowSec,
+        lockTimeoutMs: 5_000,
+        ownerGraceMs: 5_000,
+        isPidAlive: () => false,
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow("aborted");
+    expect(Date.now() - t1).toBeLessThan(500);
   });
 });
 
@@ -409,17 +465,24 @@ describe("codex-wire", () => {
     ]);
     await expect(readCodexSseTurn(eofAfterDelta)).rejects.toThrow("before terminal response completion");
 
-    // 3. response.incomplete drops partial/observed calls so the driver never executes them.
+    // 3. response.incomplete drops partial/observed calls while preserving token usage accounting.
     const incompleteRes = makeSseResponse([
       {
         type: "response.output_item.added",
         item: { id: "fc_3", type: "function_call", call_id: "c_inc", name: "take_screenshot", arguments: "" },
       },
-      { type: "response.incomplete", response: { status: "incomplete" } },
+      {
+        type: "response.incomplete",
+        response: {
+          status: "incomplete",
+          usage: { input_tokens: 12_000, output_tokens: 8_000, input_tokens_details: { cached_tokens: 2_000 } },
+        },
+      },
     ]);
     const incTurn = await readCodexSseTurn(incompleteRes);
     expect(incTurn.incomplete).toBe(true);
     expect(incTurn.functionCalls).toEqual([]);
+    expect(incTurn.usage).toEqual({ input: 10_000, output: 8_000, cacheRead: 2_000 });
   });
 
   test("preserves latest tool exchange when omitting a 400KB screenshot to meet budget, and rejects unsatisfiable budgets", () => {
@@ -681,8 +744,10 @@ describe("codex driver E2E over real WrathPlus MCP", () => {
       },
     });
 
+    // Even with a 60s sampler interval (no second periodic tick fires), clean shutdown takes one
+    // bounded final sample so quest #54 is deterministically recorded into wrath-session/1.
     const prevSampleInterval = process.env.WRATHPLUS_SESSION_INTERVAL_MS;
-    process.env.WRATHPLUS_SESSION_INTERVAL_MS = "250";
+    process.env.WRATHPLUS_SESSION_INTERVAL_MS = "60000";
     try {
       const driver = createCodexDriver({
         baseUrl: `http://127.0.0.1:${codexServer.port}`,
@@ -853,14 +918,20 @@ describe("codex driver E2E over real WrathPlus MCP", () => {
               type: "response.output_item.added",
               item: { id: "fc_1", type: "function_call", call_id: "c_inc_1", name: "take_screenshot", arguments: "" },
             },
-            { type: "response.incomplete", response: { status: "incomplete" } },
+            {
+              type: "response.incomplete",
+              response: {
+                status: "incomplete",
+                usage: { input_tokens: 12_000, output_tokens: 8_000, input_tokens_details: { cached_tokens: 2_000 } },
+              },
+            },
           ]);
         }
         return makeSseResponse([
           { type: "response.output_text.delta", delta: "Retrying concisely." },
           {
             type: "response.completed",
-            response: { status: "completed", usage: { input_tokens: 50, output: 10 }, output: [] },
+            response: { status: "completed", usage: { input_tokens: 50, output_tokens: 10 }, output: [] },
           },
         ]);
       },
@@ -887,6 +958,7 @@ describe("codex driver E2E over real WrathPlus MCP", () => {
 
       expect(run.turns).toBe(2);
       expect(run.toolCalls).toBe(0);
+      expect(run.tokens).toEqual({ input: 10_050, output: 8_010, cacheRead: 2_000 });
       expect(seenInputs.length).toBe(2);
       const last = seenInputs[1]![seenInputs[1]!.length - 1]!;
       expect(last.type === "message" && last.content[0]?.type === "input_text" && last.content[0].text).toContain(
@@ -1060,5 +1132,29 @@ for await (const chunk of Bun.stdin.stream()) {
       .split("\n")
       .map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(rx.some((m) => m.id === 2 && m.result && typeof m.result === "object")).toBe(true);
+  });
+
+  test("McpStdioClient rejects pending work and marks isAlive=false when server closes stdout while staying alive", async () => {
+    const initReply = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "eof", version: "1" } },
+    });
+    const mcp = await McpStdioClient.connect({
+      mcpEntry: "",
+      command: [
+        "/bin/sh",
+        "-c",
+        `IFS= read -r _init; printf '%s\\n' '${initReply}'; IFS= read -r _notif; IFS= read -r _list; exec 1>&-; IFS= read -r _wait || true`,
+      ],
+      env: {},
+      allowedTools: EVAL_MCP_TOOL_SET,
+    });
+    try {
+      await expect(mcp.listTools()).rejects.toThrow("closed stdout");
+      expect(mcp.isAlive).toBe(false);
+    } finally {
+      await mcp.close();
+    }
   });
 });
