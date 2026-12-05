@@ -18,7 +18,7 @@ function clamp(value: string | null, min: number, max: number, fallback: number)
   return String(value !== null && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback);
 }
 
-async function stream(source: Source, url: URL, signal: AbortSignal): Promise<Response> {
+export async function proxyStream(source: Source, url: URL, signal: AbortSignal): Promise<Response> {
   const query = new URLSearchParams({
     fps: clamp(url.searchParams.get("fps"), 1, 60, 30),
     scale: clamp(url.searchParams.get("scale"), 0.1, 1, 1),
@@ -64,7 +64,7 @@ export async function videoRoute(request: Request, url: URL, home: string, recor
   const id = decodeURIComponent(match[1]!);
   const source = sourceOf(id);
   if (!source) return Response.json({ error: "no such agent" }, { status: 404 });
-  if (match[2] === "stream") return match[3] ? null : stream(source, url, request.signal);
+  if (match[2] === "stream") return match[3] ? null : proxyStream(source, url, request.signal);
   if (!match[3]) return Response.json({ clips: listClips(home, id), ...recorder.status(id) });
   const name = decodeURIComponent(match[3]);
   const file = clipFile(home, id, name);

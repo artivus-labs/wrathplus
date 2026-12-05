@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { NORTHSHIRE_EVAL_ID, readEvalRun, scoreSessionDir } from "../../console/server/evals.ts";
+import { NORTHSHIRE_EVAL_ID, readEvalRun, scoreSessionDir, writeEvalRun } from "../../console/server/evals.ts";
+import { appendEvalActivity, writeEvalClientLink } from "../../console/server/eval-live.ts";
 import { serveDashboard } from "../src/dashboard.ts";
 import { tokenFile } from "../src/env.ts";
 import { runAgent } from "../src/index.ts";
@@ -1403,6 +1404,116 @@ describe("eval runner and console API", () => {
       expect(persisted?.score?.passed).toBe(true);
     } finally {
       srv.stop(true);
+    }
+  });
+
+  test("console proxies live eval status, frame, stream, nearby, and activity only while running (without leaking token)", async () => {
+    const home = makeTmp();
+    const token = "eval-live-secret-tok-1234";
+    const tokFile = join(home, "eval-tok");
+    writeFileSync(tokFile, `${token}\n`, { mode: 0o600 });
+
+    const client = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
+        const u = new URL(req.url);
+        if (u.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            player: { name: "Sonnetbase", level: 2, class: "PALADIN", class_name: "Paladin", health: 80, health_max: 100, power: 50, power_max: 90, dead: false, combat: false, zone: "Elwynn Forest", subzone: "Northshire Valley" },
+            world: { map: 0, x: -8949, y: -132, z: 83, facing: 0, zone_id: 12, area_id: 9 },
+          });
+        }
+        if (u.pathname === "/screenshot") {
+          return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+            headers: { "Content-Type": "image/jpeg", "X-Agent-Frame": JSON.stringify({ width: 640, height: 360 }) },
+          });
+        }
+        if (u.pathname === "/nearby") {
+          return Response.json({
+            me: { map: 0, x: -8949, y: -132, z: 83, facing: 0 },
+            yards: 120,
+            total: 1,
+            truncated: false,
+            objects: [{ guid: "0x99", kind: "unit", name: "Deputy Willem", level: 5, reaction: "friendly", dead: false, critter: false, npc: ["quest"], quest: "available", x: -8920, y: -120, z: 82 }],
+          });
+        }
+        if (u.pathname === "/stream") {
+          return new Response("--frame\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xd9\r\n", {
+            headers: { "Content-Type": "multipart/x-mixed-replace; boundary=frame" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const runId = "northshire-goldshire-claude-sonnet-liveprobe";
+    writeEvalRun(home, {
+      id: runId,
+      evalId: NORTHSHIRE_EVAL_ID,
+      lane: "wrathplus",
+      driver: "claude",
+      model: "sonnet",
+      contract: "wrathbench",
+      autoplay: false,
+      standard: true,
+      status: "running",
+      endReason: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      maxDurationMs: 5_400_000,
+      character: { name: "Sonnetbase", race: "Human", class: "PALADIN" },
+      agentId: null,
+      turns: 2,
+      toolCalls: 3,
+      costUsd: 0,
+      tokens: null,
+      hasSession: false,
+    });
+    writeEvalClientLink(home, runId, { url: `http://127.0.0.1:${client.port}`, tokenFile: tokFile });
+    appendEvalActivity(home, runId, { ts: Date.now(), kind: "planner", text: "Talking to Deputy Willem." });
+
+    const dash = serveDashboard(0, { home });
+    try {
+      const base = `http://127.0.0.1:${dash.port}`;
+      const liveRes = await fetch(`${base}/api/evals/${runId}/live`);
+      expect(liveRes.status).toBe(200);
+      const liveText = await liveRes.text();
+      expect(liveText).not.toContain(token);
+      const liveBody = JSON.parse(liveText) as { live: boolean; badge: string; status: { player: { name: string } }; activity: { text: string }[] };
+      expect(liveBody.live).toBe(true);
+      expect(liveBody.badge).toBe("world");
+      expect(liveBody.status.player.name).toBe("Sonnetbase");
+      expect(liveBody.activity[0]?.text).toBe("Talking to Deputy Willem.");
+
+      const frameRes = await fetch(`${base}/api/evals/${runId}/frame?scale=0.5`);
+      expect(frameRes.status).toBe(200);
+      expect(frameRes.headers.get("content-type")).toBe("image/jpeg");
+
+      const streamRes = await fetch(`${base}/api/evals/${runId}/stream?scale=0.5`);
+      expect(streamRes.status).toBe(200);
+      expect(streamRes.headers.get("content-type")).toContain("multipart/x-mixed-replace");
+      await streamRes.body?.cancel();
+
+      const nearRes = await fetch(`${base}/api/evals/${runId}/nearby?yards=120`);
+      expect(nearRes.status).toBe(200);
+      const nearBody = (await nearRes.json()) as { state: string; units: { name: string }[] };
+      expect(nearBody.state).toBe("ok");
+      expect(nearBody.units[0]?.name).toBe("Deputy Willem");
+
+      // Once run completes, live frame/stream stop proxying (404) while activity remains readable.
+      writeEvalRun(home, { ...readEvalRun(home, runId)!.run, status: "passed", endedAt: new Date().toISOString() });
+      const afterFrame = await fetch(`${base}/api/evals/${runId}/frame?scale=0.5`);
+      expect(afterFrame.status).toBe(404);
+      const afterLive = (await (await fetch(`${base}/api/evals/${runId}/live`)).json()) as { live: boolean; activity: { text: string }[] };
+      expect(afterLive.live).toBe(false);
+      expect(afterLive.activity[0]?.text).toBe("Talking to Deputy Willem.");
+    } finally {
+      dash.stop(true);
+      client.stop(true);
     }
   });
 });

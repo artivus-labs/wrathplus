@@ -21,6 +21,7 @@ import {
   type EvalRunRecord,
   type EvalScore,
 } from "../../../console/server/evals.ts";
+import { appendEvalActivity, writeEvalClientLink } from "../../../console/server/eval-live.ts";
 import { loadAttached } from "../agent-config.ts";
 import { acquireClientLock, canonicalClientUrl, clearRunning, loadAgents, markRunning, runningOf, urlOf } from "../manager.ts";
 import { claudeDriver } from "./drivers/claude.ts";
@@ -41,6 +42,8 @@ export interface RunEvalOptions {
   effort?: "low" | "medium" | "high" | "max";
   url: string;
   token: string;
+  /** Optional path to the client token file (stored server-side only in `client.json` for live Console streaming). */
+  tokenFile?: string | null;
   /** Optional Console/Manager agent id (acquires shared `running.json` lock when managed). */
   agentId?: string | null;
   /** Enforced contract mode (`wrathbench` by default; pass null only for explicit debug runs). */
@@ -300,6 +303,7 @@ async function ensureReadyInWorld(
   const deadline = Date.now() + 90_000;
   let createdFresh = false;
   let entered = false;
+  let zoneWaitTries = 0;
 
   while (Date.now() < deadline) {
     const res = await clientGet(options.url, options.token, contract, "/status");
@@ -317,6 +321,11 @@ async function ensureReadyInWorld(
         log("[eval] skipping intro cinematic");
         await clientLua(options.url, options.token, contract, "if StopCinematic then StopCinematic() end; return true").catch(() => {});
         await Bun.sleep(1_000);
+        continue;
+      }
+      if (entered && status.world && (status.world.zone_id == null || status.world.area_id == null) && zoneWaitTries < 16) {
+        zoneWaitTries++;
+        await Bun.sleep(250);
         continue;
       }
       return { status, createdFresh };
@@ -507,6 +516,19 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       hasSession: false,
     };
     writeEvalRun(options.home, runRecord);
+    writeEvalClientLink(options.home, runId, {
+      url: options.url,
+      tokenFile: options.tokenFile ?? null,
+      agentId: options.agentId ?? null,
+    });
+    const recordLog = (line: string) => {
+      log(line);
+      const trimmed = line.trim();
+      if (!trimmed || /^\[mcp\]/.test(trimmed) || /^\[[a-z0-9_-]+\]\s+turn\s+\d+\s+->/i.test(trimmed)) return;
+      const isEval = trimmed.startsWith("[eval]");
+      const text = trimmed.replace(/^\[[a-z0-9_-]+\]\s*/i, "");
+      if (text) appendEvalActivity(options.home, runId, { ts: Date.now(), kind: isEval ? "eval" : "planner", text });
+    };
 
     // Live gameplay metrics accumulator.
     // On standard runs (verified 0 completed quests at start), baseline is empty; on allowExisting
@@ -758,7 +780,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       writeEvalRun(options.home, runRecord);
     };
 
-    log(
+    recordLog(
       `[eval] starting ${runId} (${evalId}) driver=${driver.id} model=${options.model} ` +
         `autoplay=${autoplay ? "on" : "off"} standard=${standard ? "yes" : "no"} cap=${(maxDurationMs / 60_000).toFixed(1)}m` +
         `${createdFresh ? " (fresh char created)" : ""}`,
@@ -795,7 +817,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           signal: abortController.signal,
           latestScore: () => latestScore,
           onProgress,
-          log,
+          log: recordLog,
         });
       }
     } catch (err) {

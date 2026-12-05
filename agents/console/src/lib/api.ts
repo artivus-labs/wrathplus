@@ -1,5 +1,5 @@
 import { type LogQuery, logQuery } from "./logfeed";
-import type { AgentInput, AgentSummary, AttachInput, EvalRunView, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, MapsAnswer, NearbyAnswer, QuestLog, Recordings, RulesAnswer } from "./types";
+import type { AgentInput, AgentSummary, AttachInput, EvalLiveView, EvalRunView, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, MapsAnswer, NearbyAnswer, QuestLog, Recordings, RulesAnswer } from "./types";
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -64,4 +64,8 @@ export const api = {
   /** Recorded eval runs and rubric scores (`<state home>/evals/`). */
   evals: () => get<EvalRunView[]>("/api/evals"),
   evalRun: (id: string) => get<EvalRunView>(`/api/evals/${at(id)}`),
+  evalLive: (id: string, limit = 80) => get<EvalLiveView>(`/api/evals/${at(id)}/live?limit=${limit}`),
+  evalFrame: (id: string, scale: number) => `/api/evals/${at(id)}/frame?scale=${scale}`,
+  evalStream: (id: string, scale: number) => `/api/evals/${at(id)}/stream?scale=${scale}&fps=30&quality=75`,
+  evalNearby: (id: string, yards: number) => get<NearbyAnswer>(`/api/evals/${at(id)}/nearby?yards=${yards}`),
 };

@@ -1,8 +1,16 @@
 import type { EvalRunRecord, EvalRunStatus, EvalRunView, EvalScore, RubricComponent } from "../../server/evals";
+import type { EvalActivityItem } from "../../server/eval-live";
 import type { LogSource } from "../../server/log-source";
 import type { MapsAnswer } from "../../server/maps";
 import type { NearbyAnswer, NearbyUnit } from "../../server/nearby";
-export type { EvalRunRecord, EvalRunStatus, EvalRunView, EvalScore, LogSource, MapsAnswer, NearbyAnswer, NearbyUnit, RubricComponent };
+export type { EvalActivityItem, EvalRunRecord, EvalRunStatus, EvalRunView, EvalScore, LogSource, MapsAnswer, NearbyAnswer, NearbyUnit, RubricComponent };
+
+export interface EvalLiveView {
+  live: boolean;
+  badge: Badge;
+  status: Status | null;
+  activity: EvalActivityItem[];
+}
 
 // The console API's shapes (served by agents/example/src/dashboard.ts). `Status` is the client's
 // control-port `GET /status` body, passed through verbatim.

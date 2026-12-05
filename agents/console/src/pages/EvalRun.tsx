@@ -1,10 +1,27 @@
 import { A, useParams } from "@solidjs/router";
-import { createResource, For, onCleanup, Show } from "solid-js";
+import { createMemo, createResource, createSignal, For, onCleanup, Show } from "solid-js";
+import { Meter, powerKind } from "../components/Bits";
+import { Frame } from "../components/Frame";
+import { Icon } from "../components/Icon";
+import { ZoneMap } from "../components/ZoneMap";
 import { api } from "../lib/api";
-import { compact, model as fmtModel, money } from "../lib/format";
-import type { EvalRunStatus, RubricComponent } from "../lib/types";
+import { ago, compact, model as fmtModel, money } from "../lib/format";
+import type { EvalActivityItem, EvalRunStatus, RubricComponent } from "../lib/types";
 
-const REFRESH_MS = 3000;
+const REFRESH_MS = 2000;
+const EVAL_FEED_URLS = { stream: api.evalStream, frame: api.evalFrame };
+
+type ActivityFilter = "all" | "milestones" | "tools";
+
+const ACT_META: Record<EvalActivityItem["kind"], { label: string; icon: string; tone: string }> = {
+  planner: { label: "Agent", icon: "brain", tone: "info" },
+  tool: { label: "Tool", icon: "tool", tone: "dim" },
+  quest: { label: "Quest", icon: "scroll", tone: "ok" },
+  level: { label: "Level", icon: "up", tone: "gold" },
+  death: { label: "Death", icon: "skull", tone: "err" },
+  zone: { label: "Area", icon: "pin", tone: "info" },
+  eval: { label: "Eval", icon: "flag", tone: "warn" },
+};
 
 function fmtDuration(ms: number | null | undefined): string {
   if (ms == null) return "–";
@@ -27,9 +44,16 @@ function statusPill(status: EvalRunStatus): { label: string; tone: string } {
 export default function EvalRun() {
   const params = useParams();
   const [view, { refetch }] = createResource(() => params.id, (id) => api.evalRun(id));
+  const [live, { refetch: refetchLive }] = createResource(() => params.id, (id) => api.evalLive(id, 100));
+  const [now, setNow] = createSignal(Date.now());
+  const [filter, setFilter] = createSignal<ActivityFilter>("all");
 
   const poll = setInterval(() => {
-    if (view.latest?.run.status === "running") refetch();
+    setNow(Date.now());
+    if (view.latest?.run.status === "running") {
+      void refetch();
+      void refetchLive();
+    }
   }, REFRESH_MS);
   onCleanup(() => clearInterval(poll));
 
@@ -45,6 +69,26 @@ export default function EvalRun() {
     ];
   };
 
+  const mapTarget = createMemo(() => {
+    const run = view.latest?.run;
+    const lv = live.latest;
+    const id = run?.id ?? params.id ?? "";
+    return {
+      id,
+      name: run?.character?.name ?? run?.model ?? id,
+      badge: lv?.badge ?? ("offline" as const),
+      status: lv?.status ?? null,
+    };
+  });
+
+  const filteredActivity = createMemo(() => {
+    const items = live.latest?.activity ?? [];
+    const f = filter();
+    if (f === "tools") return items.filter((i) => i.kind === "tool");
+    if (f === "milestones") return items.filter((i) => i.kind !== "tool");
+    return items;
+  });
+
   return (
     <div class="page eval-detail">
       <p class="crumb"><A href="/evals">← All evals</A></p>
@@ -57,6 +101,9 @@ export default function EvalRun() {
         const run = () => v().run;
         const score = () => v().score;
         const pill = () => statusPill(run().status);
+        const player = () => live.latest?.status?.player ?? null;
+        const isLive = () => Boolean(live.latest?.live);
+        const showVideo = () => run().status === "running" || isLive();
         return (
           <>
             <header class="page-head">
@@ -64,6 +111,7 @@ export default function EvalRun() {
                 <p class="eyebrow">
                   <code>{run().evalId}</code> · {run().lane} lane
                   <Show when={run().contract}> · contract: {run().contract}</Show>
+                  <Show when={run().standard === false}> · non-standard</Show>
                 </p>
                 <h1 class="display eval-title">
                   {fmtModel(run().model)}
@@ -84,6 +132,86 @@ export default function EvalRun() {
                 </div>
               </Show>
             </header>
+
+            <div class="ov eval-ov">
+              <div class="ov-main">
+                <Show when={showVideo()}>
+                  <Frame a={mapTarget()} urls={EVAL_FEED_URLS} now={now()} />
+                </Show>
+
+                <section class="panel eval-activity">
+                  <header class="panel-head">
+                    <h2>Live activity stream</h2>
+                    <div class="eval-act-tabs">
+                      <button classList={{ on: filter() === "all" }} onClick={() => setFilter("all")}>All</button>
+                      <button classList={{ on: filter() === "milestones" }} onClick={() => setFilter("milestones")}>Milestones</button>
+                      <button classList={{ on: filter() === "tools" }} onClick={() => setFilter("tools")}>Tool calls</button>
+                    </div>
+                  </header>
+                  <Show
+                    when={filteredActivity().length > 0}
+                    fallback={
+                      <p class="empty-line">
+                        {run().status === "running"
+                          ? "Waiting for agent activity (tool calls, narration, quest events)…"
+                          : "No recorded activity for this run."}
+                      </p>
+                    }
+                  >
+                    <ol class="timeline eval-act-list">
+                      <For each={filteredActivity()}>{(item) => {
+                        const meta = ACT_META[item.kind];
+                        return (
+                          <li class={`tl tl-${item.error ? "err" : meta.tone}`} classList={{ mono: item.kind === "tool" }}>
+                            <span class="tl-icon"><Icon name={meta.icon} size={13} /></span>
+                            <div class="tl-body">
+                              <span class="tl-meta">
+                                <b>{meta.label}</b>
+                                <time title={item.at}>{ago(item.at, now())}</time>
+                              </span>
+                              <p>{item.text}</p>
+                              <Show when={item.detail}>
+                                <p class="eval-act-detail" classList={{ bad: Boolean(item.error) }}>{item.detail}</p>
+                              </Show>
+                            </div>
+                          </li>
+                        );
+                      }}</For>
+                    </ol>
+                  </Show>
+                </section>
+              </div>
+
+              <div class="ov-side">
+                <ZoneMap a={mapTarget()} nearby={api.evalNearby} showOthers={false} />
+                <Show when={player() && player()!.health_max > 0}>
+                  <section class="panel eval-vitals">
+                    <header class="panel-head">
+                      <h2>{player()!.name}</h2>
+                      <span class="dim small">
+                        Lv {player()!.level} {player()!.class_name || player()!.class}
+                        <Show when={player()!.combat}> · <b class="bad">In combat</b></Show>
+                      </span>
+                    </header>
+                    <div class="eval-meters">
+                      <Meter kind="hp" label="Health" value={player()!.health} max={player()!.health_max} />
+                      <Meter
+                        kind={powerKind(player()!.class).kind}
+                        label={powerKind(player()!.class).label}
+                        value={player()!.power}
+                        max={player()!.power_max}
+                      />
+                    </div>
+                    <div class="eval-vital-row">
+                      <span><span class="dim">Target:</span> {player()!.target ?? <span class="dim">None</span>}</span>
+                      <span class="dim small">
+                        {player()!.subzone ? `${player()!.subzone}, ` : ""}{player()!.zone}
+                      </span>
+                    </div>
+                  </section>
+                </Show>
+              </div>
+            </div>
 
             <div class="eval-grid">
               <section class="eval-card">

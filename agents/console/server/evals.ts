@@ -328,7 +328,7 @@ export function scoreNorthshire(metrics: EvalMetrics, now = new Date()): EvalSco
 
 const SEG_RE = /^(\d{13})(?:-(\d+))?\.jsonl(\.zst)?$/;
 
-function readStreamRows(sessionDir: string, stream: "trace" | "events" | "calls"): Record<string, unknown>[] {
+export function readStreamRows(sessionDir: string, stream: "trace" | "events" | "calls"): Record<string, unknown>[] {
   const dir = join(sessionDir, stream);
   if (!existsSync(dir)) return [];
   const files = readdirSync(dir)

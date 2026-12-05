@@ -45,7 +45,11 @@ export function unitClass(u: NearbyUnit): UnitClass {
 }
 const QUEST_MARK: Record<string, string> = { available: "!", reward: "?", incomplete: "?", available_low: "!" };
 
-export function ZoneMap(p: { a: AgentSummary }) {
+export function ZoneMap(p: {
+  a: Pick<AgentSummary, "id" | "name" | "badge" | "status">;
+  nearby?: (id: string, yards: number) => Promise<NearbyAnswer>;
+  showOthers?: boolean;
+}) {
   const navigate = useNavigate();
   const { maps, mutate } = useMaps();
   const index = () => maps.latest?.index ?? null;
@@ -55,9 +59,11 @@ export function ZoneMap(p: { a: AgentSummary }) {
   const cont = createMemo(() => continentOf(index(), world()));
   const area = () => zone() ?? cont()?.area ?? null;
   const live = () => p.a.badge !== "offline" && p.a.badge !== "stale";
+  const fetchNearby = () => p.nearby ?? api.nearby;
+  const showOthers = () => p.showOthers ?? true;
 
   // The other agents, for those on the same map; and what the client sees around it.
-  const [others, { refetch: refetchOthers }] = createResource(api.agents);
+  const [others, { refetch: refetchOthers }] = createResource(showOthers, (on) => (on ? api.agents() : Promise.resolve([])));
   // `/nearby` belongs to the agent and the map it was asked on (`NearbyFeed`): a switch drops what
   // is held, and an answer to a request from before the switch, or from somewhere else, is ignored.
   const feed = new NearbyFeed();
@@ -76,7 +82,7 @@ export function ZoneMap(p: { a: AgentSummary }) {
     if (!ticket || document.hidden || !live() || inFlight === ticket.generation) return;
     inFlight = ticket.generation;
     try {
-      const answer = await api.nearby(ticket.identity.agent, YARDS);
+      const answer = await fetchNearby()(ticket.identity.agent, YARDS);
       if (feed.land(ticket, answer, untrack(world))) {
         setNear(answer);
         setHoverUnit((h) => (h && answer.units.find((u) => u.guid === h.guid)) || null);
@@ -88,11 +94,11 @@ export function ZoneMap(p: { a: AgentSummary }) {
     }
   };
   queueMicrotask(() => void ask());
-  const timers = [setInterval(ask, NEARBY_MS), setInterval(() => refetchOthers(), OTHERS_MS)];
+  const timers = [setInterval(ask, NEARBY_MS), ...(showOthers() ? [setInterval(() => refetchOthers(), OTHERS_MS)] : [])];
   onCleanup(() => timers.forEach(clearInterval));
 
   const agentNames = createMemo(() => new Set((others.latest ?? []).map((o) => o.status?.player?.name).filter((n): n is string => !!n)));
-  const mates = createMemo(() => (others.latest ?? []).filter((o) => o.id !== p.a.id && o.status?.world && o.status.world.map === world()?.map));
+  const mates = createMemo(() => (showOthers() ? (others.latest ?? []).filter((o) => o.id !== p.a.id && o.status?.world && o.status.world.map === world()?.map) : []));
   const units = createMemo(() => (near()?.state === "ok" ? near()!.units : []).filter((u) => !(u.kind === "player" && agentNames().has(u.name ?? ""))));
 
   const [marksRev, setMarksRev] = createSignal(0);
