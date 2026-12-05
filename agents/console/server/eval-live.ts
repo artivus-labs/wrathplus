@@ -50,42 +50,48 @@ const AREA_NAMES: Record<number, string> = {
   87: "Goldshire",
 };
 
-function isLoopbackHttpUrl(raw: string): boolean {
+export function normalizeLoopbackOrigin(raw: string): string | null {
   try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (parsed.pathname !== "/" && parsed.pathname !== "") return null;
     const host = parsed.hostname.toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") return null;
+    return parsed.origin;
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** Save a server-private pointer to the eval's control client (url + tokenFile path, never raw token). */
+/** Save a server-private pointer to the eval's control client (normalized origin + tokenFile path, never raw token). */
 export function writeEvalClientLink(home: string, runId: string, link: EvalClientLink): void {
-  if (!isLoopbackHttpUrl(link.url)) return;
+  const origin = normalizeLoopbackOrigin(link.url);
+  if (!origin) return;
   const dir = evalRunDir(home, runId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, "client.json");
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(
     tmp,
-    `${JSON.stringify({ url: link.url, tokenFile: link.tokenFile ?? null, agentId: link.agentId ?? null }, null, 2)}\n`,
+    `${JSON.stringify({ url: origin, tokenFile: link.tokenFile ?? null, agentId: link.agentId ?? null }, null, 2)}\n`,
     { mode: 0o600 },
   );
   renameSync(tmp, path);
 }
 
-/** Read the private client link for an eval run (returns null if missing or non-loopback). */
+/** Read the private client link for an eval run (returns null if missing or not a strict loopback origin). */
 export function readEvalClientLink(home: string, runId: string): EvalClientLink | null {
   if (!/^[A-Za-z0-9._-]+$/.test(runId)) return null;
   const path = join(evalRunDir(home, runId), "client.json");
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<EvalClientLink>;
-    if (typeof parsed.url !== "string" || !isLoopbackHttpUrl(parsed.url)) return null;
+    if (typeof parsed.url !== "string") return null;
+    const origin = normalizeLoopbackOrigin(parsed.url);
+    if (!origin) return null;
     return {
-      url: parsed.url,
+      url: origin,
       tokenFile: typeof parsed.tokenFile === "string" && parsed.tokenFile.trim() ? parsed.tokenFile.trim() : null,
       agentId: typeof parsed.agentId === "string" && parsed.agentId.trim() ? parsed.agentId.trim() : null,
     };

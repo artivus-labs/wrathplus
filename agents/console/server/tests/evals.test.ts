@@ -299,10 +299,18 @@ describe("wrath-session/1 scorer and eval store", () => {
     const t0 = 1_796_000_000_000;
     const stem = String(Math.floor(t0 / 300_000) * 300_000).padStart(13, "0");
 
-    // Loopback client link round-trips; non-loopback URL is rejected.
-    writeEvalClientLink(home, runId, { url: "https://example.com:17985", tokenFile: "/tmp/tok" });
-    expect(readEvalClientLink(home, runId)).toBeNull();
-    writeEvalClientLink(home, runId, { url: "http://127.0.0.1:17985", tokenFile: "/tmp/tok", agentId: null });
+    // Loopback origin-only validation: reject non-loopback, userinfo, query, fragment, or path; normalize trailing slash.
+    for (const bad of [
+      "https://example.com:17985",
+      "http://user:secret@127.0.0.1:17985",
+      "http://127.0.0.1:17985/?token=leak",
+      "http://127.0.0.1:17985/#frag",
+      "http://127.0.0.1:17985/prefix",
+    ]) {
+      writeEvalClientLink(home, runId, { url: bad, tokenFile: "/tmp/tok" });
+      expect(readEvalClientLink(home, runId)).toBeNull();
+    }
+    writeEvalClientLink(home, runId, { url: "http://127.0.0.1:17985/", tokenFile: "/tmp/tok", agentId: null });
     expect(readEvalClientLink(home, runId)).toEqual({ url: "http://127.0.0.1:17985", tokenFile: "/tmp/tok", agentId: null });
 
     appendEvalActivity(home, runId, { ts: t0 + 1000, kind: "planner", text: "Heading to Deputy Willem." });

@@ -18,27 +18,103 @@ function clamp(value: string | null, min: number, max: number, fallback: number)
   return String(value !== null && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback);
 }
 
-export async function proxyStream(source: Source, url: URL, signal: AbortSignal): Promise<Response> {
+export async function proxyStream(
+  source: Source,
+  url: URL,
+  signal: AbortSignal,
+  keepAlive?: () => boolean,
+  checkMs = 250,
+): Promise<Response> {
   const query = new URLSearchParams({
     fps: clamp(url.searchParams.get("fps"), 1, 60, 30),
     scale: clamp(url.searchParams.get("scale"), 0.1, 1, 1),
     quality: clamp(url.searchParams.get("quality"), 30, 95, 75),
   });
+  const streamAbort = new AbortController();
+  const onReqAbort = () => streamAbort.abort();
+  if (signal.aborted) streamAbort.abort();
+  else signal.addEventListener("abort", onReqAbort, { once: true });
+
   let upstream: Response;
   try {
-    upstream = await openStream(source, query, signal);
+    upstream = await openStream(source, query, streamAbort.signal);
   } catch {
+    signal.removeEventListener("abort", onReqAbort);
     return Response.json({ error: "the client did not answer" }, { status: 502 });
   }
   if (!upstream.ok && (await screenshotsInstead(upstream))) {
+    signal.removeEventListener("abort", onReqAbort);
     return Response.json({ error: "this client has no frame stream for this page", fallback: true }, { status: 404 });
   }
   if (!upstream.ok || !upstream.body) {
+    signal.removeEventListener("abort", onReqAbort);
     await upstream.body?.cancel().catch(() => {});
     return Response.json({ error: `the client answered ${upstream.status}` }, { status: 502 });
   }
-  return new Response(upstream.body, {
-    headers: { "Content-Type": upstream.headers.get("Content-Type") ?? "multipart/x-mixed-replace", "Cache-Control": "no-store", "X-Accel-Buffering": "no" },
+  if (keepAlive && !keepAlive()) {
+    streamAbort.abort();
+    signal.removeEventListener("abort", onReqAbort);
+    await upstream.body.cancel().catch(() => {});
+    return Response.json({ error: "eval client not live" }, { status: 404 });
+  }
+
+  const reader = upstream.body.getReader();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  const finish = (controller?: ReadableStreamDefaultController<Uint8Array>) => {
+    if (closed) return;
+    closed = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+    signal.removeEventListener("abort", onReqAbort);
+    if (!streamAbort.signal.aborted) streamAbort.abort();
+    void reader.cancel().catch(() => {});
+    if (controller) {
+      try {
+        controller.close();
+      } catch {
+        // Already closed.
+      }
+    }
+  };
+
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const stop = () => finish(controller);
+      streamAbort.signal.addEventListener("abort", stop, { once: true });
+      if (keepAlive) {
+        timer = setInterval(() => {
+          if (!keepAlive()) stop();
+        }, checkMs);
+      }
+      void (async () => {
+        try {
+          while (!closed && !streamAbort.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done || closed || streamAbort.signal.aborted) break;
+            if (keepAlive && !keepAlive()) break;
+            if (value) controller.enqueue(value);
+          }
+        } catch {
+          // Upstream aborted or closed.
+        } finally {
+          finish(controller);
+        }
+      })();
+    },
+    cancel() {
+      finish();
+    },
+  });
+
+  return new Response(body, {
+    headers: {
+      "Content-Type": upstream.headers.get("Content-Type") ?? "multipart/x-mixed-replace",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+    },
   });
 }
 

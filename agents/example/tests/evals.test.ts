@@ -1516,4 +1516,282 @@ describe("eval runner and console API", () => {
       client.stop(true);
     }
   });
+
+  test("already-open MJPEG stream terminates with downstream EOF and upstream abort on eval completion", async () => {
+    const home = makeTmp();
+    const token = "eval-stream-eof-tok";
+    const tokFile = join(home, "stream-tok");
+    writeFileSync(tokFile, `${token}\n`, { mode: 0o600 });
+
+    let upstreamAborted = false;
+    let markAborted!: () => void;
+    const abortedPromise = new Promise<void>((resolve) => {
+      markAborted = resolve;
+    });
+    const timers: ReturnType<typeof setInterval>[] = [];
+
+    const client = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
+        const u = new URL(req.url);
+        if (u.pathname === "/stream") {
+          const enc = new TextEncoder();
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const sendChunk = () => {
+                try {
+                  controller.enqueue(enc.encode("--frame\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xd9\r\n"));
+                } catch {
+                  // closed
+                }
+              };
+              sendChunk();
+              const t = setInterval(sendChunk, 30);
+              timers.push(t);
+              req.signal.addEventListener(
+                "abort",
+                () => {
+                  clearInterval(t);
+                  upstreamAborted = true;
+                  markAborted();
+                  try {
+                    controller.close();
+                  } catch {
+                    // closed
+                  }
+                },
+                { once: true },
+              );
+            },
+            cancel() {
+              upstreamAborted = true;
+              markAborted();
+            },
+          });
+          return new Response(body, { headers: { "Content-Type": "multipart/x-mixed-replace; boundary=frame" } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const runId = "northshire-goldshire-claude-sonnet-streameof";
+    writeEvalRun(home, {
+      id: runId,
+      evalId: NORTHSHIRE_EVAL_ID,
+      lane: "wrathplus",
+      driver: "claude",
+      model: "sonnet",
+      contract: "wrathbench",
+      autoplay: false,
+      standard: true,
+      status: "running",
+      endReason: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      maxDurationMs: 5_400_000,
+      character: { name: "Sonnetbase", race: "Human", class: "PALADIN" },
+      agentId: null,
+      turns: 1,
+      toolCalls: 1,
+      costUsd: 0,
+      tokens: null,
+      hasSession: false,
+    });
+    writeEvalClientLink(home, runId, { url: `http://127.0.0.1:${client.port}`, tokenFile: tokFile });
+
+    const dash = serveDashboard(0, { home });
+    try {
+      const res = await fetch(`http://127.0.0.1:${dash.port}/api/evals/${runId}/stream?scale=0.5`);
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      expect(first.value!.length).toBeGreaterThan(0);
+
+      // Complete the eval while the MJPEG reader is still open; must observe clean EOF and upstream abort.
+      writeEvalRun(home, { ...readEvalRun(home, runId)!.run, status: "passed", endedAt: new Date().toISOString() });
+
+      const drain = (async () => {
+        for (;;) {
+          const { done } = await reader.read();
+          if (done) return "eof";
+        }
+      })();
+      const outcome = await Promise.race([drain, Bun.sleep(1500).then(() => "timeout")]);
+      expect(outcome).toBe("eof");
+      await Promise.race([abortedPromise, Bun.sleep(1000)]);
+      expect(upstreamAborted).toBe(true);
+    } finally {
+      for (const t of timers) clearInterval(t);
+      dash.stop(true);
+      client.stop(true);
+    }
+  });
+
+  test("retargeting a mutable attached agent id never redirects eval live proxy to another client", async () => {
+    const home = makeTmp();
+    const tokA = "eval-pinned-a-token";
+    const tokB = "eval-other-b-token";
+    const tokAFile = join(home, "tok-a");
+    const tokBFile = join(home, "tok-b");
+    writeFileSync(tokAFile, `${tokA}\n`, { mode: 0o600 });
+    writeFileSync(tokBFile, `${tokB}\n`, { mode: 0o600 });
+
+    let bRequests = 0;
+    const clientA = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (req.headers.get("authorization") !== `Bearer ${tokA}`) return new Response("unauthorized", { status: 401 });
+        const u = new URL(req.url);
+        if (u.pathname === "/status") {
+          return Response.json({ state: "InWorld", in_world: true, player: { name: "CharA", level: 2, class: "PALADIN" }, world: { map: 0, x: -8949, y: -132, z: 83, facing: 0, zone_id: 12, area_id: 9 } });
+        }
+        if (u.pathname === "/screenshot") return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { headers: { "Content-Type": "image/jpeg" } });
+        if (u.pathname === "/nearby") return Response.json({ me: { map: 0, x: -8949, y: -132, z: 83, facing: 0 }, yards: 120, total: 0, truncated: false, objects: [] });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const clientB = Bun.serve({
+      port: 0,
+      fetch() {
+        bRequests++;
+        return Response.json({ state: "InWorld", in_world: true, player: { name: "CharB", level: 60, class: "WARRIOR" } });
+      },
+    });
+
+    // Register attached id "retarget-eval" pointing at client B (simulating retargeting after eval started on A).
+    mkdirSync(join(home, "agents"), { recursive: true });
+    writeFileSync(
+      join(home, "agents", "attached.json"),
+      JSON.stringify([{ id: "retarget-eval", name: "Retargeted", url: `http://127.0.0.1:${clientB.port}`, tokenFile: tokBFile }]),
+    );
+
+    const runWithTok = "eval-pinned-with-tok";
+    const runWithoutTok = "eval-pinned-registry-only";
+    for (const id of [runWithTok, runWithoutTok]) {
+      writeEvalRun(home, {
+        id,
+        evalId: NORTHSHIRE_EVAL_ID,
+        lane: "wrathplus",
+        driver: "claude",
+        model: "sonnet",
+        contract: "wrathbench",
+        autoplay: false,
+        standard: true,
+        status: "running",
+        endReason: null,
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        maxDurationMs: 5_400_000,
+        character: { name: "CharA", race: "Human", class: "PALADIN" },
+        agentId: "retarget-eval",
+        turns: 1,
+        toolCalls: 1,
+        costUsd: 0,
+        tokens: null,
+        hasSession: false,
+      });
+    }
+    writeEvalClientLink(home, runWithTok, { url: `http://127.0.0.1:${clientA.port}`, tokenFile: tokAFile, agentId: "retarget-eval" });
+    writeEvalClientLink(home, runWithoutTok, { url: `http://127.0.0.1:${clientA.port}`, tokenFile: null, agentId: "retarget-eval" });
+
+    const dash = serveDashboard(0, { home });
+    try {
+      const base = `http://127.0.0.1:${dash.port}`;
+      // Case 1: pinned tokenFile still resolves A, never B.
+      const live1 = (await (await fetch(`${base}/api/evals/${runWithTok}/live`)).json()) as { live: boolean; status: { player: { name: string } } };
+      expect(live1.live).toBe(true);
+      expect(live1.status.player.name).toBe("CharA");
+      expect((await fetch(`${base}/api/evals/${runWithTok}/frame`)).status).toBe(200);
+      expect((await fetch(`${base}/api/evals/${runWithTok}/nearby`)).status).toBe(200);
+
+      // Case 2: registry id retargeted to B without matching pinned URL fails closed (zero requests to B).
+      const live2 = (await (await fetch(`${base}/api/evals/${runWithoutTok}/live`)).json()) as { live: boolean };
+      expect(live2.live).toBe(false);
+      expect((await fetch(`${base}/api/evals/${runWithoutTok}/frame`)).status).toBe(404);
+      expect((await fetch(`${base}/api/evals/${runWithoutTok}/stream`)).status).toBe(404);
+      const near2 = (await (await fetch(`${base}/api/evals/${runWithoutTok}/nearby`)).json()) as { state: string };
+      expect(near2.state).toBe("offline");
+      expect(bRequests).toBe(0);
+    } finally {
+      dash.stop(true);
+      clientA.stop(true);
+      clientB.stop(true);
+    }
+  });
+
+  test("fresh character staging waits briefly for delayed zone_id and area_id after entering world", async () => {
+    const home = makeTmp();
+    const token = "eval-zonewait-tok";
+    let created = false;
+    let entered = false;
+    let inWorldPolls = 0;
+    let evSeq = 1;
+    let queryPending = false;
+
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
+        const u = new URL(req.url);
+        if (u.pathname === "/status") {
+          if (!entered) {
+            return Response.json({ state: "CharSelect", in_world: false, ui_ready: true, cinematic: false, contract: { name: "wrathbench" }, player: null, world: null });
+          }
+          inWorldPolls++;
+          const ready = inWorldPolls >= 3;
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            ui_ready: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Freshzone", race: "Human", class: "PALADIN", class_name: "Paladin", level: 1, dead: false },
+            world: { map: 0, x: -8949.95, y: -132.49, z: 83.53, facing: 0, zone_id: ready ? 12 : null, area_id: ready ? 9 : null },
+          });
+        }
+        if (u.pathname === "/events") {
+          const events = queryPending ? [{ seq: ++evSeq, event: "QUEST_QUERY_COMPLETE", args: [] }] : [];
+          queryPending = false;
+          return Response.json({ events, next: evSeq });
+        }
+        const code = await req.text();
+        if (code.includes("Character.create")) {
+          created = true;
+          return Response.json({ ok: true, values: [{ ok: true }] });
+        }
+        if (code.includes("Character.list")) {
+          return Response.json({ ok: true, values: [{ found: created }] });
+        }
+        if (code.includes("Character.enter")) {
+          entered = true;
+          return Response.json({ ok: true, values: [{ ok: true }] });
+        }
+        if (code.includes("if true and QueryQuestsCompleted")) queryPending = true;
+        return Response.json({
+          ok: true,
+          values: [{ name: "Freshzone", race: "Human", class: "Paladin", level: 1, xp: 0, money: 0, dead: false, completed: [] }],
+        });
+      },
+    });
+
+    try {
+      const { run } = await runEval({
+        home,
+        driver: "stub",
+        model: "stub",
+        url: `http://127.0.0.1:${srv.port}`,
+        token,
+        character: "Freshzone",
+        fresh: true,
+        log: () => {},
+      });
+      expect(inWorldPolls).toBeGreaterThanOrEqual(3);
+      expect(run.standard).toBe(true);
+      expect(run.character?.name).toBe("Freshzone");
+    } finally {
+      srv.stop(true);
+    }
+  });
 });

@@ -257,35 +257,41 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
   const evalSourceOf = (runId: string): Source | null => {
     const view = readEvalRun(home, runId);
     if (!view || view.run.status !== "running") return null;
-    if (view.run.agentId) {
-      const fromAgent = sourceOf(view.run.agentId);
-      if (fromAgent) return fromAgent;
-    }
     const link = readEvalClientLink(home, runId);
     if (link) {
-      if (link.agentId) {
-        const fromAgent = sourceOf(link.agentId);
-        if (fromAgent) return fromAgent;
-      }
+      // Recorded canonical client origin is authoritative: never redirect to a different client
+      // if a mutable attached/managed registry id is retargeted after the eval started.
+      const pinnedCanonical = canonicalClientUrl(link.url);
       if (link.tokenFile && existsSync(link.tokenFile)) {
         try {
           const token = readFileSync(link.tokenFile, "utf8").trim();
-          if (token) return { url: link.url.replace(/\/+$/, ""), token };
+          if (token) return { url: link.url, token };
         } catch {
-          // Fall through to target match.
+          // Fall through to canonical-matched registry target.
         }
       }
-      const canonical = canonicalClientUrl(link.url);
-      const matched = targets(home).find((t) => canonicalClientUrl(urlOf(t)) === canonical);
+      const registryId = link.agentId ?? view.run.agentId;
+      if (registryId) {
+        const byId = targets(home).find((t) => t.account === registryId);
+        if (byId && canonicalClientUrl(urlOf(byId)) === pinnedCanonical) {
+          try {
+            return { url: link.url, token: tokenFor(home, byId) };
+          } catch {
+            return null;
+          }
+        }
+      }
+      const matched = targets(home).find((t) => canonicalClientUrl(urlOf(t)) === pinnedCanonical);
       if (matched) {
         try {
-          return { url: urlOf(matched), token: tokenFor(home, matched) };
+          return { url: link.url, token: tokenFor(home, matched) };
         } catch {
           return null;
         }
       }
+      return null;
     }
-    return null;
+    return view.run.agentId ? sourceOf(view.run.agentId) : null;
   };
   async function probeSource(source: Source): Promise<Probe> {
     try {
@@ -387,7 +393,12 @@ export function serveDashboard(port: number, options: DashboardOptions = {}) {
         if (!sub) return Response.json(found, { headers: { "Cache-Control": "no-store" } });
         const source = evalSourceOf(runId);
         if (sub === "stream") {
-          return source ? proxyStream(source, url, request.signal) : Response.json({ error: "eval client not live" }, { status: 404 });
+          if (!source) return Response.json({ error: "eval client not live" }, { status: 404 });
+          const pinnedCanonical = canonicalClientUrl(source.url);
+          return proxyStream(source, url, request.signal, () => {
+            const current = evalSourceOf(runId);
+            return current !== null && canonicalClientUrl(current.url) === pinnedCanonical;
+          });
         }
         if (sub === "frame") {
           return source ? proxyFrame(source, url.searchParams.get("scale")) : new Response(null, { status: 404 });
