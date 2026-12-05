@@ -106,9 +106,11 @@ describe("SessionWriter", () => {
     });
 
     // Advance within window: move, complete quest 783, level up, death + release + resurrect.
+    const selfChar = { guid: "0x0000000000000042", name: "Aldric", race: "Human", class: "PALADIN" };
     now += 30_000;
     writer.observeSample({
       ts: now,
+      character: selfChar,
       pos: { map: 0, x: -8902.6, y: -162.6, z: 82.0, o: 1.1 },
       state: { hp: 70, hpMax: 70, level: 2, xp: 40, xpMax: 900, zone: 12, area: 9 },
       sheet: { money: 25, quests: [[1, 7, 0]] },
@@ -119,17 +121,20 @@ describe("SessionWriter", () => {
     now += 5_000;
     writer.observeSample({
       ts: now,
+      character: selfChar,
       state: { dead: true, ghost: false, hp: 0 },
     });
     now += 5_000;
     writer.observeSample({
       ts: now,
+      character: selfChar,
       pos: { map: 0, x: -8910.0, y: -10.0, z: 85.0, o: 0 },
       state: { dead: true, ghost: true, hp: 1 },
     });
     now += 5_000;
     writer.observeSample({
       ts: now,
+      character: selfChar,
       state: { dead: false, ghost: false, hp: 70 },
     });
 
@@ -142,6 +147,7 @@ describe("SessionWriter", () => {
     writer.callEnd(callId, `ok (6000ms) ${secret}`, false, 6000);
     writer.observeSample({
       ts: now,
+      character: selfChar,
       pos: { map: 0, x: -9465.5, y: 74.0, z: 56.8, o: 3.1 }, // >100 yd jump -> jump: 1
       state: { area: 87, zone: 12 },
       qdone: [54],
@@ -505,6 +511,107 @@ describe("SessionWriter security, identity, resume, and result fidelity", () => 
     const resRow = rows.find((r) => r.kind === "result") as { text: string };
     expect(resRow.text.length).toBe(70_000);
     expect(resRow.text).toBe(big);
+  });
+
+  test("scrubs args-first pretty-printed CHAT_MSG_WHISPER and pre-identity calls (fail-closed)", () => {
+    const dir = makeTmp();
+    let now = 1_796_001_100_000;
+    // No observeSample yet (pre-identity): both RemoteWhisperer and labelled senderGuid must be scrubbed!
+    const writer = new SessionWriter({ dir, now: () => now });
+    const preId = writer.callStart("read_events", { names: ["CHAT_MSG_"] });
+    const prettyArgsFirst = JSON.stringify(
+      {
+        events: [
+          {
+            args: ["hi there", "RemoteWhisperer"],
+            event: "CHAT_MSG_WHISPER",
+            senderGuid: "0x0000000000000077",
+            seq: 1,
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    now += 25;
+    writer.callEnd(preId, prettyArgsFirst, false, 25);
+
+    // Also test after own identity is bound, with unknown remote whisperer never seen nearby.
+    now += 100;
+    writer.observeSample({
+      ts: now,
+      character: { guid: "0x0000000000000042", name: "Aldric", race: "Human", class: "PALADIN" },
+      state: { level: 1 },
+    });
+    const postId = writer.callStart("read_events", { since: 1 });
+    const postPretty = JSON.stringify(
+      {
+        events: [
+          { args: ["psst", "SecondWhisperer"], event: "CHAT_MSG_WHISPER", seq: 2 },
+          { args: ["hello", "Aldric"], event: "CHAT_MSG_SAY", seq: 3 },
+        ],
+      },
+      null,
+      2,
+    );
+    now += 25;
+    writer.callEnd(postId, postPretty, false, 25);
+    writer.close(now + 100);
+
+    const callFiles = readdirSync(join(dir, "calls")).sort();
+    const serialized = JSON.stringify(callFiles.flatMap((f) => readZstLines(join(dir, "calls", f))));
+    expect(serialized).not.toContain("RemoteWhisperer");
+    expect(serialized).not.toContain("SecondWhisperer");
+    expect(serialized).not.toContain("0x0000000000000077");
+    expect(serialized).toContain("Aldric");
+  });
+
+  test("rejects failed-Lua fallback after character binding so cross-character level drops cannot leak", async () => {
+    const dir = makeTmp();
+    let now = 1_796_001_200_000;
+    const writer = new SessionWriter({ dir, now: () => now });
+    let switched = false;
+    const port: SamplePort = {
+      status: async () =>
+        switched
+          ? { in_world: true, player: { name: "Second", level: 1 }, world: { map: 0, x: 1, y: 1, z: 1, zone_id: 12, area_id: 9 } }
+          : { in_world: true, player: { name: "First", level: 60 }, world: { map: 0, x: 0, y: 0, z: 0, zone_id: 12, area_id: 9 } },
+      lua: async () =>
+        switched
+          ? { ok: false, error: "not in world" }
+          : { ok: true, values: [{ guid: "0x0000000000000001", name: "First", level: 60, completed: [] }] },
+      events: async () => ({ events: [], next: 1 }),
+    };
+    const sampler = new SessionSampler({ port, writer, now: () => now });
+    expect(await sampler.tick()).toBe(true);
+    switched = true;
+    now += 1_000;
+    expect(await sampler.tick()).toBe(false);
+    // Direct writer call without character guid after binding must also throw.
+    expect(() => writer.observeSample({ ts: now + 500, character: null, state: { level: 1 } })).toThrow("character identity required");
+    writer.close(now + 1_000);
+
+    const session = JSON.parse(readFileSync(join(dir, "session.json"), "utf8")) as SessionFile;
+    expect(session.character?.name).toBe("First");
+    const evFiles = readdirSync(join(dir, "events")).sort();
+    const eventsRows = evFiles.flatMap((f) => readZstLines(join(dir, "events", f)));
+    expect(eventsRows.some((r) => r.kind === "level" && r.from === 60 && r.to === 1)).toBe(false);
+  });
+
+  test("resume checks normalized world compatibility including absence", () => {
+    const dirNamed = makeTmp();
+    const dirDefault = makeTmp();
+    const now = 1_796_001_300_000;
+
+    new SessionWriter({ dir: dirNamed, token: "same-tok", world: "realm-A", now: () => now }).close(now + 100);
+    // Named -> omitted must fail; named -> same name succeeds.
+    expect(() => new SessionWriter({ dir: dirNamed, token: "same-tok", now: () => now + 200 })).toThrow("existing world");
+    new SessionWriter({ dir: dirNamed, token: "same-tok", world: "realm-A", now: () => now + 200 }).close(now + 300);
+
+    new SessionWriter({ dir: dirDefault, token: "same-tok", now: () => now }).close(now + 100);
+    // Omitted -> named must fail; omitted -> omitted succeeds.
+    expect(() => new SessionWriter({ dir: dirDefault, token: "same-tok", world: "realm-A", now: () => now + 200 })).toThrow("existing world");
+    new SessionWriter({ dir: dirDefault, token: "same-tok", now: () => now + 200 }).close(now + 300);
   });
 });
 

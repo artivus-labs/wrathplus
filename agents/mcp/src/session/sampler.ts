@@ -4,6 +4,7 @@
 
 import type { SamplePort } from "../scorecard.ts";
 import type { TraceChatKind, TraceTarget } from "./format.ts";
+import { PLAYER_CHAT_EVENTS } from "./gate.ts";
 import type { SessionSample, SessionWriter } from "./writer.ts";
 
 /** Stock-API Lua read: character identity, unit state, quest log and server-confirmed completed
@@ -236,11 +237,12 @@ export class SessionSampler {
         if (e.event === "QUEST_FINISHED" || e.event === "QUEST_LOG_UPDATE") sawQuestEvent = true;
         if (e.event === "QUEST_QUERY_COMPLETE") sawQueryComplete = true;
         const kind = e.event ? CHAT_EVENTS[e.event] : undefined;
-        if (kind && Array.isArray(e.args) && typeof e.args[0] === "string") {
+        const isPlayerChat = Boolean(e.event && PLAYER_CHAT_EVENTS.has(e.event));
+        if (isPlayerChat && Array.isArray(e.args) && typeof e.args[0] === "string") {
           const sender = typeof e.args[1] === "string" ? e.args[1] : null;
-          if (selfName && sender === selfName) {
+          if (kind && selfName && sender === selfName) {
             chat.push([kind, e.args[0]]);
-          } else if (sender) {
+          } else if (sender && (!selfName || sender !== selfName)) {
             // Optional guid arg in 3.3.5a CHAT_MSG_* (arg12 in 1-based Lua = index 11).
             const guid = typeof e.args[11] === "string" ? e.args[11] : undefined;
             foreignPlayers.push({ name: sender, ...(guid ? { guid } : {}) });
@@ -256,8 +258,14 @@ export class SessionSampler {
       const luaResp = (await this.#port.lua(buildSampleLua(doQuery))) as { ok?: boolean; values?: unknown[] } | null;
       const snap = (luaResp?.ok && Array.isArray(luaResp.values) ? luaResp.values[0] : null) as LuaSnapshot | null;
 
+      // Never fold character-dependent /status fallbacks when /lua failed or returned no GUID.
+      if (!luaResp?.ok || !snap || typeof snap.guid !== "string" || snap.guid.length === 0) {
+        this.#log("session sample skipped: Lua snapshot unavailable or missing character GUID");
+        return false;
+      }
+
       // Guard against a character switch between /status and /lua: never fold mixed data.
-      if (snap?.name && status.player.name && snap.name !== status.player.name) {
+      if (snap.name && status.player.name && snap.name !== status.player.name) {
         this.#log(`session sample skipped: character changed mid-tick (${status.player.name} -> ${snap.name})`);
         return false;
       }

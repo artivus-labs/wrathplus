@@ -1,7 +1,8 @@
 // Foreign-player identity gate for `wrath-session/1` (`docs/SESSION-FORMAT.md`, "Other players"):
-// scrubs foreign player guids (hex and decimal) under guid-named keys/labels and known foreign
-// player names (whole word, >= 3 chars) from call args, results and rollover key.open copies,
-// while preserving own character identity.
+// scrubs foreign player guids (hex and decimal) under guid-named keys/labels and foreign player
+// names (whole word, >= 3 chars) from call args, results and rollover key.open copies, including
+// key-order-independent harvesting of player CHAT_MSG_* events and fail-closed pre-identity
+// protection, while preserving own character identity.
 
 export const PLAYER_REF = "player";
 export const MIN_NAME_CHARS = 3;
@@ -14,6 +15,28 @@ const GUID_TEXT_RE = new RegExp(
   "gi",
 );
 const GUID_LIST_ITEM_RE = /0x[0-9a-fA-F]+|\d+/g;
+
+/** Player-originated WoW 3.3.5a chat events whose `args[1]` is the sending player's name. */
+export const PLAYER_CHAT_EVENTS = new Set([
+  "CHAT_MSG_SAY",
+  "CHAT_MSG_YELL",
+  "CHAT_MSG_WHISPER",
+  "CHAT_MSG_WHISPER_INFORM",
+  "CHAT_MSG_PARTY",
+  "CHAT_MSG_PARTY_LEADER",
+  "CHAT_MSG_RAID",
+  "CHAT_MSG_RAID_LEADER",
+  "CHAT_MSG_RAID_WARNING",
+  "CHAT_MSG_GUILD",
+  "CHAT_MSG_OFFICER",
+  "CHAT_MSG_EMOTE",
+  "CHAT_MSG_TEXT_EMOTE",
+  "CHAT_MSG_CHANNEL",
+  "CHAT_MSG_BATTLEGROUND",
+  "CHAT_MSG_BATTLEGROUND_LEADER",
+  "CHAT_MSG_AFK",
+  "CHAT_MSG_DND",
+]);
 
 /** Parse a hex (`0x...`) or decimal uint64 GUID string, or null when invalid/zero. */
 export function parseGuid(guid: string | null | undefined): bigint | null {
@@ -32,6 +55,32 @@ export function isPlayerGuid(guid: string | null | undefined): boolean {
   const v = parseGuid(guid);
   if (v === null) return false;
   return (v >> 48n) === 0n;
+}
+
+/** Try to parse JSON from raw text (either whole text or after a `=> ` snippet result prefix). */
+function tryParseJsonPayloads(text: string): unknown[] {
+  const out: unknown[] = [];
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      out.push(JSON.parse(trimmed));
+      return out;
+    } catch {
+      // Fall through to embedded search.
+    }
+  }
+  const arrow = text.indexOf("=> ");
+  if (arrow >= 0) {
+    const tail = text.slice(arrow + 3).trim();
+    if (tail.startsWith("{") || tail.startsWith("[")) {
+      try {
+        out.push(JSON.parse(tail));
+      } catch {
+        // Best effort only.
+      }
+    }
+  }
+  return out;
 }
 
 export class ForeignPlayerGate {
@@ -68,36 +117,38 @@ export class ForeignPlayerGate {
     for (const p of players) {
       const g = parseGuid(p.guid);
       const isSelfByGuid = g !== null && this.#isOwnBigInt(g);
-      const isSelfByName = typeof p.name === "string" && p.name === this.#selfName;
+      const isSelfByName = typeof p.name === "string" && this.#selfName !== null && p.name === this.#selfName;
       if (isSelfByGuid || isSelfByName) continue;
       if (g !== null && (g >> 48n) === 0n) this.#foreignGuids.add(g);
       if (typeof p.name === "string" && p.name.length >= MIN_NAME_CHARS) this.#foreignNames.add(p.name);
     }
   }
 
-  /** True when `guid` is a player GUID that does not belong to this session or its deployment. */
+  /** True when `guid` is a player GUID that does not belong to this session or its deployment.
+   *  Fail-closed before own identity is established so pre-identity calls never leak foreign GUIDs. */
   isForeignGuid(guid: string): boolean {
     const v = parseGuid(guid);
     if (v === null) return false;
     if (this.#isOwnBigInt(v)) return false;
     if (this.#foreignGuids.has(v)) return true;
-    // Once own GUID is bound, any other high-0x0000 player GUID under a guid-named key is foreign.
-    return this.#selfGuid !== null && (v >> 48n) === 0n;
+    return (v >> 48n) === 0n;
   }
 
   /** True when `word` is a registered foreign player name (whole word, case-sensitive, >= 3 chars). */
   isForeignName(word: string): boolean {
     if (word.length < MIN_NAME_CHARS) return false;
-    if (word === this.#selfName) return false;
+    if (this.#selfName !== null && word === this.#selfName) return false;
     return this.#foreignNames.has(word);
   }
 
   /** Scrub foreign player guids (in guid-keyed/labelled positions) and names from free text. */
   scrubText(text: string): string {
-    if (this.#selfGuid === null && this.#foreignGuids.size === 0 && this.#foreignNames.size === 0) return text;
-    // Detect foreign chat sender names embedded in serialized read_events JSON payloads so a
-    // first-turn CHAT_MSG_* result is scrubbed even before the sampler sees that sender.
-    this.#harvestChatSenders(text);
+    // Always harvest structured player chat senders independent of key order and even before
+    // own character identity is bound (fail-closed privacy for pre-identity tool calls).
+    for (const parsed of tryParseJsonPayloads(text)) {
+      this.#harvestStructured(parsed);
+    }
+    this.#harvestFallbackSenders(text);
 
     const guidsScrubbed = text.replace(
       GUID_TEXT_RE,
@@ -124,7 +175,7 @@ export class ForeignPlayerGate {
 
   /** Recursively scrub foreign player guids and names from structured JSON values and keys. */
   scrubValue<T>(value: T, guidKeyed = false): T {
-    if (this.#selfGuid === null && this.#foreignGuids.size === 0 && this.#foreignNames.size === 0) return value;
+    this.#harvestStructured(value);
     if (typeof value === "string") {
       if (guidKeyed && this.isForeignGuid(value)) return PLAYER_REF as T;
       return this.scrubText(value) as T;
@@ -140,7 +191,7 @@ export class ForeignPlayerGate {
   }
 
   #isOwnBigInt(v: bigint): boolean {
-    return v === this.#selfGuid || this.#ownGuids.has(v);
+    return (this.#selfGuid !== null && v === this.#selfGuid) || this.#ownGuids.has(v);
   }
 
   #scrubNames(text: string): string {
@@ -148,24 +199,40 @@ export class ForeignPlayerGate {
     return text.replace(WORD_RE, (word) => (this.isForeignName(word) ? PLAYER_REF : word));
   }
 
-  /** Best-effort: extract foreign player sender names from serialized CHAT_MSG_* event objects. */
-  #harvestChatSenders(text: string): void {
-    if (!text.includes("CHAT_MSG_") || !this.#selfName) return;
-    // Matches WoW chat event payloads like {"event":"CHAT_MSG_SAY","args":["hi","Stranger",...]}
-    // or {"sender":"Stranger","senderGuid":"..."}.
-    const chatEventRe = /"event"\s*:\s*"CHAT_MSG_(?:SAY|YELL|WHISPER|PARTY|PARTY_LEADER|RAID|RAID_LEADER|GUILD|EMOTE|CHANNEL)"[^}]{0,400}"args"\s*:\s*\[\s*"(?:\\.|[^"\\])*"\s*,\s*"([^"\\]+)"/g;
-    for (const m of text.matchAll(chatEventRe)) {
-      const sender = m[1];
-      if (sender && sender !== this.#selfName && sender.length >= MIN_NAME_CHARS) {
-        this.#foreignNames.add(sender);
-      }
+  /** Walk parsed JSON values (any key ordering, pretty-printed or compact) to harvest foreign
+   *  player sender names/GUIDs from WoW `CHAT_MSG_*` event records and `sender`/`senderName` fields. */
+  #harvestStructured(value: unknown): void {
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const item of value) this.#harvestStructured(item);
+      return;
     }
-    const senderKeyRe = /"sender(?:Name)?"\s*:\s*"([^"\\]+)"/g;
-    for (const m of text.matchAll(senderKeyRe)) {
-      const sender = m[1];
-      if (sender && sender !== this.#selfName && sender.length >= MIN_NAME_CHARS) {
-        this.#foreignNames.add(sender);
-      }
+    const obj = value as Record<string, unknown>;
+    const evName = typeof obj.event === "string" ? obj.event : null;
+    if (evName && PLAYER_CHAT_EVENTS.has(evName) && Array.isArray(obj.args)) {
+      const sender = typeof obj.args[1] === "string" ? obj.args[1] : null;
+      const guid = typeof obj.args[11] === "string" ? obj.args[11] : null;
+      if (sender || guid) this.notePlayers([{ name: sender, guid }]);
+    }
+    const senderField =
+      typeof obj.sender === "string"
+        ? obj.sender
+        : typeof obj.senderName === "string"
+          ? obj.senderName
+          : null;
+    const senderGuid = typeof obj.senderGuid === "string" ? obj.senderGuid : null;
+    if (senderField || senderGuid) {
+      this.notePlayers([{ name: senderField, guid: senderGuid }]);
+    }
+    for (const v of Object.values(obj)) this.#harvestStructured(v);
+  }
+
+  /** Fallback regex for non-JSON text containing `"sender":"Name"` or `"senderName":"Name"`. */
+  #harvestFallbackSenders(text: string): void {
+    if (!text.includes("sender")) return;
+    const re = /"sender(?:Name)?"\s*:\s*"([^"\\]+)"/g;
+    for (const m of text.matchAll(re)) {
+      if (m[1]) this.notePlayers([{ name: m[1] }]);
     }
   }
 }

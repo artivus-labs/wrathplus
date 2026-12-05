@@ -192,8 +192,12 @@ export class SessionWriter {
       if (existing.id !== this.id) {
         throw new Error(`cannot reuse session directory ${this.dir}: existing session id ${existing.id} != requested ${this.id}`);
       }
-      if (options.world && existing.world && existing.world !== options.world) {
-        throw new Error(`cannot reuse session directory ${this.dir}: existing world "${existing.world}" != "${options.world}"`);
+      const existingWorld = existing.world ?? null;
+      const requestedWorld = options.world ?? null;
+      if (existingWorld !== requestedWorld) {
+        throw new Error(
+          `cannot reuse session directory ${this.dir}: existing world ${JSON.stringify(existingWorld)} != requested ${JSON.stringify(requestedWorld)}`,
+        );
       }
     } else if (this.#hasExistingSegments()) {
       throw new Error(`cannot open session directory ${this.dir}: existing segments found without a valid session.json`);
@@ -289,6 +293,8 @@ export class SessionWriter {
     const ts = Math.trunc(sample.ts);
 
     // 1. Bind & verify single character identity per session (`wrath-session/1`).
+    // Once bound to a character GUID, every subsequent sample must carry that matching GUID
+    // so failed/partial snapshots can never fold another character's state under this session.
     if (sample.character?.guid) {
       const incoming = parseGuid(sample.character.guid);
       if (incoming === null) {
@@ -311,6 +317,10 @@ export class SessionWriter {
         this.#session = { ...this.#session, character: nextChar };
         this.#writeSession();
       }
+    } else if (this.#boundGuid !== null) {
+      throw new Error(
+        `character identity required: session ${this.id} is bound to ${this.#session.character?.guid}, refusing sample without matching guid`,
+      );
     }
 
     // 2. Position sample (`trace` `pos` row).
