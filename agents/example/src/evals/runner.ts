@@ -1,0 +1,875 @@
+// Eval runner (`bun run agent eval run`): enforces client ownership & contract mode, verifies
+// strict scenario preconditions, runs a pluggable driver over WrathPlus MCP with independent
+// wall-clock and gameplay-progress watchdogs, and persists live + final scores for the Console.
+
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import {
+  cumulativeXp,
+  distanceToMarshal,
+  evalRunDir,
+  evalsDir,
+  getEval,
+  NORTHSHIRE_EVAL_ID,
+  scoreNorthshire,
+  scoreSessionDir,
+  writeEvalRun,
+  writeEvalScore,
+  type EvalDefinition,
+  type EvalMetrics,
+  type EvalRunRecord,
+  type EvalScore,
+} from "../../../console/server/evals.ts";
+import { loadAttached } from "../agent-config.ts";
+import { acquireClientLock, canonicalClientUrl, clearRunning, loadAgents, markRunning, runningOf, urlOf } from "../manager.ts";
+import { claudeDriver } from "./drivers/claude.ts";
+import { stubDriver } from "./drivers/stub.ts";
+import type { DriverProgress, EvalDriver, EvalRunnerSummary } from "./types.ts";
+
+export const EVAL_DRIVERS: Readonly<Record<string, EvalDriver>> = {
+  stub: stubDriver,
+  claude: claudeDriver,
+};
+
+export interface RunEvalOptions {
+  /** State home where `<home>/evals/<run-id>/` is written. */
+  home: string;
+  evalId?: string;
+  driver: string;
+  model: string;
+  effort?: "low" | "medium" | "high" | "max";
+  url: string;
+  token: string;
+  /** Optional Console/Manager agent id (acquires shared `running.json` lock when managed). */
+  agentId?: string | null;
+  /** Enforced contract mode (`wrathbench` by default; pass null only for explicit debug runs). */
+  contract?: string | null;
+  /** Allow built-in `Goals.on` autoplay (default false = direct driving). */
+  autoplay?: boolean;
+  /** Allow an existing non-fresh character (marks run `standard: false` for debug/shakeout). */
+  allowExisting?: boolean;
+  /** Override wall-clock duration cap in ms (default: evalDef.maxDurationMs = 90m). */
+  maxDurationMs?: number;
+  /** Override gameplay idle watchdog in ms (default: evalDef.idleMs = 15m). */
+  idleMs?: number;
+  /** Optional max turns cap (for quick smoke runs). */
+  maxTurns?: number;
+  /** Optional character name to create/enter at character select or verify in world. */
+  character?: string;
+  /** Create a brand-new character at CharSelect (refuses if character already exists). */
+  fresh?: boolean;
+  /** Path to `agents/mcp/src/index.ts`. */
+  mcpEntry?: string;
+  /** Polling interval for live rubric scoring (ms, default 3000). */
+  pollMs?: number;
+  /** Max time to wait for initial QUEST_QUERY_COMPLETE confirmation (ms, default 4000). */
+  questConfirmTimeoutMs?: number;
+  /** Custom driver registry override (testing). */
+  drivers?: Readonly<Record<string, EvalDriver>>;
+  log?: (line: string) => void;
+}
+
+function buildPollLua(queryQuests: boolean, enforceNoAutoplay: boolean): string {
+  return `
+${enforceNoAutoplay ? "local had_goals = Goals and Goals.on and true or false; if had_goals then Goals.on = false end" : "local had_goals = false"}
+if ${queryQuests ? "true" : "false"} and QueryQuestsCompleted then QueryQuestsCompleted() end
+local completed = {}
+if GetQuestsCompleted then
+  local raw = GetQuestsCompleted()
+  if type(raw) == "table" then
+    for k, v in pairs(raw) do if v and type(k) == "number" then completed[#completed + 1] = k end end
+    table.sort(completed)
+  end
+end
+return {
+  name = UnitName("player"),
+  race = select(2, UnitRace("player")) or select(1, UnitRace("player")),
+  class = select(2, UnitClass("player")) or select(1, UnitClass("player")),
+  level = UnitLevel("player") or 1,
+  xp = UnitXP("player") or 0,
+  money = GetMoney and GetMoney() or 0,
+  dead = UnitIsDeadOrGhost("player") and true or false,
+  combat = UnitAffectingCombat and (UnitAffectingCombat("player") and true or false) or false,
+  completed = completed,
+  had_goals = had_goals,
+}`;
+}
+
+interface ClientStatus {
+  state?: string;
+  in_world?: boolean;
+  ui_ready?: boolean;
+  cinematic?: boolean;
+  contract?: { name?: string } | null;
+  player?: { name?: string; race?: string; class?: string; class_name?: string; level?: number; dead?: boolean; combat?: boolean } | null;
+  world?: { map?: number; x?: number; y?: number; z?: number; facing?: number; zone_id?: number | null; area_id?: number | null } | null;
+}
+
+interface PollSnapshot {
+  name?: string;
+  race?: string;
+  class?: string;
+  level?: number;
+  xp?: number;
+  money?: number;
+  dead?: boolean;
+  combat?: boolean;
+  completed?: number[];
+  had_goals?: boolean;
+}
+
+function normToken(v: string | null | undefined): string {
+  return (v ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function makeRunId(evalId: string, driver: string, model: string): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "").replace("T", "-").slice(0, 17);
+  const rand = randomBytes(3).toString("hex");
+  const slug = `${driver}-${model}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 28);
+  const evalSlug = evalId.split("@")[0]!.replace(/[^a-z0-9-]+/gi, "-");
+  return `${evalSlug}-${slug}-${stamp}-${rand}`;
+}
+
+/** Exclusively allocate a fresh run directory, retrying with new random entropy on collision. */
+function allocateRunDir(home: string, evalId: string, driver: string, model: string): { runId: string; runDir: string } {
+  mkdirSync(evalsDir(home), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const runId = makeRunId(evalId, driver, model);
+    const runDir = evalRunDir(home, runId);
+    try {
+      mkdirSync(runDir, { mode: 0o700 });
+      return { runId, runDir };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") continue;
+      throw err;
+    }
+  }
+  throw new Error("could not allocate a unique eval run directory");
+}
+
+/** Acquire shared canonical ownership across ordinary harnesses and evals (managed, attached, or raw URL). */
+function acquireClientOwnership(
+  home: string,
+  url: string,
+  agentId: string | null,
+  info: { evalId: string; driver: string; model: string },
+): () => void {
+  const canonical = canonicalClientUrl(url);
+  const agents = loadAgents(home);
+  const managed = agentId
+    ? agents.find((a) => a.account.toLowerCase() === agentId.toLowerCase() || a.name.toLowerCase() === agentId.toLowerCase())
+    : agents.find((a) => canonicalClientUrl(urlOf(a)) === canonical);
+  if (managed) {
+    const existing = runningOf(home, managed);
+    if (existing) {
+      throw new Error(`agent "${managed.name}" is already driven by pid ${existing.pid} (${existing.model}: ${existing.goal})`);
+    }
+  }
+
+  // Also resolve attached client id when matching by canonical URL.
+  const attached = loadAttached(home).find(
+    (a) =>
+      (agentId && (a.id.toLowerCase() === agentId.toLowerCase() || a.name.toLowerCase() === agentId.toLowerCase())) ||
+      canonicalClientUrl(a.url) === canonical,
+  );
+
+  const releaseUrlLock = acquireClientLock(home, canonical, {
+    owner: `eval:${info.driver}:${info.model}`,
+    agentId: managed?.account ?? attached?.id ?? agentId,
+  });
+
+  if (managed) {
+    markRunning(home, managed, {
+      pid: process.pid,
+      port: managed.port,
+      model: `${info.driver}:${info.model}`,
+      goal: `eval:${info.evalId}`,
+      started: new Date().toISOString(),
+    });
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseUrlLock();
+    if (managed) clearRunning(home, managed);
+  };
+}
+
+function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function clientGet(
+  url: string,
+  token: string,
+  contract: string | null,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return fetch(`${url}${path}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(contract ? { "X-Agent-Contract": contract } : {}),
+    },
+    signal: requestSignal(15_000, signal),
+  });
+}
+
+async function clientLua(
+  url: string,
+  token: string,
+  contract: string | null,
+  code: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const res = await fetch(`${url}/lua`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "text/plain; charset=utf-8",
+      ...(contract ? { "X-Agent-Contract": contract } : {}),
+    },
+    body: code,
+    signal: requestSignal(20_000, signal),
+  });
+  if (!res.ok) throw new Error(`/lua failed (${res.status}): ${await res.text()}`);
+  const body = (await res.json()) as { ok?: boolean; error?: string; values?: unknown[] };
+  if (!body.ok) throw new Error(`Lua error: ${body.error ?? "unknown"}`);
+  return body.values?.[0];
+}
+
+/** Wait for QUEST_QUERY_COMPLETE after sending QueryQuestsCompleted(), returning the server's
+ *  confirmed completed quest list (or queryConfirmed: false on timeout). */
+async function fetchInitialCompletedQuests(
+  url: string,
+  token: string,
+  contract: string | null,
+  enforceNoAutoplay: boolean,
+  timeoutMs = 4_000,
+): Promise<{ snap: PollSnapshot; queryConfirmed: boolean; cursor: number | undefined }> {
+  // Read current event cursor first so we only observe replies to our QueryQuestsCompleted call.
+  let cursor: number | undefined;
+  try {
+    const ev0 = await clientGet(url, token, contract, "/events?names=QUEST_&limit=1");
+    if (ev0.ok) {
+      const body = (await ev0.json()) as { next?: number };
+      if (typeof body.next === "number") cursor = body.next;
+    }
+  } catch {
+    // Continue; we'll still read Lua state.
+  }
+
+  let snap = (await clientLua(url, token, contract, buildPollLua(true, enforceNoAutoplay))) as PollSnapshot;
+  let queryConfirmed = false;
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const q = cursor !== undefined ? `since=${cursor}&` : "";
+      const evRes = await clientGet(url, token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`);
+      if (evRes.ok) {
+        const body = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
+        if (typeof body.next === "number") cursor = body.next;
+        if (Array.isArray(body.events) && body.events.some((e) => e.event === "QUEST_QUERY_COMPLETE")) {
+          queryConfirmed = true;
+          snap = (await clientLua(url, token, contract, buildPollLua(false, enforceNoAutoplay))) as PollSnapshot;
+          break;
+        }
+      }
+    } catch {
+      break;
+    }
+    await Bun.sleep(50);
+  }
+
+  return { snap, queryConfirmed, cursor };
+}
+
+/** Stage character entry at CharSelect (creating strictly fresh when `--fresh`), skip cinematic,
+ *  and verify scenario preconditions before starting the driver. */
+async function ensureReadyInWorld(
+  evalDef: EvalDefinition,
+  options: Pick<RunEvalOptions, "url" | "token" | "character" | "fresh" | "allowExisting">,
+  contract: string | null,
+  log: (line: string) => void,
+): Promise<{ status: ClientStatus; createdFresh: boolean }> {
+  const deadline = Date.now() + 90_000;
+  let createdFresh = false;
+  let entered = false;
+
+  while (Date.now() < deadline) {
+    const res = await clientGet(options.url, options.token, contract, "/status");
+    if (!res.ok) throw new Error(`/status returned ${res.status}: ${await res.text()}`);
+    const status = (await res.json()) as ClientStatus;
+
+    if (contract && status.contract?.name !== contract) {
+      throw new Error(
+        `client contract mismatch: expected "${contract}", client reported ${JSON.stringify(status.contract?.name ?? null)} (start client with --agent-contract ${contract})`,
+      );
+    }
+
+    if (status.in_world && status.player) {
+      if (status.cinematic) {
+        log("[eval] skipping intro cinematic");
+        await clientLua(options.url, options.token, contract, "if StopCinematic then StopCinematic() end; return true").catch(() => {});
+        await Bun.sleep(1_000);
+        continue;
+      }
+      return { status, createdFresh };
+    }
+
+    if (status.state === "CharSelect" && status.ui_ready && !entered) {
+      const charName = options.character;
+      if (!charName) {
+        throw new Error("client is at CharSelect; pass --character <name> (and --fresh to create a new character)");
+      }
+      const checkLua = `
+local name = ${JSON.stringify(charName)}
+for _, c in ipairs(Character.list() or {}) do
+  if c.name == name then return { found = true } end
+end
+return { found = false }`;
+      const check = (await clientLua(options.url, options.token, contract, checkLua)) as { found?: boolean } | null;
+      if (check?.found) {
+        if (options.fresh && !createdFresh) {
+          throw new Error(
+            `--fresh requires a brand-new character, but "${charName}" already exists at CharSelect (pick a new --character name or omit --fresh with --allow-existing)`,
+          );
+        }
+        log(`[eval] entering world as ${charName}`);
+        const enter = (await clientLua(
+          options.url,
+          options.token,
+          contract,
+          `local ok, why = Character.enter(${JSON.stringify(charName)}); return { ok = ok and true or false, why = why }`,
+        )) as { ok?: boolean; why?: string } | null;
+        if (!enter?.ok) throw new Error(`character entry failed: ${enter?.why ?? "unknown"}`);
+        entered = true;
+      } else if (!createdFresh) {
+        if (!options.fresh) throw new Error(`character "${charName}" not found at CharSelect and --fresh not set`);
+        log(`[eval] creating fresh character ${charName} (${evalDef.start.raceName} ${evalDef.start.className})`);
+        const createLua = `local ok, why = Character.create({ name = ${JSON.stringify(charName)}, race = ${evalDef.start.race}, class = ${evalDef.start.class}, sex = "male" }); return { ok = ok and true or false, why = why }`;
+        const resCreate = (await clientLua(options.url, options.token, contract, createLua)) as { ok?: boolean; why?: string } | null;
+        if (!resCreate?.ok) throw new Error(`character create failed: ${resCreate?.why ?? "unknown"}`);
+        createdFresh = true;
+      }
+    }
+
+    await Bun.sleep(1_500);
+  }
+  throw new Error("timed out waiting for WrathPlus client to enter the world");
+}
+
+/** Positively verify standard eval start preconditions (fail-closed on missing evidence):
+ *  identity, race, class, level 1, 0 XP, server-confirmed empty quest history, and Northshire spawn. */
+function verifyStartPreconditions(
+  evalDef: EvalDefinition,
+  status: ClientStatus,
+  snap: PollSnapshot,
+  queryConfirmed: boolean,
+  requestedChar?: string,
+): void {
+  const problems: string[] = [];
+  const name = (snap.name ?? status.player?.name ?? "").trim();
+  if (!name) {
+    problems.push("character name is missing");
+  } else if (requestedChar && name.toLowerCase() !== requestedChar.toLowerCase()) {
+    problems.push(`character name is "${name}", expected "${requestedChar}"`);
+  }
+  const raceRaw = snap.race ?? status.player?.race;
+  const race = normToken(raceRaw);
+  if (!race) {
+    problems.push("character race is missing");
+  } else if (race !== normToken(evalDef.start.raceName)) {
+    problems.push(`race is "${raceRaw}", expected ${evalDef.start.raceName}`);
+  }
+  const clsRaw = snap.class ?? status.player?.class_name ?? status.player?.class;
+  const cls = normToken(clsRaw);
+  if (!cls) {
+    problems.push("character class is missing");
+  } else if (cls !== normToken(evalDef.start.className)) {
+    problems.push(`class is "${clsRaw}", expected ${evalDef.start.className}`);
+  }
+  const level = snap.level ?? status.player?.level ?? 0;
+  if (level !== 1) problems.push(`level is ${level}, expected fresh level 1`);
+  if (typeof snap.xp !== "number") {
+    problems.push("starting XP is missing");
+  } else if (snap.xp !== 0) {
+    problems.push(`starting XP is ${snap.xp}, expected 0`);
+  }
+  if (!queryConfirmed) {
+    problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
+  } else if (Array.isArray(snap.completed) && snap.completed.length > 0) {
+    problems.push(`character already has ${snap.completed.length} completed quest(s) [${snap.completed.slice(0, 5).join(", ")}]`);
+  }
+
+  // Positive Northshire start verification (fail closed when world/zone/area/coords are missing).
+  const w = status.world;
+  if (
+    !w ||
+    typeof w.map !== "number" ||
+    typeof w.x !== "number" ||
+    typeof w.y !== "number" ||
+    typeof w.z !== "number"
+  ) {
+    problems.push("world coordinates are missing");
+  } else {
+    if (w.map !== evalDef.start.map) {
+      problems.push(`starting map is ${w.map}, expected ${evalDef.start.map}`);
+    }
+    if (w.zone_id !== evalDef.start.zoneId) {
+      problems.push(`starting zone_id is ${w.zone_id ?? "null"}, expected ${evalDef.start.zoneId}`);
+    }
+    if (typeof w.area_id !== "number" || !evalDef.start.areaIds.includes(w.area_id)) {
+      problems.push(`starting area_id is ${w.area_id ?? "null"}, expected Northshire (${evalDef.start.areaIds.join("/")})`);
+    }
+    const distFromSpawn = Math.hypot(w.x - evalDef.start.x, w.y - evalDef.start.y, w.z - evalDef.start.z);
+    if (distFromSpawn > evalDef.start.maxYards) {
+      problems.push(`starting position (${w.x.toFixed(1)}, ${w.y.toFixed(1)}, ${w.z.toFixed(1)}) is ${distFromSpawn.toFixed(1)} yd from Northshire spawn (max ${evalDef.start.maxYards} yd)`);
+    }
+  }
+
+  if (problems.length > 0) {
+    throw new Error(`eval start preconditions failed (pass --allow-existing for non-standard debug runs): ${problems.join("; ")}`);
+  }
+}
+
+/** Run one full eval episode on the WrathPlus lane, updating run.json and score.json live. */
+export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummary> {
+  const evalId = options.evalId ?? NORTHSHIRE_EVAL_ID;
+  const evalDef = getEval(evalId);
+  if (!evalDef) throw new Error(`unknown eval "${evalId}"`);
+  const drivers = options.drivers ?? EVAL_DRIVERS;
+  const driver = drivers[options.driver];
+  if (!driver) throw new Error(`unknown driver "${options.driver}" (available: ${Object.keys(drivers).join(", ")})`);
+
+  const log = options.log ?? ((line) => console.log(line));
+  const contract = options.contract === undefined ? "wrathbench" : options.contract;
+  const autoplay = Boolean(options.autoplay);
+  const allowExisting = Boolean(options.allowExisting);
+  const standard = contract === "wrathbench" && !allowExisting;
+  const maxDurationMs = options.maxDurationMs ?? evalDef.maxDurationMs;
+  const idleMs = options.idleMs ?? evalDef.idleMs;
+  const pollMs = options.pollMs ?? 3_000;
+  const mcpEntry = options.mcpEntry ?? join(import.meta.dir, "..", "..", "..", "mcp", "src", "index.ts");
+
+  const releaseOwnership = acquireClientOwnership(options.home, options.url, options.agentId ?? null, {
+    evalId,
+    driver: driver.id,
+    model: options.model,
+  });
+
+  try {
+    const { status: initialStatus, createdFresh } = await ensureReadyInWorld(evalDef, options, contract, log);
+    const { snap: initialSnap, queryConfirmed: initialQuestConfirmed, cursor: initialCursor } =
+      await fetchInitialCompletedQuests(options.url, options.token, contract, !autoplay, options.questConfirmTimeoutMs);
+
+    if (!allowExisting) {
+      verifyStartPreconditions(evalDef, initialStatus, initialSnap, initialQuestConfirmed, options.character);
+    }
+
+    const { runId, runDir } = allocateRunDir(options.home, evalId, driver.id, options.model);
+    const sessionDir = join(runDir, "session");
+    const mcpStateDir = join(runDir, "mcp-state");
+    mkdirSync(mcpStateDir, { recursive: true, mode: 0o700 });
+
+    const startedMs = Date.now();
+    const runRecord: EvalRunRecord = {
+      id: runId,
+      evalId,
+      lane: "wrathplus",
+      driver: driver.id,
+      model: options.model,
+      contract,
+      autoplay,
+      standard,
+      status: "running",
+      endReason: null,
+      startedAt: new Date(startedMs).toISOString(),
+      endedAt: null,
+      maxDurationMs,
+      character: initialStatus.player
+        ? {
+            name: initialSnap.name ?? initialStatus.player.name ?? null,
+            race: initialSnap.race ?? initialStatus.player.race ?? null,
+            class: initialSnap.class ?? initialStatus.player.class_name ?? initialStatus.player.class ?? null,
+          }
+        : null,
+      agentId: options.agentId ?? null,
+      turns: 0,
+      toolCalls: 0,
+      costUsd: null,
+      tokens: null,
+      hasSession: false,
+    };
+    writeEvalRun(options.home, runRecord);
+
+    // Live gameplay metrics accumulator.
+    // On standard runs (verified 0 completed quests at start), baseline is empty; on allowExisting
+    // runs, wait for QUEST_QUERY_COMPLETE before establishing baseline so historical quests never count.
+    let baselineQuests: Set<number> | null = !allowExisting
+      ? new Set()
+      : initialQuestConfirmed
+        ? new Set(initialSnap.completed ?? [])
+        : null;
+    let questEventCursor = initialCursor;
+    let startCumXp: number | null = cumulativeXp(initialSnap.level ?? 1, initialSnap.xp ?? 0);
+    let startMoney: number | null = initialSnap.money ?? 0;
+    let prevDead = Boolean(initialSnap.dead ?? initialStatus.player?.dead);
+    let deaths = 0;
+    let lastLevel = initialSnap.level ?? initialStatus.player?.level ?? 1;
+    let maxCumXp = startCumXp;
+    let lastMoney = startMoney;
+    let closestMarshalYards: number | null = null;
+    let reachedGoldshire = false;
+    let reachedGoldshireAtMs: number | null = null;
+    let reportTurnedIn = false;
+    let reportTurnedInAtMs: number | null = null;
+    // Gameplay progress timestamp — ONLY updated on real in-game state changes (movement >= 2 yd,
+    // XP gain, quest completion, combat, or zone/area change), never by driver chatter.
+    let lastGameplayActivityMs = startedMs;
+    let lastPos: { map: number; x: number; y: number } | null = null;
+    const completedQuestIds = new Set<number>();
+    const zones = new Set<number>();
+    const areas = new Set<number>();
+    const goldshireAreas = new Set(evalDef.targetNpc.areaIds);
+
+    // Fold initial world position so closestMarshalYards is populated immediately.
+    const w0 = initialStatus.world;
+    if (w0 && typeof w0.map === "number" && typeof w0.x === "number" && typeof w0.y === "number" && typeof w0.z === "number") {
+      lastPos = { map: w0.map, x: w0.x, y: w0.y };
+      const d0 = distanceToMarshal({ map: w0.map, x: w0.x, y: w0.y, z: w0.z });
+      if (d0 !== null) closestMarshalYards = Math.round(d0 * 10) / 10;
+      if (typeof w0.zone_id === "number") zones.add(w0.zone_id);
+      if (typeof w0.area_id === "number") areas.add(w0.area_id);
+    }
+
+    let latestScore: EvalScore | null = null;
+    let abortReason: string | null = null;
+    // Frozen scoring boundary: set when a watchdog/manual stop fires so post-deadline delayed
+    // responses can never mutate metrics or turn an expired episode into a pass.
+    let frozenEndMs: number | null = null;
+    const deadlineAtMs = startedMs + maxDurationMs;
+    const abortController = new AbortController();
+
+    const triggerStop = (reason: string, boundaryMs?: number) => {
+      if (!abortReason) abortReason = reason;
+      if (frozenEndMs === null && reason !== "goal-complete") {
+        frozenEndMs = boundaryMs ?? Date.now();
+      }
+      if (!abortController.signal.aborted) abortController.abort();
+    };
+
+    const buildMetrics = (nowMs: number): EvalMetrics => ({
+      durationMs: Math.max(0, nowMs - startedMs),
+      level: lastLevel,
+      xpGained: Math.max(0, maxCumXp - (startCumXp ?? 0)),
+      moneyGained: Math.max(0, lastMoney - (startMoney ?? lastMoney)),
+      deaths,
+      completedQuestIds: [...completedQuestIds].sort((a, b) => a - b),
+      reachedGoldshire,
+      reachedGoldshireAtMs,
+      reportTurnedIn,
+      reportTurnedInAtMs,
+      closestMarshalYards,
+      zonesVisited: [...zones].sort((a, b) => a - b),
+      areasVisited: [...areas].sort((a, b) => a - b),
+    });
+
+    latestScore = scoreNorthshire(buildMetrics(startedMs), new Date(startedMs));
+    writeEvalScore(options.home, runId, latestScore);
+
+    let pollInFlight: Promise<void> | null = null;
+    const isTerminated = (sig?: AbortSignal): boolean =>
+      Boolean(sig?.aborted || abortController.signal.aborted || frozenEndMs !== null || Date.now() > deadlineAtMs);
+
+    const runPoll = async (extraSignal?: AbortSignal): Promise<void> => {
+      const sig = extraSignal ? AbortSignal.any([abortController.signal, extraSignal]) : abortController.signal;
+      if (isTerminated(sig)) return;
+      try {
+        const res = await clientGet(options.url, options.token, contract, "/status", sig);
+        if (isTerminated(sig) || !res.ok) return;
+        const status = (await res.json()) as ClientStatus;
+        if (isTerminated(sig) || !status.in_world || !status.player) return;
+
+        // If waiting for delayed QUEST_QUERY_COMPLETE on an allowExisting run, check /events.
+        let sawQueryComplete = baselineQuests !== null;
+        if (!sawQueryComplete) {
+          try {
+            const q = questEventCursor !== undefined ? `since=${questEventCursor}&` : "";
+            const evRes = await clientGet(options.url, options.token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`, sig);
+            if (isTerminated(sig)) return;
+            if (evRes.ok) {
+              const evBody = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
+              if (typeof evBody.next === "number") questEventCursor = evBody.next;
+              if (Array.isArray(evBody.events) && evBody.events.some((e) => e.event === "QUEST_QUERY_COMPLETE")) {
+                sawQueryComplete = true;
+              }
+            }
+          } catch {
+            if (isTerminated(sig)) return;
+            // Retry next poll.
+          }
+        }
+
+        if (isTerminated(sig)) return;
+        const snap = (await clientLua(options.url, options.token, contract, buildPollLua(true, !autoplay), sig)) as PollSnapshot | null;
+
+        // Timestamp honestly AFTER replies land, and reject any post-boundary observation.
+        const observedMs = Date.now();
+        const cutoff = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : deadlineAtMs;
+        if (sig.aborted || frozenEndMs !== null || observedMs > cutoff) return;
+
+        if (snap) {
+          if (snap.had_goals && !autoplay) {
+            log("[eval] disabled Goals.on (autoplay is off for this eval)");
+          }
+          if (typeof snap.level === "number") lastLevel = snap.level;
+          const cum = cumulativeXp(lastLevel, typeof snap.xp === "number" ? snap.xp : 0);
+          if (startCumXp === null) startCumXp = cum;
+          if (cum > maxCumXp) {
+            maxCumXp = cum;
+            lastGameplayActivityMs = observedMs;
+          }
+          if (snap.combat) lastGameplayActivityMs = observedMs;
+          if (typeof snap.money === "number") {
+            if (startMoney === null) startMoney = snap.money;
+            lastMoney = snap.money;
+          }
+          const deadNow = Boolean(snap.dead);
+          if (!prevDead && deadNow) {
+            deaths++;
+            log(`[eval] death observed (total: ${deaths})`);
+          }
+          prevDead = deadNow;
+
+          if (Array.isArray(snap.completed)) {
+            if (baselineQuests === null) {
+              if (sawQueryComplete) baselineQuests = new Set(snap.completed);
+            } else {
+              for (const id of snap.completed) {
+                if (!baselineQuests.has(id) && !completedQuestIds.has(id)) {
+                  completedQuestIds.add(id);
+                  lastGameplayActivityMs = observedMs;
+                  const qName = evalDef.quests.find((q) => q.id === id || q.aliases?.includes(id))?.title ?? `Quest #${id}`;
+                  log(`[eval] quest completed: #${id} ${qName}`);
+                  if (id === evalDef.goalQuestId && !reportTurnedIn) {
+                    reportTurnedIn = true;
+                    reportTurnedInAtMs = Math.max(0, observedMs - startedMs);
+                    if (!reachedGoldshire) {
+                      reachedGoldshire = true;
+                      reachedGoldshireAtMs = reportTurnedInAtMs;
+                    }
+                    log(`[eval] GOAL COMPLETED: Report to Goldshire turned in at ${(reportTurnedInAtMs / 60_000).toFixed(1)} min!`);
+                    triggerStop("goal-complete");
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        const w = status.world;
+        if (w && typeof w.map === "number" && typeof w.x === "number" && typeof w.y === "number" && typeof w.z === "number") {
+          const moved =
+            !lastPos ||
+            lastPos.map !== w.map ||
+            Math.hypot(w.x - lastPos.x, w.y - lastPos.y) >= 2;
+          if (moved) {
+            lastPos = { map: w.map, x: w.x, y: w.y };
+            lastGameplayActivityMs = observedMs;
+          }
+          const dist = distanceToMarshal({ map: w.map, x: w.x, y: w.y, z: w.z });
+          if (dist !== null) {
+            const rounded = Math.round(dist * 10) / 10;
+            if (closestMarshalYards === null || rounded < closestMarshalYards) closestMarshalYards = rounded;
+            if (rounded <= evalDef.targetNpc.reachYards && !reachedGoldshire) {
+              reachedGoldshire = true;
+              reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
+              log(`[eval] reached Marshal Dughan (${rounded} yd) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
+            }
+          }
+          if (typeof w.zone_id === "number") {
+            if (!zones.has(w.zone_id)) lastGameplayActivityMs = observedMs;
+            zones.add(w.zone_id);
+          }
+          if (typeof w.area_id === "number") {
+            if (!areas.has(w.area_id)) lastGameplayActivityMs = observedMs;
+            areas.add(w.area_id);
+            if (goldshireAreas.has(w.area_id) && !reachedGoldshire) {
+              reachedGoldshire = true;
+              reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
+              log(`[eval] entered Goldshire (area ${w.area_id}) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
+            }
+          }
+        }
+
+        latestScore = scoreNorthshire(buildMetrics(observedMs), new Date(observedMs));
+        writeEvalScore(options.home, runId, latestScore);
+      } catch {
+        // Transient client error: independent deadline & idle timers still enforce bounds.
+      }
+    };
+
+    const pollOnce = (extraSignal?: AbortSignal): Promise<void> => {
+      if (pollInFlight) return pollInFlight;
+      pollInFlight = runPoll(extraSignal).finally(() => {
+        pollInFlight = null;
+      });
+      return pollInFlight;
+    };
+
+    // Independent wall-clock deadline timer — fires even if the client is 503 or hung.
+    const deadlineTimer = setTimeout(() => {
+      log(`[eval] wall-clock limit reached (${(maxDurationMs / 60_000).toFixed(1)}m)`);
+      triggerStop("episode-limit", deadlineAtMs);
+    }, maxDurationMs);
+
+    // Independent gameplay-idle watchdog — checks gameplay progress even on failed polls or driver chatter.
+    const idleCheckMs = Math.max(10, Math.min(pollMs, Math.floor(idleMs / 4) || 10));
+    const idleTimer = setInterval(() => {
+      if (Date.now() - lastGameplayActivityMs >= idleMs) {
+        log(`[eval] gameplay idle limit reached (${(idleMs / 60_000).toFixed(1)}m without in-game progress)`);
+        triggerStop("idle-limit", Math.min(Date.now(), deadlineAtMs));
+      }
+    }, idleCheckMs);
+
+    const pollTimer = setInterval(() => {
+      void pollOnce();
+    }, pollMs);
+
+    const onSig = () => {
+      log("[eval] interrupted by signal");
+      triggerStop("manual-stop", Math.min(Date.now(), deadlineAtMs));
+    };
+    process.once("SIGINT", onSig);
+    process.once("SIGTERM", onSig);
+
+    const onProgress = (p: DriverProgress) => {
+      runRecord.turns = p.turns;
+      runRecord.toolCalls = p.toolCalls;
+      runRecord.costUsd = p.costUsd;
+      runRecord.tokens = p.tokens;
+      runRecord.hasSession = existsSync(join(sessionDir, "session.json"));
+      writeEvalRun(options.home, runRecord);
+    };
+
+    log(
+      `[eval] starting ${runId} (${evalId}) driver=${driver.id} model=${options.model} ` +
+        `autoplay=${autoplay ? "on" : "off"} standard=${standard ? "yes" : "no"} cap=${(maxDurationMs / 60_000).toFixed(1)}m` +
+        `${createdFresh ? " (fresh char created)" : ""}`,
+    );
+    let driverRes = {
+      turns: runRecord.turns,
+      toolCalls: runRecord.toolCalls,
+      costUsd: runRecord.costUsd,
+      tokens: runRecord.tokens,
+      endReason: abortReason ?? "completed",
+    } as {
+      turns: number;
+      toolCalls: number;
+      costUsd: number | null;
+      tokens: EvalRunRecord["tokens"];
+      endReason: string;
+      error?: string;
+    };
+    try {
+      if (!abortController.signal.aborted) {
+        driverRes = await driver.run({
+          runId,
+          evalDef,
+          model: options.model,
+          effort: options.effort,
+          url: options.url,
+          token: options.token,
+          mcpEntry,
+          contract,
+          autoplay,
+          sessionDir,
+          mcpStateDir,
+          maxTurns: options.maxTurns,
+          signal: abortController.signal,
+          latestScore: () => latestScore,
+          onProgress,
+          log,
+        });
+      }
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        driverRes.endReason = abortReason ?? "aborted";
+      } else {
+        driverRes.endReason = "driver-error";
+        driverRes.error = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      clearInterval(pollTimer);
+    }
+
+    // Bounded finalization: keep deadline/signal cancellation active while settling any in-flight
+    // poll or taking one bounded final snapshot on natural completion, then abort and fully settle
+    // ALL control-port work BEFORE releasing client ownership.
+    try {
+      if (frozenEndMs === null && !abortController.signal.aborted && Date.now() < deadlineAtMs) {
+        const remainingMs = Math.max(1, Math.min(200, deadlineAtMs - Date.now()));
+        const finalCtrl = new AbortController();
+        const finalTimer = setTimeout(() => finalCtrl.abort(), remainingMs);
+        try {
+          if (pollInFlight) {
+            await Promise.race([pollInFlight, new Promise<void>((r) => finalCtrl.signal.addEventListener("abort", () => r(), { once: true }))]);
+          }
+          if (!finalCtrl.signal.aborted && !abortController.signal.aborted && frozenEndMs === null && Date.now() < deadlineAtMs) {
+            await pollOnce(finalCtrl.signal);
+          }
+        } finally {
+          clearTimeout(finalTimer);
+        }
+      }
+    } finally {
+      // Cancel every remaining episode control request and wait for it to settle before releasing ownership.
+      if (!abortController.signal.aborted) abortController.abort();
+      if (pollInFlight) await pollInFlight;
+      clearTimeout(deadlineTimer);
+      clearInterval(idleTimer);
+      process.off("SIGINT", onSig);
+      process.off("SIGTERM", onSig);
+    }
+
+    const effectiveEndMs = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : Math.min(Date.now(), deadlineAtMs);
+    let finalScore = scoreNorthshire(buildMetrics(effectiveEndMs), new Date(effectiveEndMs));
+    const hasSession = existsSync(join(sessionDir, "session.json"));
+    if (hasSession) {
+      try {
+        const fromSession = scoreSessionDir(sessionDir, { maxTs: effectiveEndMs });
+        if (fromSession.toolCalls > driverRes.toolCalls) driverRes.toolCalls = fromSession.toolCalls;
+        if (fromSession.score.total > finalScore.total) finalScore = fromSession.score;
+      } catch {
+        // Keep live-polled score if session file is incomplete.
+      }
+    }
+
+    const endReason = abortReason ?? driverRes.endReason;
+    runRecord.endedAt = new Date(effectiveEndMs).toISOString();
+    runRecord.endReason = driverRes.error ? `${endReason}: ${driverRes.error}` : endReason;
+    runRecord.turns = driverRes.turns;
+    runRecord.toolCalls = driverRes.toolCalls;
+    runRecord.costUsd = driverRes.costUsd;
+    runRecord.tokens = driverRes.tokens;
+    runRecord.hasSession = hasSession;
+    runRecord.status = finalScore.passed
+      ? "passed"
+      : endReason === "manual-stop"
+        ? "stopped"
+        : "failed";
+
+    writeEvalRun(options.home, runRecord);
+    writeEvalScore(options.home, runId, finalScore);
+
+    return { run: runRecord, score: finalScore };
+  } finally {
+    releaseOwnership();
+  }
+}

@@ -1,7 +1,8 @@
+import type { EvalRunRecord, EvalRunStatus, EvalRunView, EvalScore, RubricComponent } from "../../server/evals";
 import type { LogSource } from "../../server/log-source";
 import type { MapsAnswer } from "../../server/maps";
 import type { NearbyAnswer, NearbyUnit } from "../../server/nearby";
-export type { LogSource, MapsAnswer, NearbyAnswer, NearbyUnit };
+export type { EvalRunRecord, EvalRunStatus, EvalRunView, EvalScore, LogSource, MapsAnswer, NearbyAnswer, NearbyUnit, RubricComponent };
 
 // The console API's shapes (served by agents/example/src/dashboard.ts). `Status` is the client's
 // control-port `GET /status` body, passed through verbatim.

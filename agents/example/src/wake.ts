@@ -79,13 +79,15 @@ return table.concat(out, "; ")
 `;
 
 /** The status line from the client, or null when it does not answer (loading, logged out). */
-export async function statusLine(url: string, token: string): Promise<string | null> {
+export async function statusLine(url: string, token: string, signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null;
   try {
+    const timeout = AbortSignal.timeout(2000);
     const response = await fetch(`${url}/lua`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
       body: STATUS_LUA,
-      signal: AbortSignal.timeout(2000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     const answer = (await response.json()) as { ok?: boolean; values?: unknown[] };
     return answer.ok && typeof answer.values?.[0] === "string" ? answer.values[0] : null;

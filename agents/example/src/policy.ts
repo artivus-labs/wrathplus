@@ -311,6 +311,7 @@ export class Policy {
   #idleToldAt: number | undefined;
   #idleTellings = 0;
   #last: { at: number; kind: keyof TimeShares } | undefined;
+  #signal: AbortSignal | undefined;
   time: TimeShares = { busy: 0, idle: 0, hold: 0, other: 0 };
 
   constructor(readonly options: PolicyOptions) {}
@@ -570,33 +571,59 @@ export class Policy {
 
   /** Wake on events (batched over 250 ms), or on the heartbeat; until aborted. */
   async run(signal: AbortSignal): Promise<void> {
-    // A previous harness's plan intents may still be registered in the client: start clean.
-    await this.#lua("for name, spec in pairs(Agent.intents) do if spec.plan then Agent.remove(name) end end return true").catch(() => undefined);
-    const heartbeat = this.options.heartbeatMs ?? 20_000;
-    while (!signal.aborted) {
-      if (!this.#reasons.size) {
-        await new Promise<void>((resolve) => {
+    if (signal.aborted) return;
+    this.#signal = signal;
+    try {
+      // A previous harness's plan intents may still be registered in the client: start clean.
+      await this.#lua("for name, spec in pairs(Agent.intents) do if spec.plan then Agent.remove(name) end end return true").catch(() => undefined);
+      const heartbeat = this.options.heartbeatMs ?? 20_000;
+      const sleepAbortable = (ms: number) =>
+        new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
           const timer = setTimeout(() => {
-            this.#reasons.add("heartbeat");
+            signal.removeEventListener("abort", onAbort);
             resolve();
-          }, heartbeat);
-          this.#wake = () => {
+          }, ms);
+          const onAbort = () => {
             clearTimeout(timer);
             resolve();
           };
+          signal.addEventListener("abort", onAbort, { once: true });
         });
-        this.#wake = undefined;
-        await Bun.sleep(250);
+      while (!signal.aborted) {
+        if (!this.#reasons.size) {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve();
+            const done = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", done);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              this.#reasons.add("heartbeat");
+              done();
+            }, heartbeat);
+            this.#wake = done;
+            signal.addEventListener("abort", done, { once: true });
+          });
+          this.#wake = undefined;
+          if (signal.aborted) break;
+          await sleepAbortable(250);
+          if (signal.aborted) break;
+        }
+        const reasons = [...this.#reasons];
+        const interrupt = this.#interrupt;
+        this.#reasons.clear();
+        this.#interrupt = false;
+        try {
+          await this.tick(reasons, interrupt);
+        } catch (error) {
+          if (signal.aborted) break;
+          this.options.log?.(`[jev] error: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
-      const reasons = [...this.#reasons];
-      const interrupt = this.#interrupt;
-      this.#reasons.clear();
-      this.#interrupt = false;
-      try {
-        await this.tick(reasons, interrupt);
-      } catch (error) {
-        this.options.log?.(`[jev] error: ${error instanceof Error ? error.message : String(error)}`);
-      }
+    } finally {
+      this.#signal = undefined;
     }
   }
 
@@ -625,10 +652,12 @@ export class Policy {
   }
 
   async #lua(code: string): Promise<{ ok: boolean; values: unknown[]; error?: string }> {
+    if (this.#signal?.aborted) return { ok: false, values: [], error: "aborted" };
     const response = await fetch(`${this.options.url}/lua`, {
       method: "POST",
       headers: { Authorization: `Bearer ${this.options.token}` },
       body: code,
+      ...(this.#signal ? { signal: this.#signal } : {}),
     });
     if (!response.ok) return { ok: false, values: [], error: `HTTP ${response.status}` };
     return (await response.json()) as { ok: boolean; values: unknown[]; error?: string };

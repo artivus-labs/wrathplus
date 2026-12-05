@@ -34,15 +34,17 @@ export class RunnerLock {
   ) {}
 
   /** Turn the runner on if it is off. The first time is the harness starting it. */
-  async check(): Promise<RunnerState> {
+  async check(signal?: AbortSignal): Promise<RunnerState> {
+    if (signal?.aborted) return "unavailable";
     let state: RunnerState = "unavailable";
     try {
-      const result = await this.lua(KEEP_ON_LUA);
+      const result = await this.lua(KEEP_ON_LUA, signal);
       const value = result.ok ? result.values?.[0] : undefined;
       if (value === "on" || value === "reasserted") state = value;
     } catch {
       // The client is loading or restarting: the next check finds it.
     }
+    if (signal?.aborted) return "unavailable";
     if (!this.#started) {
       if (state !== "unavailable") this.#started = true;
       return state;
@@ -58,14 +60,39 @@ export class RunnerLock {
     return state;
   }
 
-  /** Check every `everyMs` until aborted, then turn the runner off (the harness is leaving). */
-  async run(signal: AbortSignal, everyMs = 15_000): Promise<void> {
-    const state = await this.check();
-    this.log(state === "unavailable" ? "Goal runner: unavailable (this client has no wp.goals, or it is still loading)" : "Goal runner: on");
-    const timer = setInterval(() => void this.check(), everyMs);
-    signal.addEventListener("abort", () => {
-      clearInterval(timer);
-      void this.lua(RUNNER_OFF_LUA).catch(() => undefined);
-    });
+  /** Check every `everyMs` until aborted, then settle any in-flight check and turn the runner off before resolving. */
+  async run(signal: AbortSignal, everyMs = 15_000, shutdownTimeoutMs = 2_000): Promise<void> {
+    if (signal.aborted) return;
+    let inFlight: Promise<RunnerState> | undefined;
+    const runCheck = (): Promise<RunnerState> => {
+      if (signal.aborted) return Promise.resolve("unavailable");
+      if (inFlight) return inFlight;
+      const pending = this.check(signal).finally(() => {
+        if (inFlight === pending) inFlight = undefined;
+      });
+      inFlight = pending;
+      return pending;
+    };
+
+    const state = await runCheck();
+    if (!signal.aborted) {
+      this.log(state === "unavailable" ? "Goal runner: unavailable (this client has no wp.goals, or it is still loading)" : "Goal runner: on");
+      await new Promise<void>((resolve) => {
+        const timer = setInterval(() => {
+          if (!signal.aborted && !inFlight) void runCheck();
+        }, everyMs);
+        const onAbort = () => {
+          clearInterval(timer);
+          resolve();
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    if (inFlight) await inFlight.catch(() => undefined);
+    await this.lua(RUNNER_OFF_LUA, AbortSignal.timeout(shutdownTimeoutMs)).catch(() => undefined);
   }
 }
