@@ -18,6 +18,7 @@ import { controlLua } from "./goals.ts";
 import { Jev } from "./jev.ts";
 import { controlFiles, ModuleVersions } from "./modules.ts";
 import { claudeAuth, loadEnv } from "./env.ts";
+import { acquireClientLock, canonicalClientUrl, loadAgents, runningOf, stateHome, urlOf } from "./manager.ts";
 import { Notes } from "./notes.ts";
 import { outsideNote, tailNotes } from "./outside.ts";
 import { haikuSpeak } from "./say.ts";
@@ -65,10 +66,35 @@ export interface RunOptions {
   abortController: AbortController;
   /** Read outside notes from stdin (one agent per terminal). */
   stdin?: boolean;
+  /** State home holding shared client ownership locks (defaults to `stateHome()`). */
+  stateHome?: string;
+  /** True when the caller (`cli.ts`) already acquired the shared client ownership lock. */
+  ownsLock?: boolean;
 }
 
 /** Run the planner (and the fast tier, with a TypeSafe key) against a client until aborted. */
 export async function runAgent(config: Config, options: RunOptions): Promise<void> {
+  let releaseLock: (() => void) | undefined;
+  if (!options.ownsLock) {
+    const home = options.stateHome ?? stateHome();
+    const canonical = canonicalClientUrl(config.url);
+    const managed = loadAgents(home).find((a) => canonicalClientUrl(urlOf(a)) === canonical);
+    if (managed) {
+      const active = runningOf(home, managed);
+      if (active) {
+        throw new Error(`${managed.name} is already being driven by pid ${active.pid} (${active.model}: ${active.goal})`);
+      }
+    }
+    releaseLock = acquireClientLock(home, canonical, { owner: `example:${config.model}`, agentId: managed?.account ?? null });
+  }
+  try {
+    await runAgentLocked(config, options);
+  } finally {
+    releaseLock?.();
+  }
+}
+
+async function runAgentLocked(config: Config, options: RunOptions): Promise<void> {
   const { abortController } = options;
   const inbox = new Inbox();
   const notes = new Notes(options.notesHome);

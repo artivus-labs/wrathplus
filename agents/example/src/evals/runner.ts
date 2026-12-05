@@ -198,17 +198,34 @@ function acquireClientOwnership(
   };
 }
 
-async function clientGet(url: string, token: string, contract: string | null, path: string): Promise<Response> {
+function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function clientGet(
+  url: string,
+  token: string,
+  contract: string | null,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Response> {
   return fetch(`${url}${path}`, {
     headers: {
       Authorization: `Bearer ${token}`,
       ...(contract ? { "X-Agent-Contract": contract } : {}),
     },
-    signal: AbortSignal.timeout(15_000),
+    signal: requestSignal(15_000, signal),
   });
 }
 
-async function clientLua(url: string, token: string, contract: string | null, code: string): Promise<unknown> {
+async function clientLua(
+  url: string,
+  token: string,
+  contract: string | null,
+  code: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
   const res = await fetch(`${url}/lua`, {
     method: "POST",
     headers: {
@@ -217,7 +234,7 @@ async function clientLua(url: string, token: string, contract: string | null, co
       ...(contract ? { "X-Agent-Contract": contract } : {}),
     },
     body: code,
-    signal: AbortSignal.timeout(20_000),
+    signal: requestSignal(20_000, signal),
   });
   if (!res.ok) throw new Error(`/lua failed (${res.status}): ${await res.text()}`);
   const body = (await res.json()) as { ok?: boolean; error?: string; values?: unknown[] };
@@ -567,20 +584,25 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     writeEvalScore(options.home, runId, latestScore);
 
     let pollInFlight: Promise<void> | null = null;
-    const runPoll = async (): Promise<void> => {
-      if (frozenEndMs !== null || Date.now() > deadlineAtMs) return;
+    const isTerminated = (sig?: AbortSignal): boolean =>
+      Boolean(sig?.aborted || abortController.signal.aborted || frozenEndMs !== null || Date.now() > deadlineAtMs);
+
+    const runPoll = async (extraSignal?: AbortSignal): Promise<void> => {
+      const sig = extraSignal ? AbortSignal.any([abortController.signal, extraSignal]) : abortController.signal;
+      if (isTerminated(sig)) return;
       try {
-        const res = await clientGet(options.url, options.token, contract, "/status");
-        if (!res.ok) return;
+        const res = await clientGet(options.url, options.token, contract, "/status", sig);
+        if (isTerminated(sig) || !res.ok) return;
         const status = (await res.json()) as ClientStatus;
-        if (!status.in_world || !status.player) return;
+        if (isTerminated(sig) || !status.in_world || !status.player) return;
 
         // If waiting for delayed QUEST_QUERY_COMPLETE on an allowExisting run, check /events.
         let sawQueryComplete = baselineQuests !== null;
         if (!sawQueryComplete) {
           try {
             const q = questEventCursor !== undefined ? `since=${questEventCursor}&` : "";
-            const evRes = await clientGet(options.url, options.token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`);
+            const evRes = await clientGet(options.url, options.token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`, sig);
+            if (isTerminated(sig)) return;
             if (evRes.ok) {
               const evBody = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
               if (typeof evBody.next === "number") questEventCursor = evBody.next;
@@ -589,16 +611,18 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
               }
             }
           } catch {
+            if (isTerminated(sig)) return;
             // Retry next poll.
           }
         }
 
-        const snap = (await clientLua(options.url, options.token, contract, buildPollLua(true, !autoplay))) as PollSnapshot | null;
+        if (isTerminated(sig)) return;
+        const snap = (await clientLua(options.url, options.token, contract, buildPollLua(true, !autoplay), sig)) as PollSnapshot | null;
 
         // Timestamp honestly AFTER replies land, and reject any post-boundary observation.
         const observedMs = Date.now();
         const cutoff = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : deadlineAtMs;
-        if (frozenEndMs !== null || observedMs > cutoff) return;
+        if (sig.aborted || frozenEndMs !== null || observedMs > cutoff) return;
 
         if (snap) {
           if (snap.had_goals && !autoplay) {
@@ -691,9 +715,9 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       }
     };
 
-    const pollOnce = (): Promise<void> => {
+    const pollOnce = (extraSignal?: AbortSignal): Promise<void> => {
       if (pollInFlight) return pollInFlight;
-      pollInFlight = runPoll().finally(() => {
+      pollInFlight = runPoll(extraSignal).finally(() => {
         pollInFlight = null;
       });
       return pollInFlight;
@@ -782,18 +806,36 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         driverRes.error = err instanceof Error ? err.message : String(err);
       }
     } finally {
-      clearTimeout(deadlineTimer);
-      clearInterval(idleTimer);
       clearInterval(pollTimer);
-      process.off("SIGINT", onSig);
-      process.off("SIGTERM", onSig);
     }
 
-    // Drain any in-flight poll with a bounded wait; only take one final poll if the episode
-    // ended naturally BEFORE its deadline (never poll post-deadline on an expired episode).
-    if (pollInFlight) await Promise.race([pollInFlight, Bun.sleep(200)]);
-    if (frozenEndMs === null && Date.now() <= deadlineAtMs) {
-      await pollOnce();
+    // Bounded finalization: keep deadline/signal cancellation active while settling any in-flight
+    // poll or taking one bounded final snapshot on natural completion, then abort and fully settle
+    // ALL control-port work BEFORE releasing client ownership.
+    try {
+      if (frozenEndMs === null && !abortController.signal.aborted && Date.now() < deadlineAtMs) {
+        const remainingMs = Math.max(1, Math.min(200, deadlineAtMs - Date.now()));
+        const finalCtrl = new AbortController();
+        const finalTimer = setTimeout(() => finalCtrl.abort(), remainingMs);
+        try {
+          if (pollInFlight) {
+            await Promise.race([pollInFlight, new Promise<void>((r) => finalCtrl.signal.addEventListener("abort", () => r(), { once: true }))]);
+          }
+          if (!finalCtrl.signal.aborted && !abortController.signal.aborted && frozenEndMs === null && Date.now() < deadlineAtMs) {
+            await pollOnce(finalCtrl.signal);
+          }
+        } finally {
+          clearTimeout(finalTimer);
+        }
+      }
+    } finally {
+      // Cancel every remaining episode control request and wait for it to settle before releasing ownership.
+      if (!abortController.signal.aborted) abortController.abort();
+      if (pollInFlight) await pollInFlight;
+      clearTimeout(deadlineTimer);
+      clearInterval(idleTimer);
+      process.off("SIGINT", onSig);
+      process.off("SIGTERM", onSig);
     }
 
     const effectiveEndMs = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : Math.min(Date.now(), deadlineAtMs);

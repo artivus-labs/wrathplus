@@ -164,7 +164,7 @@ async function run(argv: string[]): Promise<void> {
   console.log(`Watch: ${viewOf(home, agent)}`);
   console.log(`Planner: ${model} via ${claudeAuth()}; fast tier: ${process.env.TYPESAFE_API_KEY ? "Jev" : "off (no TYPESAFE_API_KEY)"}\n`);
   try {
-    await runAgent(config, { abortController, notesHome: join(agentDir(home, agent.account), "notes") });
+    await runAgent(config, { abortController, notesHome: join(agentDir(home, agent.account), "notes"), stateHome: home, ownsLock: true });
   } finally {
     stop();
   }

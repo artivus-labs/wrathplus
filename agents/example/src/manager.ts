@@ -12,8 +12,8 @@
 //   <state home>/agents/<ACCOUNT>/running.json  while this example agent drives it
 //   <state home>/agents/<ACCOUNT>/agent.json    its harness settings (`agent-config.ts`)
 
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Subprocess } from "bun";
 
@@ -247,6 +247,7 @@ export function runningOf(home: string, agent: ManagedAgent): Running | null {
 
 export interface ClientLock {
   pid: number;
+  token: string;
   url: string;
   owner: string;
   agentId?: string | null;
@@ -254,6 +255,10 @@ export interface ClientLock {
 }
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
+/** Minimum age before an unreadable/corrupt lock file may be treated as stale. */
+const CORRUPT_LOCK_GRACE_MS = 2_000;
+/** Minimum age before a stuck reclaim mutex directory may be cleared. */
+const RECLAIM_DIR_STALE_MS = 5_000;
 
 /** Normalize a client control-port URL so loopback aliases (`localhost`, `127.0.0.1`, `[::1]`)
  *  resolve to one canonical client identity (`http://127.0.0.1:<port>`). */
@@ -280,21 +285,84 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+type ReadLockResult =
+  | { state: "missing" }
+  | { state: "valid"; lock: ClientLock }
+  | { state: "unreadable"; ageMs: number };
+
+function readLockFile(path: string): ReadLockResult {
+  try {
+    const st = statSync(path);
+    const raw = readFileSync(path, "utf8");
+    const parsed = JSON.parse(raw) as Partial<ClientLock>;
+    if (typeof parsed.pid === "number" && typeof parsed.token === "string" && parsed.token.length > 0) {
+      return { state: "valid", lock: parsed as ClientLock };
+    }
+    return { state: "unreadable", ageMs: Math.max(0, Date.now() - st.mtimeMs) };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { state: "missing" };
+    try {
+      const st = statSync(path);
+      return { state: "unreadable", ageMs: Math.max(0, Date.now() - st.mtimeMs) };
+    } catch {
+      return { state: "missing" };
+    }
+  }
+}
+
 /** Active owner of a client control-port URL (ordinary harness or eval), if its PID is alive. */
 export function clientLockOf(home: string, url: string): ClientLock | null {
   const path = clientLockPath(home, canonicalClientUrl(url));
-  if (!existsSync(path)) return null;
+  const read = readLockFile(path);
+  if (read.state === "valid" && pidAlive(read.lock.pid)) return read.lock;
+  return null;
+}
+
+/** Reclaim a confirmed-dead (or long-corrupt) lock file under an atomic per-lock `mkdir` mutex,
+ *  verifying the exact observed token/state before unlinking so a replacement owner is never removed. */
+function tryReclaimStaleLock(lockPath: string, expectedToken: string | null): boolean {
+  const reclaimDir = `${lockPath}.reclaim`;
   try {
-    const lock = JSON.parse(readFileSync(path, "utf8")) as ClientLock;
-    if (typeof lock.pid === "number" && pidAlive(lock.pid)) return lock;
-    return null;
-  } catch {
-    return null;
+    mkdirSync(reclaimDir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      try {
+        const st = statSync(reclaimDir);
+        if (Date.now() - st.mtimeMs > RECLAIM_DIR_STALE_MS) {
+          rmSync(reclaimDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Another process finished reclaiming.
+      }
+    }
+    return false;
+  }
+  try {
+    const current = readLockFile(lockPath);
+    if (current.state === "missing") return true;
+    if (current.state === "valid") {
+      if (pidAlive(current.lock.pid)) return false;
+      if (expectedToken !== null && current.lock.token !== expectedToken) return false;
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    if (current.ageMs >= CORRUPT_LOCK_GRACE_MS) {
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    return false;
+  } finally {
+    try {
+      rmdirSync(reclaimDir);
+    } catch {
+      // Ignore if already removed.
+    }
   }
 }
 
 /** Acquire exclusive ownership for a client control-port URL across ordinary and eval harnesses,
- *  returning an idempotent release callback. Refuses if another live process holds it. */
+ *  using atomic `linkSync` from a fully written temp file + token-verified release so multiprocess
+ *  contention can never publish a partial lock or delete a replacement owner's lock. */
 export function acquireClientLock(
   home: string,
   url: string,
@@ -304,39 +372,57 @@ export function acquireClientLock(
   const path = clientLockPath(home, canonical);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 
-  const writeLock = () => {
-    const fd = openSync(path, "wx", 0o600);
-    try {
-      const payload: ClientLock = {
-        pid: process.pid,
-        url: canonical,
-        owner: info.owner,
-        ...(info.agentId ? { agentId: info.agentId } : {}),
-        startedAt: new Date().toISOString(),
-      };
-      writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`);
-    } finally {
-      closeSync(fd);
-    }
+  const myToken = randomBytes(12).toString("hex");
+  const payload: ClientLock = {
+    pid: process.pid,
+    token: myToken,
+    url: canonical,
+    owner: info.owner,
+    ...(info.agentId ? { agentId: info.agentId } : {}),
+    startedAt: new Date().toISOString(),
   };
+  const tmpPath = `${path}.${process.pid}.${myToken}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
 
+  let acquired = false;
   try {
-    writeLock();
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-    const existing = clientLockOf(home, canonical);
-    if (existing) {
-      throw new Error(`client ${canonical} is already owned by ${existing.owner} (pid ${existing.pid})`);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        linkSync(tmpPath, path);
+        acquired = true;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+        const current = readLockFile(path);
+        if (current.state === "missing") continue;
+        if (current.state === "valid") {
+          if (pidAlive(current.lock.pid)) {
+            throw new Error(`client ${canonical} is already owned by ${current.lock.owner} (pid ${current.lock.pid})`);
+          }
+          if (tryReclaimStaleLock(path, current.lock.token)) continue;
+          throw new Error(`client ${canonical} is already owned (stale lock reclamation in progress)`);
+        }
+        // Unreadable/partially initialized lock is NEVER treated as immediately stale.
+        if (current.ageMs >= CORRUPT_LOCK_GRACE_MS && tryReclaimStaleLock(path, null)) continue;
+        throw new Error(`client ${canonical} is already owned (lock busy)`);
+      }
     }
-    rmSync(path, { force: true });
-    writeLock();
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+
+  if (!acquired) {
+    throw new Error(`client ${canonical} is already owned`);
   }
 
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    rmSync(path, { force: true });
+    const current = readLockFile(path);
+    if (current.state === "valid" && current.lock.token === myToken) {
+      rmSync(path, { force: true });
+    }
   };
 }
 

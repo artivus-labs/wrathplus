@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { NORTHSHIRE_EVAL_ID, readEvalRun } from "../../console/server/evals.ts";
 import { serveDashboard } from "../src/dashboard.ts";
-import { canonicalClientUrl, clientLockOf, markRunning, runningOf } from "../src/manager.ts";
+import { runAgent } from "../src/index.ts";
+import { acquireClientLock, canonicalClientUrl, clientLockOf, markRunning, runningOf } from "../src/manager.ts";
 import { runEval } from "../src/evals/runner.ts";
 import type { EvalDriver } from "../src/evals/types.ts";
 
@@ -579,6 +580,235 @@ describe("eval runner and console API", () => {
       expect(clientLockOf(home, `http://127.0.0.1:${port}`)).toBeNull();
     } finally {
       fakeClient.stop(true);
+    }
+  });
+
+  test("multiprocess lock contention (24 processes) allows zero overlapping owners and reclaims dead PIDs safely", async () => {
+    const home = makeTmp();
+    const managerPath = join(import.meta.dir, "..", "src", "manager.ts");
+    const logPath = join(home, "intervals.jsonl");
+    const workerScript = `
+      import { appendFileSync } from "node:fs";
+      import { acquireClientLock } from ${JSON.stringify(managerPath)};
+      const [home, url, logPath] = process.argv.slice(2);
+      try {
+        const release = acquireClientLock(home, url, { owner: "proc-" + process.pid });
+        const start = Date.now();
+        await Bun.sleep(25);
+        const end = Date.now();
+        appendFileSync(logPath, JSON.stringify({ pid: process.pid, start, end }) + "\\n");
+        release();
+      } catch {
+        // Expected contention refusal.
+      }
+    `;
+    const scriptPath = join(home, "worker.ts");
+    writeFileSync(scriptPath, workerScript);
+
+    // Run 3 rounds of 24 concurrent child processes mixing 127.0.0.1 and localhost aliases.
+    for (let round = 0; round < 3; round++) {
+      const procs = Array.from({ length: 24 }, (_, i) => {
+        const url = i % 2 === 0 ? "http://127.0.0.1:19991" : "http://localhost:19991";
+        return Bun.spawn(["bun", "run", scriptPath, home, url, logPath], { stdout: "ignore", stderr: "ignore" });
+      });
+      await Promise.all(procs.map((p) => p.exited));
+    }
+
+    const raw = await Bun.file(logPath).text();
+    const intervals = raw
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { pid: number; start: number; end: number })
+      .sort((a, b) => a.start - b.start);
+    expect(intervals.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < intervals.length; i++) {
+      // Strictly non-overlapping ownership intervals!
+      expect(intervals[i]!.start).toBeGreaterThanOrEqual(intervals[i - 1]!.end);
+    }
+
+    // Dead PID stale lock reclamation + release does not delete replacement owner.
+    const url = "http://127.0.0.1:19992";
+    const lockRelease = acquireClientLock(home, url, { owner: "first" });
+    lockRelease();
+    const deadDir = join(home, "locks");
+    mkdirSync(deadDir, { recursive: true });
+    // Acquire once, overwrite pid with guaranteed-dead pid, then reclaim cleanly.
+    const tmpRel = acquireClientLock(home, url, { owner: "to-die" });
+    const lockFile = join(deadDir, (await import("node:fs")).readdirSync(deadDir).find((f) => f.endsWith(".lock"))!);
+    const deadPayload = JSON.parse((await import("node:fs")).readFileSync(lockFile, "utf8")) as Record<string, unknown>;
+    deadPayload.pid = 999_999; // dead pid
+    writeFileSync(lockFile, JSON.stringify(deadPayload));
+    const reclaimedRelease = acquireClientLock(home, url, { owner: "reclaimer" });
+    expect(clientLockOf(home, url)?.owner).toBe("reclaimer");
+    // Calling old holder's release must NOT remove reclaimer's lock!
+    tmpRel();
+    expect(clientLockOf(home, url)?.owner).toBe("reclaimer");
+    reclaimedRelease();
+    expect(clientLockOf(home, url)).toBeNull();
+  });
+
+  test("cancels expired polls before ownership handoff so old eval sends zero Lua after return", async () => {
+    const home = makeTmp();
+    const token = "eval-handoff-tok";
+    let driverStarted = false;
+    let handedOff = false;
+    let luaAfterHandoff = 0;
+    let evSeq = 1;
+    let queryPending = false;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          if (driverStarted) await Bun.sleep(450);
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Aldric", race: "Human", class: "PALADIN", class_name: "Paladin", level: 1, dead: false },
+            world: { map: 0, x: -8949.9, y: -132.5, z: 83.5, facing: 0, zone_id: 12, area_id: 9 },
+          });
+        }
+        if (url.pathname === "/events") {
+          const events = queryPending ? [{ seq: ++evSeq, event: "QUEST_QUERY_COMPLETE", args: [] }] : [];
+          queryPending = false;
+          return Response.json({ events, next: evSeq });
+        }
+        if (handedOff) luaAfterHandoff++;
+        const code = await req.text();
+        if (code.includes("if true and QueryQuestsCompleted")) queryPending = true;
+        return Response.json({
+          ok: true,
+          values: [{ name: "Aldric", race: "Human", class: "Paladin", level: 1, xp: 0, money: 0, dead: false, completed: [] }],
+        });
+      },
+    });
+    const slowDriver: EvalDriver = {
+      id: "slow",
+      label: "Slow",
+      async run(ctx) {
+        driverStarted = true;
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+          setTimeout(resolve, 1_000);
+        });
+        return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "done" };
+      },
+    };
+    try {
+      const { run } = await runEval({
+        home,
+        driver: "slow",
+        model: "probe",
+        drivers: { slow: slowDriver },
+        url: `http://127.0.0.1:${srv.port}`,
+        token,
+        maxDurationMs: 35,
+        idleMs: 5_000,
+        pollMs: 10,
+        log: () => {},
+      });
+      expect(run.endReason).toBe("episode-limit");
+      const newOwnerRelease = acquireClientLock(home, `http://127.0.0.1:${srv.port}`, { owner: "new-owner" });
+      handedOff = true;
+      await Bun.sleep(500);
+      newOwnerRelease();
+      expect(luaAfterHandoff).toBe(0);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("ordinary runAgent entry checks shared lock and sends zero requests when eval owns client", async () => {
+    const home = makeTmp();
+    let requests = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch() {
+        requests++;
+        return Response.json({ ok: true });
+      },
+    });
+    const url = `http://127.0.0.1:${srv.port}`;
+    const release = acquireClientLock(home, url, { owner: "eval:claude:sonnet" });
+    try {
+      const abortController = new AbortController();
+      await expect(
+        runAgent(
+          { url: `http://localhost:${srv.port}`, token: "tok", goal: "level up", model: "sonnet", checkInSeconds: 0 },
+          { abortController, notesHome: join(home, "notes"), stateHome: home },
+        ),
+      ).rejects.toThrow("already owned");
+      expect(requests).toBe(0);
+    } finally {
+      release();
+      srv.stop(true);
+    }
+  });
+
+  test("natural driver completion uses bounded finalization instead of blocking on slow final poll", async () => {
+    const home = makeTmp();
+    const token = "eval-natfinal-tok";
+    let driverFinished = false;
+    let evSeq = 1;
+    let queryPending = false;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          if (driverFinished) await Bun.sleep(550);
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Aldric", race: "Human", class: "PALADIN", class_name: "Paladin", level: 1, dead: false },
+            world: { map: 0, x: -8949.9, y: -132.5, z: 83.5, facing: 0, zone_id: 12, area_id: 9 },
+          });
+        }
+        if (url.pathname === "/events") {
+          const events = queryPending ? [{ seq: ++evSeq, event: "QUEST_QUERY_COMPLETE", args: [] }] : [];
+          queryPending = false;
+          return Response.json({ events, next: evSeq });
+        }
+        const code = await req.text();
+        if (code.includes("if true and QueryQuestsCompleted")) queryPending = true;
+        return Response.json({
+          ok: true,
+          values: [{ name: "Aldric", race: "Human", class: "Paladin", level: 1, xp: 0, money: 0, dead: false, completed: [] }],
+        });
+      },
+    });
+    const instantDriver: EvalDriver = {
+      id: "instant",
+      label: "Instant",
+      async run() {
+        driverFinished = true;
+        return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "done" };
+      },
+    };
+    try {
+      const t0 = Date.now();
+      await runEval({
+        home,
+        driver: "instant",
+        model: "probe",
+        drivers: { instant: instantDriver },
+        url: `http://127.0.0.1:${srv.port}`,
+        token,
+        maxDurationMs: 40,
+        idleMs: 5_000,
+        pollMs: 500,
+        log: () => {},
+      });
+      const elapsed = Date.now() - t0;
+      expect(elapsed).toBeLessThan(300); // bounded by maxDurationMs/200ms, NOT 550ms
+    } finally {
+      srv.stop(true);
     }
   });
 });
