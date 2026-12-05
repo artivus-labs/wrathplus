@@ -1,0 +1,481 @@
+// `wrath-session/1` session writer (issue #231): writes session.json, live.json, manifest.json
+// and the trace, events and calls streams from WrathPlus client samples and MCP tool calls.
+
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import {
+  atomicWriteJson,
+  CALL_TOOL_MAX,
+  type CallOpenRow,
+  type CallOrigin,
+  clampCallArgs,
+  classIdOf,
+  cutString,
+  type EventsState,
+  type LiveFile,
+  type LiveFlag,
+  type ManifestFile,
+  raceIdOf,
+  SESSION_FORMAT,
+  type SessionCharacter,
+  type SessionFile,
+  sessionIdFromToken,
+  TRACE_CHAT_MAX_CHARS,
+  type TraceChatKind,
+  type TraceData,
+  type TraceSheet,
+  type TraceState,
+  type TraceTarget,
+} from "./format.ts";
+import { SegmentWriter } from "./segments.ts";
+
+/** Position + state + sheet snapshot observed from the WrathPlus client. */
+export interface SessionSample {
+  ts: number;
+  character?: {
+    guid: string;
+    name?: string | null;
+    race?: string | number | null;
+    class?: string | number | null;
+  } | null;
+  pos?: { map: number; x: number; y: number; z: number; o: number } | null;
+  state: Partial<TraceState>;
+  sheet?: Partial<TraceSheet>;
+  /** Server-confirmed quest ids turned in since the previous observation (not baseline). */
+  qdone?: number[];
+  /** Lines the character itself said since the previous observation. */
+  chat?: [TraceChatKind, string][];
+  /** Event stream stats for live.json. */
+  stream?: { connected: boolean; events: number; seq: number } | null;
+}
+
+export interface SessionWriterOptions {
+  /** Session directory (created if missing, mode 0700). */
+  dir: string;
+  /** Optional token hashed to the 16-hex session id (never stored). */
+  token?: string;
+  /** Explicit 16-hex session id (takes precedence over token hash). */
+  id?: string;
+  /** Secrets redacted from every JSONL line. */
+  secrets?: readonly string[];
+  stack?: { version: string; commit?: string };
+  world?: string;
+  owner?: string;
+  group?: string;
+  now?: () => number;
+}
+
+const JUMP_DISTANCE_SQ = 100 * 100;
+
+function emptyTraceState(): TraceState {
+  return {
+    hp: null,
+    hpMax: null,
+    pw: null,
+    pwMax: null,
+    pwType: null,
+    level: null,
+    xp: null,
+    xpMax: null,
+    auras: [],
+    combat: false,
+    mounted: false,
+    taxi: false,
+    dead: false,
+    ghost: false,
+    resting: false,
+    zone: null,
+    area: null,
+    target: null,
+    cast: null,
+  };
+}
+
+function emptyTraceSheet(): TraceSheet {
+  return {
+    money: null,
+    equip: null,
+    bags: null,
+    inv: null,
+    dur: null,
+    quests: null,
+    rep: null,
+    skills: null,
+  };
+}
+
+function emptyEventsState(): EventsState {
+  return {
+    level: null,
+    zone: null,
+    area: null,
+    map: null,
+    instanceType: null,
+    dead: false,
+    released: false,
+    taxi: false,
+    group: null,
+  };
+}
+
+function sheetPatch(prev: number[][] | null, next: number[][] | null, keyLen: number): number[][] | null | undefined {
+  if (next === null) return prev === null ? undefined : null;
+  if (prev === null) return next;
+  const keyOf = (row: number[]) => row.slice(0, keyLen).join(":");
+  const prevMap = new Map(prev.map((r) => [keyOf(r), r]));
+  const nextMap = new Map(next.map((r) => [keyOf(r), r]));
+  const diff: number[][] = [];
+  for (const [k, row] of nextMap) {
+    const old = prevMap.get(k);
+    if (!old || JSON.stringify(old) !== JSON.stringify(row)) diff.push(row);
+  }
+  for (const [k, old] of prevMap) {
+    if (!nextMap.has(k)) diff.push(old.slice(0, keyLen));
+  }
+  return diff.length > 0 ? diff : undefined;
+}
+
+const SHEET_KEYS: readonly [keyof Omit<TraceSheet, "money">, number][] = [
+  ["equip", 1],
+  ["bags", 1],
+  ["inv", 2],
+  ["dur", 1],
+  ["quests", 1],
+  ["rep", 1],
+  ["skills", 1],
+];
+
+function flagsOf(s: TraceState): LiveFlag[] {
+  const out: LiveFlag[] = [];
+  if (s.combat) out.push("combat");
+  if (s.mounted) out.push("mounted");
+  if (s.taxi) out.push("taxi");
+  if (s.dead) out.push("dead");
+  if (s.ghost) out.push("ghost");
+  if (s.resting) out.push("resting");
+  return out;
+}
+
+export class SessionWriter {
+  readonly dir: string;
+  readonly id: string;
+  readonly #now: () => number;
+  readonly #trace: SegmentWriter;
+  readonly #events: SegmentWriter;
+  readonly #calls: SegmentWriter;
+
+  #session: SessionFile;
+  #traceState: TraceState = emptyTraceState();
+  #traceSheet: TraceSheet = emptyTraceSheet();
+  #eventsState: EventsState = emptyEventsState();
+  #pos: { map: number; x: number; y: number; z: number; o: number } | null = null;
+  #observedTs: number | null = null;
+  #lastStream: LiveFile["stream"] = null;
+  #openCalls = new Map<number, CallOpenRow>();
+  #lastCallId = 0;
+  #closed = false;
+
+  constructor(options: SessionWriterOptions) {
+    this.dir = options.dir;
+    this.#now = options.now ?? Date.now;
+    this.id = options.id ?? sessionIdFromToken(options.token);
+    if (!/^[0-9a-f]{16}$/.test(this.id)) throw new Error(`session id must be 16 lowercase hex chars: ${this.id}`);
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+
+    const secrets = [...(options.secrets ?? []), ...(options.token ? [options.token] : [])];
+    const started = Math.trunc(this.#now());
+    this.#session = {
+      format: SESSION_FORMAT,
+      id: this.id,
+      character: null,
+      stack: options.stack ?? { version: "wrathplus-0.1.0" },
+      module: null,
+      ...(options.owner ? { owner: options.owner } : {}),
+      ...(options.group ? { group: options.group } : {}),
+      ...(options.world ? { world: options.world } : {}),
+      started,
+      opened: started,
+      ended: null,
+    };
+
+    this.#trace = new SegmentWriter({
+      dir: this.dir,
+      stream: "trace",
+      ordered: true,
+      secrets,
+      makeKey: (ts) => ({
+        ts,
+        kind: "key",
+        map: this.#pos?.map ?? null,
+        x: this.#pos?.x ?? null,
+        y: this.#pos?.y ?? null,
+        z: this.#pos?.z ?? null,
+        o: this.#pos?.o ?? null,
+        data: { ...this.#traceState, ...this.#traceSheet },
+      }),
+    });
+    this.#events = new SegmentWriter({
+      dir: this.dir,
+      stream: "events",
+      secrets,
+      makeKey: (ts) => ({ ts, kind: "key", state: { ...this.#eventsState } }),
+    });
+    this.#calls = new SegmentWriter({
+      dir: this.dir,
+      stream: "calls",
+      secrets,
+      makeKey: (ts) => ({ ts, kind: "key", open: [...this.#openCalls.values()] }),
+    });
+
+    this.#writeSession();
+    this.#writeLive(started);
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  get session(): Readonly<SessionFile> {
+    return this.#session;
+  }
+
+  /** Fold one client sample into `trace`, `events`, `session.json` and `live.json`. */
+  observeSample(sample: SessionSample): void {
+    if (this.#closed) return;
+    const ts = Math.trunc(sample.ts);
+
+    // 1. Update session.json character metadata once known.
+    if (sample.character?.guid) {
+      const nextChar: SessionCharacter = {
+        guid: sample.character.guid,
+        name: sample.character.name ?? this.#session.character?.name ?? null,
+        race: raceIdOf(sample.character.race) ?? this.#session.character?.race ?? null,
+        class: classIdOf(sample.character.class) ?? this.#session.character?.class ?? null,
+      };
+      if (JSON.stringify(nextChar) !== JSON.stringify(this.#session.character)) {
+        this.#session = { ...this.#session, character: nextChar };
+        this.#writeSession();
+      }
+    }
+
+    // 2. Position sample (`trace` `pos` row).
+    if (sample.pos) {
+      const p = sample.pos;
+      const prev = this.#pos;
+      const moved =
+        !prev ||
+        prev.map !== p.map ||
+        Math.abs(prev.x - p.x) > 0.05 ||
+        Math.abs(prev.y - p.y) > 0.05 ||
+        Math.abs(prev.z - p.z) > 0.05 ||
+        Math.abs(prev.o - p.o) > 0.05;
+      if (moved) {
+        const jumped =
+          prev !== null &&
+          (prev.map !== p.map || (p.x - prev.x) ** 2 + (p.y - prev.y) ** 2 > JUMP_DISTANCE_SQ);
+        this.#pos = { ...p };
+        this.#trace.write({
+          ts,
+          kind: "pos",
+          map: p.map,
+          x: p.x,
+          y: p.y,
+          z: p.z,
+          o: p.o,
+          ...(jumped ? { data: { jump: 1 as const } } : {}),
+        });
+      }
+    }
+
+    // 3. Diff trace state + sheet (`trace` `state` row).
+    const nextState: TraceState = { ...this.#traceState, ...sample.state };
+    const nextSheet: TraceSheet = { ...this.#traceSheet, ...(sample.sheet ?? {}) };
+    const stateDelta: Record<string, unknown> = {};
+
+    for (const key of Object.keys(nextState) as (keyof TraceState)[]) {
+      if (JSON.stringify(nextState[key]) !== JSON.stringify(this.#traceState[key])) {
+        stateDelta[key] = nextState[key];
+      }
+    }
+    if (nextSheet.money !== this.#traceSheet.money) stateDelta.money = nextSheet.money;
+    for (const [key, keyLen] of SHEET_KEYS) {
+      const diff = sheetPatch(this.#traceSheet[key], nextSheet[key], keyLen);
+      if (diff !== undefined) stateDelta[key] = diff;
+    }
+    if (sample.qdone && sample.qdone.length > 0) stateDelta.qdone = [...sample.qdone];
+    if (sample.chat && sample.chat.length > 0) {
+      stateDelta.chat = sample.chat.map(([kind, text]) => [kind, text.slice(0, TRACE_CHAT_MAX_CHARS)]);
+    }
+
+    const prevState = this.#traceState;
+    this.#traceState = nextState;
+    this.#traceSheet = nextSheet;
+
+    if (Object.keys(stateDelta).length > 0) {
+      this.#trace.write({ ts, kind: "state", data: stateDelta });
+    }
+
+    // 4. Derive milestone rows for `events`.
+    this.#emitEvents(ts, prevState, nextState, sample.qdone);
+
+    this.#observedTs = ts;
+    if (sample.stream !== undefined) this.#lastStream = sample.stream;
+    this.#writeLive(Math.trunc(this.#now()));
+  }
+
+  /** Record the dispatch of one tool call; returns its strictly increasing call id. */
+  callStart(tool: string, args: unknown, origin: CallOrigin = { type: "tool" }): number {
+    if (this.#closed) return 0;
+    const now = Math.trunc(this.#now());
+    const id = Math.max(now, this.#lastCallId + 1);
+    this.#lastCallId = id;
+    const row: CallOpenRow = {
+      ts: id,
+      kind: "call",
+      id,
+      origin,
+      tool: cutString(tool, CALL_TOOL_MAX),
+      args: clampCallArgs(args ?? {}),
+    };
+    this.#calls.write(row as unknown as Record<string, unknown> & { ts: number });
+    this.#openCalls.set(id, row);
+    return id;
+  }
+
+  /** Record the result of an earlier `callStart`. */
+  callEnd(id: number, text: string, isError: boolean, durationMs: number): void {
+    if (this.#closed || id <= 0 || !this.#openCalls.has(id)) return;
+    const ts = Math.max(Math.trunc(this.#now()), id);
+    // Keep the call in `#openCalls` during `write` so a segment rollover restates it in `key.open`.
+    this.#calls.write({
+      ts,
+      kind: "result",
+      id,
+      text: cutString(text, 65_536),
+      error: isError,
+      durationMs: Math.max(0, Math.round(durationMs)),
+    });
+    this.#openCalls.delete(id);
+  }
+
+  /** Finalize the session: compress all segments, stamp `ended`, write `manifest.json`. */
+  close(now = this.#now()): ManifestFile {
+    const endTs = Math.max(Math.trunc(now), this.#session.started);
+    if (!this.#closed) {
+      this.#closed = true;
+      this.#session = { ...this.#session, ended: endTs };
+      this.#writeSession();
+      this.#writeLive(endTs);
+    }
+    const segments = [
+      ...this.#trace.close(),
+      ...this.#events.close(),
+      ...this.#calls.close(),
+    ];
+    const manifest: ManifestFile = {
+      format: SESSION_FORMAT,
+      id: this.id,
+      written: endTs,
+      segments,
+    };
+    atomicWriteJson(join(this.dir, "manifest.json"), manifest);
+    return manifest;
+  }
+
+  #emitEvents(ts: number, prev: TraceState, next: TraceState, qdone?: number[]): void {
+    if (next.zone !== null && next.zone !== this.#eventsState.zone) {
+      const from = this.#eventsState.zone;
+      this.#eventsState.zone = next.zone;
+      this.#events.write({ ts, kind: "zone", ...(from !== null ? { from } : {}), to: next.zone });
+    }
+    if (next.area !== null && next.area !== this.#eventsState.area) {
+      const from = this.#eventsState.area;
+      this.#eventsState.area = next.area;
+      this.#events.write({ ts, kind: "area", ...(from !== null ? { from } : {}), to: next.area });
+    }
+    if (next.level !== null && next.level !== this.#eventsState.level) {
+      const from = this.#eventsState.level;
+      this.#eventsState.level = next.level;
+      this.#events.write({
+        ts,
+        kind: "level",
+        ...(from !== null ? { from } : {}),
+        to: next.level,
+        ...(next.xp !== null ? { xp: next.xp } : {}),
+      });
+    }
+    if (this.#pos && this.#pos.map !== this.#eventsState.map) {
+      this.#eventsState.map = this.#pos.map;
+    }
+    if (!prev.dead && next.dead) {
+      this.#eventsState.dead = true;
+      this.#events.write({
+        ts,
+        kind: "death",
+        ...(this.#pos ? { position: { map: this.#pos.map, x: this.#pos.x, y: this.#pos.y, z: this.#pos.z, source: "death_spot" } } : {}),
+        ...(next.zone !== null ? { zone: next.zone } : {}),
+        ...(next.area !== null ? { area: next.area } : {}),
+        ...(next.ghost ? { released: true } : {}),
+      });
+    }
+    if (!prev.ghost && next.ghost) {
+      this.#eventsState.released = true;
+      this.#events.write({ ts, kind: "release" });
+    }
+    if ((prev.dead || prev.ghost) && !next.dead && !next.ghost) {
+      this.#eventsState.dead = false;
+      this.#eventsState.released = false;
+      this.#events.write({ ts, kind: "resurrect" });
+    }
+    if (!prev.taxi && next.taxi) {
+      this.#eventsState.taxi = true;
+      this.#events.write({
+        ts,
+        kind: "taxi",
+        ...(this.#pos ? { position: { map: this.#pos.map, x: this.#pos.x, y: this.#pos.y, z: this.#pos.z } } : {}),
+        ...(next.zone !== null ? { zone: next.zone } : {}),
+        ...(next.area !== null ? { area: next.area } : {}),
+      });
+    } else if (prev.taxi && !next.taxi) {
+      this.#eventsState.taxi = false;
+      this.#events.write({
+        ts,
+        kind: "taxi_landed",
+        ...(this.#pos ? { position: { map: this.#pos.map, x: this.#pos.x, y: this.#pos.y, z: this.#pos.z } } : {}),
+        ...(next.zone !== null ? { zone: next.zone } : {}),
+        ...(next.area !== null ? { area: next.area } : {}),
+      });
+    }
+    if (qdone) {
+      for (const id of qdone) {
+        if (Number.isInteger(id) && id > 0) this.#events.write({ ts, kind: "quest", id });
+      }
+    }
+  }
+
+  #writeSession(): void {
+    atomicWriteJson(join(this.dir, "session.json"), this.#session);
+  }
+
+  #writeLive(ts: number): void {
+    const live: LiveFile = {
+      ts,
+      observed: this.#observedTs,
+      map: this.#pos?.map ?? null,
+      x: this.#pos?.x ?? null,
+      y: this.#pos?.y ?? null,
+      z: this.#pos?.z ?? null,
+      o: this.#pos?.o ?? null,
+      level: this.#traceState.level,
+      hp: this.#traceState.hp,
+      hpMax: this.#traceState.hpMax,
+      zone: this.#traceState.zone,
+      area: this.#traceState.area,
+      flags: flagsOf(this.#traceState),
+      stream: this.#lastStream,
+    };
+    atomicWriteJson(join(this.dir, "live.json"), live);
+  }
+}
+
+export type { TraceData, TraceTarget };

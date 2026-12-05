@@ -14,8 +14,9 @@ import { type EarlyKeep, type Judge, trials } from "./judge.ts";
 import { stateDir } from "./monitor.ts";
 import { characterKey, type SampleStore, type Sampler, scorecard } from "./scorecard.ts";
 import { EDIT_REFUSALS, overCapText, Scratchpad } from "./scratchpad.ts";
+import type { SessionWriter } from "./session/writer.ts";
 import { STATE_SUMMARY_DESCRIPTION, stateSummary } from "./summary.ts";
-import { booleanish, declared, textResult, type ToolSpec, toolServer } from "./toolset.ts";
+import { booleanish, declared, textResult, type ToolCallObserver, type ToolSpec, toolServer } from "./toolset.ts";
 
 /** The agent helpers an outside agent needs, and which of them finish in the background. Every
  *  claim here is checked against crates/wrathplus-agent (src/world.rs, src/nav.rs, lua/wp/*.lua);
@@ -124,6 +125,8 @@ export interface ToolOptions {
   /** The server's state folder (the scratchpad): WRATHPLUS_MCP_STATE_DIR, else `mcp` beside the
    *  client's modules folder. */
   stateDir?: string;
+  /** Optional `wrath-session/1` writer recording every MCP tool call and result. */
+  session?: SessionWriter;
 }
 
 export interface Judging {
@@ -596,5 +599,11 @@ function judgingTools(ready: () => Judging | string): ToolSpec[] {
 }
 
 export function createServer(client: AgentClient, options: ToolOptions = {}): Server {
-  return toolServer(buildTools(client, options));
+  const observer: ToolCallObserver | undefined = options.session
+    ? {
+        onStart: (tool, args) => options.session!.callStart(tool, args),
+        onEnd: (id, text, isError, durationMs) => options.session!.callEnd(id, text, isError, durationMs),
+      }
+    : undefined;
+  return toolServer(buildTools(client, options), undefined, observer);
 }
