@@ -172,15 +172,22 @@ export const claudeDriver: EvalDriver = {
               segmentCost = total;
             }
             emit();
+            if (m.subtype === "error_max_turns") {
+              endReason = "max-turns";
+              break;
+            }
             if (m.is_error) {
-              errorMsg = typeof m.result === "string" ? m.result : "claude agent error";
+              const errs = Array.isArray(m.errors) ? m.errors.join("; ") : undefined;
+              errorMsg = typeof m.result === "string" && m.result
+                ? m.result
+                : errs || (typeof m.subtype === "string" ? m.subtype : "claude agent error");
               endReason = "driver-error";
               break;
             }
           }
         }
 
-        if (errorMsg || ctx.signal.aborted) break;
+        if (errorMsg || endReason === "max-turns" || ctx.signal.aborted) break;
         if (ctx.latestScore()?.passed) {
           endReason = "goal-complete";
           break;
