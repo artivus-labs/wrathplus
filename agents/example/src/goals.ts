@@ -17,15 +17,17 @@ export interface LuaResult {
   error?: string;
 }
 
-export type Lua = (code: string) => Promise<LuaResult>;
+export type Lua = (code: string, signal?: AbortSignal) => Promise<LuaResult>;
 
 /** A `Lua` over the client's control port. */
-export function controlLua(url: string, token: string): Lua {
-  return async (code) => {
+export function controlLua(url: string, token: string, defaultSignal?: AbortSignal): Lua {
+  return async (code, signal) => {
+    const signals = [defaultSignal, signal].filter((s): s is AbortSignal => Boolean(s));
     const response = await fetch(`${url}/lua`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
       body: code,
+      ...(signals.length === 1 ? { signal: signals[0] } : signals.length > 1 ? { signal: AbortSignal.any(signals) } : {}),
     });
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
     return (await response.json()) as LuaResult;

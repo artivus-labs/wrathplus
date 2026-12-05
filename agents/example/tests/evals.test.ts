@@ -811,4 +811,100 @@ describe("eval runner and console API", () => {
       srv.stop(true);
     }
   });
+
+  test("ordinary runAgent cancels and settles RunnerLock/party/watch before releasing lock on planner failure", async () => {
+    const home = makeTmp();
+    const requests: Array<{ path: string; body: string; ownerAtStart: string | null; ownerAtEnd: string | null }> = [];
+    let url = "";
+    let markKeepOn!: () => void;
+    const keepOnSeen = new Promise<void>((resolve) => {
+      markKeepOn = resolve;
+    });
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const parsed = new URL(req.url);
+        const body = req.method === "POST" ? await req.text() : "";
+        const ownerAtStart = clientLockOf(home, url)?.owner ?? null;
+        if (parsed.pathname === "/events") {
+          const waitMs = Number(parsed.searchParams.get("wait_ms") ?? "0");
+          if (waitMs > 0) {
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, Math.min(waitMs, 500));
+              req.signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(t);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+          }
+          const ownerAtEnd = clientLockOf(home, url)?.owner ?? null;
+          requests.push({ path: parsed.pathname, body, ownerAtStart, ownerAtEnd });
+          return Response.json({ events: [], next: 1, missed: 0 });
+        }
+        if (parsed.pathname === "/lua") {
+          if (body.includes("Goals.on = false")) {
+            await Bun.sleep(80);
+            const ownerAtEnd = clientLockOf(home, url)?.owner ?? null;
+            requests.push({ path: parsed.pathname, body, ownerAtStart, ownerAtEnd });
+            return Response.json({ ok: true, values: [true] });
+          }
+          const ownerAtEnd = clientLockOf(home, url)?.owner ?? null;
+          requests.push({ path: parsed.pathname, body, ownerAtStart, ownerAtEnd });
+          if (body.includes("Goals.on = true")) {
+            markKeepOn();
+            return Response.json({ ok: true, values: ["reasserted"] });
+          }
+          return Response.json({ ok: true, values: [[]] });
+        }
+        const ownerAtEnd = clientLockOf(home, url)?.owner ?? null;
+        requests.push({ path: parsed.pathname, body, ownerAtStart, ownerAtEnd });
+        return Response.json({ folder: home });
+      },
+    });
+    url = `http://127.0.0.1:${srv.port}`;
+    const abortController = new AbortController();
+    let releaseReplacement: (() => void) | undefined;
+    try {
+      await expect(
+        runAgent(
+          { url, token: "tok", goal: "level up", model: "sonnet", checkInSeconds: 0 },
+          {
+            abortController,
+            notesHome: join(home, "notes"),
+            stateHome: home,
+            stdin: false,
+            backgroundIntervalMs: 30,
+            planner: async function* () {
+              await keepOnSeen;
+              await Bun.sleep(20);
+              throw new Error("planner boom");
+            },
+          },
+        ),
+      ).rejects.toThrow("planner boom");
+
+      // Lock must be released once runAgent rejects, and RunnerLock's Goals.on=false cleanup
+      // must have both started AND finished while the old harness still held ownership.
+      expect(clientLockOf(home, url)).toBeNull();
+      const keepOnCalls = requests.filter((r) => r.path === "/lua" && r.body.includes("Goals.on = true"));
+      const runnerOffCalls = requests.filter((r) => r.path === "/lua" && r.body.includes("Goals.on = false"));
+      expect(keepOnCalls.length).toBeGreaterThanOrEqual(1);
+      expect(runnerOffCalls.length).toBe(1);
+      expect(runnerOffCalls[0]!.ownerAtStart).toBe("example:sonnet");
+      expect(runnerOffCalls[0]!.ownerAtEnd).toBe("example:sonnet");
+
+      // Replacement owner acquires the client; wait several background intervals and verify zero late requests.
+      releaseReplacement = acquireClientLock(home, url, { owner: "eval:claude:sonnet" });
+      const atHandoff = requests.length;
+      await Bun.sleep(200);
+      expect(requests.slice(atHandoff)).toEqual([]);
+    } finally {
+      releaseReplacement?.();
+      srv.stop(true);
+    }
+  });
 });
