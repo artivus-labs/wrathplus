@@ -1,0 +1,91 @@
+// Shared eval driver helpers: canonical MCP tool allowlist, system prompt, status nudges, and
+// MCP server environment construction reused across Claude, Codex, and future model drivers.
+
+import { tokenFile } from "../../env.ts";
+import type { DriverContext } from "../types.ts";
+
+/** Clean eval tool names on our WrathPlus MCP server (no judge/propose tools, no local shell). */
+export const EVAL_MCP_TOOL_NAMES = [
+  "run_snippet",
+  "state_summary",
+  "read_events",
+  "client_status",
+  "write_scratchpad",
+  "read_scratchpad",
+  "edit_scratchpad",
+  "list_files",
+  "read_file",
+  "write_file",
+  "edit_file",
+  "delete_file",
+  "search_lua",
+  "read_lua_doc",
+  "take_screenshot",
+  "world_point",
+] as const;
+
+export const EVAL_MCP_TOOL_SET: ReadonlySet<string> = new Set(EVAL_MCP_TOOL_NAMES);
+
+/** Claude Agent SDK prefixed form (`mcp__wrathplus__<name>`). */
+export const EVAL_MCP_TOOLS = EVAL_MCP_TOOL_NAMES.map((name) => `mcp__wrathplus__${name}`);
+
+export function evalSystemPrompt(autoplay: boolean, toolPrefix = "mcp__wrathplus__"): string {
+  const surface = toolPrefix ? `the \`${toolPrefix}*\` tools` : "the provided WrathPlus MCP tools";
+  return [
+    "You are an autonomous agent being evaluated in World of Warcraft (3.3.5a) through the WrathPlus MCP server.",
+    `You have NO shell, local filesystem, or web tools — act only through ${surface}.`,
+    "Use `run_snippet` (Lua) for actions and reading game state, `state_summary` and `client_status` for snapshots, `read_events` (with `wait_ms` up to 25000 ms) to wait for `AGENT_WALK_DONE`, `AGENT_COMBAT_DONE`, `AGENT_QUESTS_DONE`, `QUEST_LOG_UPDATE`, etc., and `write_scratchpad` / `edit_scratchpad` to track your plan.",
+    autoplay
+      ? "Built-in Lua helpers and policies (`Goals.on`, custom Lua modules via `write_file`) are permitted in this eval mode."
+      : "Direct-driving eval mode: built-in `Goals.on` autoplay is DISABLED and disallowed. Do NOT set `Goals.on = true`; drive navigation, combat, and questing yourself using `AgentMoveTo`, `AgentInteract`, `AgentNearby`, `Combat`/`Quests` calls, stock WoW Lua APIs, or your own Lua modules.",
+    "Keep working continuously toward the objective until it is completed. Never stop to ask the user questions.",
+  ].join("\n");
+}
+
+export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
+  const s = ctx.latestScore();
+  const remMin = Math.max(0, (ctx.evalDef.maxDurationMs - elapsedMs) / 60_000);
+  if (!s) {
+    return `Status check: ${remMin.toFixed(1)} min remaining. Continue working toward the objective.`;
+  }
+  const doneTitles = s.quests.filter((q) => q.done).map((q) => q.title);
+  return [
+    `Status check (${remMin.toFixed(1)} min remaining):`,
+    `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
+    `- Core Northshire quests completed: ${s.coreQuestsDone}/${s.coreQuestsTotal}${doneTitles.length ? ` (${doneTitles.join(", ")})` : ""}`,
+    `- Report to Goldshire turned in: ${s.metrics.reportTurnedIn ? "yes" : "no"}`,
+    "Continue playing until Report to Goldshire is turned in to Marshal Dughan in Goldshire.",
+  ].join("\n");
+}
+
+export function buildEvalMcpEnv(ctx: DriverContext): Record<string, string> {
+  return {
+    WRATHPLUS_AGENT_URL: ctx.url,
+    WRATHPLUS_AGENT_TOKEN_FILE: tokenFile(ctx.token),
+    WRATHPLUS_SCORECARD_SECONDS: "0",
+    WRATHPLUS_MCP_LONG_POLL: "1",
+    WRATHPLUS_MCP_STATE_DIR: ctx.mcpStateDir,
+    WRATHPLUS_SESSION_DIR: ctx.sessionDir,
+    WRATHPLUS_SESSION_FRESH: "1",
+    ...(ctx.contract ? { WOW_AGENT_CONTRACT: ctx.contract } : {}),
+  };
+}
+
+export function asNumber(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}

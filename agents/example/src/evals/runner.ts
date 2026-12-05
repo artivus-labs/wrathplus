@@ -25,12 +25,14 @@ import { appendEvalActivity, writeEvalClientLink } from "../../../console/server
 import { loadAttached } from "../agent-config.ts";
 import { acquireClientLock, canonicalClientUrl, clearRunning, loadAgents, markRunning, runningOf, urlOf } from "../manager.ts";
 import { claudeDriver } from "./drivers/claude.ts";
+import { codexDriver } from "./drivers/codex.ts";
 import { stubDriver } from "./drivers/stub.ts";
 import type { DriverProgress, EvalDriver, EvalRunnerSummary } from "./types.ts";
 
 export const EVAL_DRIVERS: Readonly<Record<string, EvalDriver>> = {
   stub: stubDriver,
   claude: claudeDriver,
+  codex: codexDriver,
 };
 
 export interface RunEvalOptions {
