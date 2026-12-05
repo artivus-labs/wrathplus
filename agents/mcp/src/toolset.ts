@@ -77,8 +77,24 @@ function issues(error: z.ZodError): string {
     .join("; ");
 }
 
+/** Optional hook observing every MCP tool dispatch and result (used by the session writer). */
+export interface ToolCallObserver {
+  onStart(tool: string, args: unknown): number;
+  onEnd(id: number, text: string, isError: boolean, durationMs: number): void;
+}
+
+function resultText(result: CallToolResult): string {
+  return result.content
+    .map((block) => (block.type === "text" ? block.text : `[${block.type}]`))
+    .join("\n");
+}
+
 /** A server serving `tools`, in order. */
-export function toolServer(tools: ToolSpec[], info = { name: "wrathplus-agent", version: "0.1.0" }): Server {
+export function toolServer(
+  tools: ToolSpec[],
+  info = { name: "wrathplus-agent", version: "0.1.0" },
+  observer?: ToolCallObserver,
+): Server {
   const byName = new Map(tools.map((t) => [t.name, t]));
   const server = new Server(info, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, () => ({
@@ -92,21 +108,31 @@ export function toolServer(tools: ToolSpec[], info = { name: "wrathplus-agent", 
   }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
+    const callId = observer ? observer.onStart(name, args ?? {}) : 0;
+    const started = performance.now();
+    const finish = (result: CallToolResult): CallToolResult => {
+      if (observer && callId > 0) {
+        observer.onEnd(callId, resultText(result), Boolean(result.isError), performance.now() - started);
+      }
+      return result;
+    };
     const spec = byName.get(name);
-    if (!spec) return textResult(`unknown tool: ${name}. Valid tools: ${tools.map((t) => t.name).join(", ")}.`, true);
+    if (!spec) return finish(textResult(`unknown tool: ${name}. Valid tools: ${tools.map((t) => t.name).join(", ")}.`, true));
     const normalized = normalize(spec, args ?? {});
     const parsed = spec.schema.safeParse(normalized);
     if (!parsed.success) {
       const received = JSON.stringify(normalized)?.slice(0, 200) ?? "";
-      return textResult(
-        `invalid arguments for ${name}: ${issues(parsed.error)}. Received: ${received}.${spec.help ? ` ${spec.help}` : ""}`,
-        true,
+      return finish(
+        textResult(
+          `invalid arguments for ${name}: ${issues(parsed.error)}. Received: ${received}.${spec.help ? ` ${spec.help}` : ""}`,
+          true,
+        ),
       );
     }
     try {
-      return await spec.run(parsed.data as never);
+      return finish(await spec.run(parsed.data as never));
     } catch (error) {
-      return textResult(`tool ${name} failed: ${error instanceof Error ? error.message : String(error)}`, true);
+      return finish(textResult(`tool ${name} failed: ${error instanceof Error ? error.message : String(error)}`, true));
     }
   });
   return server;
