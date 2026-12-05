@@ -82,13 +82,18 @@ pub struct Stationery(pub wrathplus_formats::StationeryCatalog);
 pub struct Packages(pub Vec<wrathplus_formats::PackageRow>);
 
 /// One `SMSG_SEND_MAIL_RESULT`, of any action, queued for [`feed_mail`]: 12340's handler
-/// (`0x5717b0`) shows its line, then fires `MAIL_SUCCESS` or `MAIL_FAILED` (`0x571997`).
+/// (`0x5717b0`) shows its line, runs the local inbox change, then fires `MAIL_SUCCESS` or
+/// `MAIL_FAILED` (`0x571997`).
 pub struct MailSendAck {
     pub ok: bool,
     /// A sent mail, owed the compose reset and its events (`0x571856` → `0x56d4d0(1)`).
     pub sent: bool,
     /// The message key the result shows.
     pub line: Option<&'static str>,
+    /// The result changed an inbox row, owed `MAIL_INBOX_UPDATE`.
+    pub inbox_update: bool,
+    /// The 1-based row a take emptied and purged, owed `CLOSE_INBOX_ITEM` first.
+    pub close: Option<u32>,
 }
 
 /// The open mailbox session: the guid, the inbox rows as the wire sent them, the letter-body cache
@@ -107,8 +112,6 @@ pub struct MailOpen {
     /// When the last `CMSG_GET_MAIL_LIST` went out, in `Time::elapsed_secs_f64`.
     pub last_list_query: Option<f64>,
     pub send_acks: Vec<MailSendAck>,
-    /// 1-based rows a take emptied and purged, each owed a `CLOSE_INBOX_ITEM`.
-    pub close_inbox: Vec<u32>,
     /// `SendMail`'s own refusals, as message keys.
     pub errors: Vec<&'static str>,
 }

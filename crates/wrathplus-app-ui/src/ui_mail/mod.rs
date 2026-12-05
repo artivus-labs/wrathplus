@@ -381,28 +381,6 @@ fn feed_mail(
         .filter_map(|key| crate::ui_action::keyed_line(&script, key))
         .collect();
     crate::ui_action::show_messages(&mut script, &mut sink, "ui_mail", refusals);
-    // A purged row fires `CLOSE_INBOX_ITEM(index)` before the list's `MAIL_INBOX_UPDATE`, as both
-    // take legs do (money `0x4ad772` before `0x4ad7a3`, item `0x4ad87d` before `0x4ad8ae`).
-    for index in std::mem::take(&mut mail.close_inbox) {
-        script.fire_event("CLOSE_INBOX_ITEM", vec![ScriptValue::Int(i64::from(index))]);
-    }
-    // `0x5717b0`'s order: the message line, then on a sent mail the compose reset (`0x56d4d0`)
-    // with its three events, then `MAIL_SUCCESS` or `MAIL_FAILED` for every action (`0x571997`).
-    for ack in std::mem::take(&mut mail.send_acks) {
-        let line = ack
-            .line
-            .and_then(|k| crate::ui_action::keyed_line(&script, k));
-        crate::ui_action::show_messages(&mut script, &mut sink, "ui_mail", line);
-        if ack.sent {
-            script.reset_compose_tab();
-        }
-        if ack.ok {
-            script.fire_event("MAIL_SUCCESS", vec![]);
-        } else {
-            script.fire_event("MAIL_FAILED", vec![]);
-        }
-    }
-
     let opened = last_mailbox.is_none() && mail.mailbox.is_some();
     let closed = last_mailbox.is_some() && mail.mailbox.is_none();
     let show_requested = std::mem::take(&mut mail.show_requested);
@@ -464,6 +442,32 @@ fn feed_mail(
         *last_wrath = native;
         changed
     };
+    // `0x5717b0`'s order, after the snapshot so each handler reads the changed inbox: the line, a
+    // sent mail's compose reset (`0x56d4d0`), the helper's purge `CLOSE_INBOX_ITEM` (`0x56f884`)
+    // and `MAIL_INBOX_UPDATE` (`0x56f8ba`), then `MAIL_SUCCESS` or `MAIL_FAILED` (`0x571997`).
+    let mut updated = false;
+    for ack in std::mem::take(&mut mail.send_acks) {
+        let line = ack
+            .line
+            .and_then(|k| crate::ui_action::keyed_line(&script, k));
+        crate::ui_action::show_messages(&mut script, &mut sink, "ui_mail", line);
+        if ack.sent {
+            script.reset_compose_tab();
+        }
+        if let Some(index) = ack.close {
+            script.fire_event("CLOSE_INBOX_ITEM", vec![ScriptValue::Int(i64::from(index))]);
+        }
+        if ack.inbox_update {
+            script.fire_event("MAIL_INBOX_UPDATE", vec![]);
+            updated = true;
+        }
+        let event = if ack.ok {
+            "MAIL_SUCCESS"
+        } else {
+            "MAIL_FAILED"
+        };
+        script.fire_event(event, vec![]);
+    }
     // The usable stationery is asked ahead of any mailbox so the list is whole when
     // `SendMailFrame_Reset` selects row 1 on show; an empty list leaves every send unsent. Only
     // with a player: an ask sent before the socket exists is dropped and never re-asked.
@@ -506,7 +510,7 @@ fn feed_mail(
         if show_requested {
             script.fire_event("MAIL_SHOW", vec![]);
         }
-        if changed {
+        if changed && !updated {
             script.fire_event("MAIL_INBOX_UPDATE", vec![]);
         }
     }
