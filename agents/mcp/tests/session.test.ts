@@ -21,7 +21,7 @@ import {
   type ManifestFile,
   type SessionFile,
 } from "../src/session/index.ts";
-import { createServer } from "../src/tools.ts";
+import { createServer, snippetText } from "../src/tools.ts";
 
 const temps: string[] = [];
 function makeTmp(): string {
@@ -563,6 +563,67 @@ describe("SessionWriter security, identity, resume, and result fidelity", () => 
     expect(serialized).not.toContain("RemoteWhisperer");
     expect(serialized).not.toContain("SecondWhisperer");
     expect(serialized).not.toContain("0x0000000000000077");
+    expect(serialized).toContain("Aldric");
+  });
+
+  test("scrubs foreign chat senders across real snippetText framing (console tail, multi-return, console JSON)", () => {
+    const dir = makeTmp();
+    let now = 1_796_001_150_000;
+    const writer = new SessionWriter({ dir, now: () => now });
+    writer.observeSample({
+      ts: now,
+      character: { guid: "0x0000000000000042", name: "Aldric", race: "Human", class: "PALADIN" },
+      state: { level: 1 },
+    });
+
+    // 1. Returned object + trailing `--- console ---` section.
+    const c1 = writer.callStart("run_snippet", { code: "return evs" });
+    now += 10;
+    const r1 = snippetText(
+      {
+        ok: true,
+        values: [{ events: [{ args: ["hi", "WhisperConsole"], event: "CHAT_MSG_WHISPER", seq: 1 }] }],
+        output: ["done"],
+      },
+      1,
+    );
+    writer.callEnd(c1, r1.text, !r1.ok, 1);
+
+    // 2. Multiple comma-separated return values (`=> {...}, 1`).
+    const c2 = writer.callStart("run_snippet", { code: "return evs, 1" });
+    now += 10;
+    const r2 = snippetText(
+      {
+        ok: true,
+        values: [{ events: [{ args: ["yo", "WhisperMulti"], event: "CHAT_MSG_WHISPER", seq: 2 }] }, 1],
+        output: [],
+      },
+      1,
+    );
+    writer.callEnd(c2, r2.text, !r2.ok, 1);
+
+    // 3. JSON printed inside console output (`[log] {...}`).
+    const c3 = writer.callStart("run_snippet", { code: "print(json)" });
+    now += 10;
+    const r3 = snippetText(
+      {
+        ok: true,
+        values: [],
+        output: [
+          `[log] ${JSON.stringify({ events: [{ args: ["hey", "WhisperLogged"], event: "CHAT_MSG_WHISPER", seq: 3 }] })}`,
+          `[log] ${JSON.stringify({ events: [{ args: ["self", "Aldric"], event: "CHAT_MSG_SAY", seq: 4 }] })}`,
+        ],
+      },
+      1,
+    );
+    writer.callEnd(c3, r3.text, !r3.ok, 1);
+    writer.close(now + 10);
+
+    const callFiles = readdirSync(join(dir, "calls")).sort();
+    const serialized = JSON.stringify(callFiles.flatMap((f) => readZstLines(join(dir, "calls", f))));
+    expect(serialized).not.toContain("WhisperConsole");
+    expect(serialized).not.toContain("WhisperMulti");
+    expect(serialized).not.toContain("WhisperLogged");
     expect(serialized).toContain("Aldric");
   });
 

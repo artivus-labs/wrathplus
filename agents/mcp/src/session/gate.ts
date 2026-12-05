@@ -57,28 +57,57 @@ export function isPlayerGuid(guid: string | null | undefined): boolean {
   return (v >> 48n) === 0n;
 }
 
-/** Try to parse JSON from raw text (either whole text or after a `=> ` snippet result prefix). */
-function tryParseJsonPayloads(text: string): unknown[] {
+/** Scan arbitrary text (JSON, pretty-printed JSON, multi-return `=> a, b`, or `--- console ---`
+ *  `[log] {...}` lines) for balanced JSON objects/arrays and parse each valid value. */
+function extractJsonPayloads(text: string): unknown[] {
   const out: unknown[] = [];
-  const trimmed = text.trim();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      out.push(JSON.parse(trimmed));
-      return out;
-    } catch {
-      // Fall through to embedded search.
+  const n = text.length;
+  let i = 0;
+
+  while (i < n) {
+    const ch = text[i];
+    if (ch !== "{" && ch !== "[") {
+      i++;
+      continue;
     }
-  }
-  const arrow = text.indexOf("=> ");
-  if (arrow >= 0) {
-    const tail = text.slice(arrow + 3).trim();
-    if (tail.startsWith("{") || tail.startsWith("[")) {
-      try {
-        out.push(JSON.parse(tail));
-      } catch {
-        // Best effort only.
+    const open = ch;
+    const close = open === "{" ? "}" : "]";
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+
+    for (let j = i; j < n; j++) {
+      const c = text[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') {
+        inStr = true;
+      } else if (c === open) {
+        depth++;
+      } else if (c === close) {
+        depth--;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
       }
     }
+
+    if (end !== -1) {
+      try {
+        out.push(JSON.parse(text.slice(i, end + 1)));
+        i = end + 1;
+        continue;
+      } catch {
+        // Non-JSON bracketed text (e.g. `[log]`): advance by 1 so any JSON after/inside is still scanned.
+      }
+    }
+    i++;
   }
   return out;
 }
@@ -143,9 +172,9 @@ export class ForeignPlayerGate {
 
   /** Scrub foreign player guids (in guid-keyed/labelled positions) and names from free text. */
   scrubText(text: string): string {
-    // Always harvest structured player chat senders independent of key order and even before
-    // own character identity is bound (fail-closed privacy for pre-identity tool calls).
-    for (const parsed of tryParseJsonPayloads(text)) {
+    // Always harvest structured player chat senders independent of key order and framing
+    // (including multi-value `=>` returns and `[log]` console JSON) even before own identity is bound.
+    for (const parsed of extractJsonPayloads(text)) {
       this.#harvestStructured(parsed);
     }
     this.#harvestFallbackSenders(text);
