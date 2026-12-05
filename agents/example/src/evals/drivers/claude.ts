@@ -25,13 +25,17 @@ export const EVAL_MCP_TOOLS = [
   "world_point",
 ].map((name) => `mcp__wrathplus__${name}`);
 
-const EVAL_SYSTEM_PROMPT = [
-  "You are an autonomous agent being evaluated in World of Warcraft (3.3.5a) through the WrathPlus MCP server.",
-  "You have NO shell, local filesystem, or web tools — act only through the `mcp__wrathplus__*` tools.",
-  "Use `run_snippet` (Lua) for actions and reading game state, `state_summary` and `client_status` for snapshots, `read_events` (with `wait_ms` up to 25000 ms) to wait for `AGENT_WALK_DONE`, `AGENT_COMBAT_DONE`, `AGENT_QUESTS_DONE`, `QUEST_LOG_UPDATE`, etc., and `write_scratchpad` / `edit_scratchpad` to track your plan.",
-  "You may write reusable Lua modules with `write_file` (e.g. `autoexec.lua` or helper modules) if useful.",
-  "Keep working continuously toward the objective until it is completed. Never stop to ask the user questions.",
-].join("\n");
+function evalSystemPrompt(autoplay: boolean): string {
+  return [
+    "You are an autonomous agent being evaluated in World of Warcraft (3.3.5a) through the WrathPlus MCP server.",
+    "You have NO shell, local filesystem, or web tools — act only through the `mcp__wrathplus__*` tools.",
+    "Use `run_snippet` (Lua) for actions and reading game state, `state_summary` and `client_status` for snapshots, `read_events` (with `wait_ms` up to 25000 ms) to wait for `AGENT_WALK_DONE`, `AGENT_COMBAT_DONE`, `AGENT_QUESTS_DONE`, `QUEST_LOG_UPDATE`, etc., and `write_scratchpad` / `edit_scratchpad` to track your plan.",
+    autoplay
+      ? "Built-in Lua helpers and policies (`Goals.on`, custom Lua modules via `write_file`) are permitted in this eval mode."
+      : "Direct-driving eval mode: built-in `Goals.on` autoplay is DISABLED and disallowed. Do NOT set `Goals.on = true`; drive navigation, combat, and questing yourself using `AgentMoveTo`, `AgentInteract`, `AgentNearby`, `Combat`/`Quests` calls, stock WoW Lua APIs, or your own Lua modules.",
+    "Keep working continuously toward the objective until it is completed. Never stop to ask the user questions.",
+  ].join("\n");
+}
 
 function formatNudge(ctx: DriverContext, elapsedMs: number): string {
   const s = ctx.latestScore();
@@ -97,7 +101,7 @@ export const claudeDriver: EvalDriver = {
     const baseOptions: Options = {
       model: ctx.model,
       ...(ctx.effort ? { effort: ctx.effort } : {}),
-      systemPrompt: EVAL_SYSTEM_PROMPT,
+      systemPrompt: evalSystemPrompt(ctx.autoplay),
       tools: [],
       allowedTools: EVAL_MCP_TOOLS,
       permissionMode: "dontAsk",

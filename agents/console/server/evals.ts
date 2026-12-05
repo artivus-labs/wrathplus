@@ -164,6 +164,10 @@ export interface EvalRunRecord {
   driver: string;
   model: string;
   contract: string | null;
+  /** Whether built-in client autoplay (`Goals.on`) was allowed in this run (false = direct driving). */
+  autoplay?: boolean;
+  /** False for debug/nonstandard runs (e.g. `--allow-existing` or `--no-contract`). */
+  standard?: boolean;
   status: EvalRunStatus;
   endReason: string | null;
   startedAt: string;
@@ -367,16 +371,20 @@ export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCal
   const goldshireAreas = new Set(NORTHSHIRE_GOLDSHIRE.targetNpc.areaIds);
 
   const markGoldshire = (ts: number) => {
-    if (!reachedGoldshire) {
-      reachedGoldshire = true;
-      reachedGoldshireAtMs = Math.max(0, ts - started);
+    const rel = Math.max(0, ts - started);
+    reachedGoldshire = true;
+    if (reachedGoldshireAtMs === null || rel < reachedGoldshireAtMs) {
+      reachedGoldshireAtMs = rel;
     }
   };
   const markQuest = (id: number, ts: number) => {
     completedQuestIds.add(id);
-    if (id === NORTHSHIRE_GOLDSHIRE.goalQuestId && !reportTurnedIn) {
+    if (id === NORTHSHIRE_GOLDSHIRE.goalQuestId) {
+      const rel = Math.max(0, ts - started);
       reportTurnedIn = true;
-      reportTurnedInAtMs = Math.max(0, ts - started);
+      if (reportTurnedInAtMs === null || rel < reportTurnedInAtMs) {
+        reportTurnedInAtMs = rel;
+      }
       markGoldshire(ts);
     }
   };
@@ -384,7 +392,14 @@ export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCal
   for (const r of traceRows) {
     const ts = typeof r.ts === "number" ? r.ts : started;
     if (ts > lastTs) lastTs = ts;
-    if (r.kind === "pos" && typeof r.map === "number" && typeof r.x === "number" && typeof r.y === "number" && typeof r.z === "number") {
+    // Fold position from BOTH `pos` deltas and `key` keyframes (`wrath-session/1`).
+    if (
+      (r.kind === "pos" || r.kind === "key") &&
+      typeof r.map === "number" &&
+      typeof r.x === "number" &&
+      typeof r.y === "number" &&
+      typeof r.z === "number"
+    ) {
       const dist = distanceToMarshal({ map: r.map, x: r.x, y: r.y, z: r.z });
       if (dist !== null) {
         if (closestMarshalYards === null || dist < closestMarshalYards) closestMarshalYards = round1(dist);

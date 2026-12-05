@@ -23,6 +23,8 @@ export interface DriverContext {
   mcpEntry: string;
   /** Enforced observation contract (`wrathbench` by default). */
   contract: string | null;
+  /** Whether built-in `Goals.on` autoplay is allowed (false = direct driving). */
+  autoplay: boolean;
   /** Directory for this run's `wrath-session/1` record (`WRATHPLUS_SESSION_DIR`). */
   sessionDir: string;
   /** Directory for MCP scratchpad/state (`WRATHPLUS_MCP_STATE_DIR`). */

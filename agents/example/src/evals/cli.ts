@@ -14,7 +14,7 @@ const EVAL_USAGE = `Usage:
   bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}] [--driver claude|stub] [--model sonnet|<id>]
                          [--agent <name> | --url <http://127.0.0.1:PORT> --token-file <path>]
                          [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>]
-                         [--no-contract] [--effort low|medium|high|max]`;
+                         [--allow-autoplay] [--allow-existing] [--no-contract] [--effort low|medium|high|max]`;
 
 function formatScoreTable(score: EvalScore): string {
   const r = score.rubric;
@@ -78,6 +78,8 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
         minutes: { type: "string" },
         "idle-minutes": { type: "string" },
         "max-turns": { type: "string" },
+        "allow-autoplay": { type: "boolean" },
+        "allow-existing": { type: "boolean" },
         "no-contract": { type: "boolean" },
       },
       allowPositionals: false,
@@ -122,6 +124,8 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       token,
       agentId,
       contract: values["no-contract"] ? null : "wrathbench",
+      autoplay: Boolean(values["allow-autoplay"]),
+      allowExisting: Boolean(values["allow-existing"]),
       ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
       ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
       ...(maxTurns !== undefined ? { maxTurns } : {}),

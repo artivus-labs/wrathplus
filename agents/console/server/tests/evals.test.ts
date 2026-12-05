@@ -142,6 +142,80 @@ describe("wrath-session/1 scorer and eval store", () => {
     expect(score.metrics.closestMarshalYards).toBeLessThan(3);
   });
 
+  test("folds position keyframes (kind=key) when no pos deltas or area ids exist", () => {
+    const dir = makeTmp();
+    const t0 = 1_796_000_200_000;
+    const stem = String(Math.floor(t0 / 300_000) * 300_000).padStart(13, "0");
+    mkdirSync(join(dir, "trace"), { recursive: true });
+    writeFileSync(
+      join(dir, "session.json"),
+      JSON.stringify({
+        format: "wrath-session/1",
+        id: "abcdef0123456789",
+        character: { guid: "0x42", name: "Aldric", race: 1, class: 2 },
+        stack: { version: "wrathplus-0.1.0" },
+        module: null,
+        started: t0,
+        opened: t0,
+        ended: t0 + 60_000,
+      }),
+    );
+    const keyOnly = JSON.stringify({
+      ts: t0 + 10_000,
+      kind: "key",
+      map: 0,
+      x: -9465.5,
+      y: 74.0,
+      z: 56.8,
+      o: 0,
+      data: { level: 1, xp: 0, money: 0, zone: 12, area: null },
+    });
+    writeFileSync(join(dir, "trace", `${stem}.jsonl`), `${keyOnly}\n`);
+
+    const { score } = scoreSessionDir(dir);
+    expect(score.metrics.reachedGoldshire).toBe(true);
+    expect(score.metrics.closestMarshalYards).toBe(0);
+    expect(score.metrics.reachedGoldshireAtMs).toBe(10_000);
+  });
+
+  test("retains earliest completion timestamp across trace and events regardless of stream order", () => {
+    const dir = makeTmp();
+    const t0 = 1_796_000_300_000;
+    const stem = String(Math.floor(t0 / 300_000) * 300_000).padStart(13, "0");
+    mkdirSync(join(dir, "trace"), { recursive: true });
+    mkdirSync(join(dir, "events"), { recursive: true });
+    writeFileSync(
+      join(dir, "session.json"),
+      JSON.stringify({
+        format: "wrath-session/1",
+        id: "fedcba9876543210",
+        character: { guid: "0x42", name: "Aldric", race: 1, class: 2 },
+        stack: { version: "wrathplus-0.1.0" },
+        module: null,
+        started: t0,
+        opened: t0,
+        ended: t0 + 60 * 60_000,
+      }),
+    );
+    // Trace records qdone at 60m, while events recorded quest 54 earlier at 20m.
+    const traceLines = [
+      { ts: t0, kind: "key", map: 0, x: -8949, y: -132, z: 83, o: 0, data: { level: 1, xp: 0, money: 0 } },
+      { ts: t0 + 60 * 60_000, kind: "state", data: { level: 5, xp: 0, qdone: [54] } },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n";
+    writeFileSync(join(dir, "trace", `${stem}.jsonl`), traceLines);
+
+    const evLines = [
+      { ts: t0, kind: "key", state: { level: 1, zone: 12, area: 9, map: 0, instanceType: null, dead: false, released: false, taxi: false, group: null } },
+      { ts: t0 + 20 * 60_000, kind: "quest", id: 54 },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n";
+    writeFileSync(join(dir, "events", `${stem}.jsonl`), evLines);
+
+    const { score } = scoreSessionDir(dir);
+    expect(score.metrics.reportTurnedIn).toBe(true);
+    expect(score.metrics.reportTurnedInAtMs).toBe(20 * 60_000);
+    expect(score.rubric.speed.score).toBe(10); // <= 30m earns full 10/10
+  });
+
   test("persists and lists eval runs newest first", () => {
     const home = makeTmp();
     const score = scoreNorthshire({

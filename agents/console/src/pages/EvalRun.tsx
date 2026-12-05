@@ -110,6 +110,7 @@ export default function EvalRun() {
                 <dl class="eval-meta">
                   <div><dt>Run ID</dt><dd><code>{run().id}</code></dd></div>
                   <div><dt>Driver / Model</dt><dd>{run().driver} / <code>{run().model}</code></dd></div>
+                  <div><dt>Mode</dt><dd>{run().autoplay ? "autoplay allowed" : "direct driving"}{run().standard === false ? " · non-standard" : ""}</dd></div>
                   <div><dt>Character</dt><dd>{run().character?.name ?? "–"} {run().character?.race ?? ""} {run().character?.class ?? ""}</dd></div>
                   <div><dt>Turns / Tool calls</dt><dd class="num">{run().turns} turns · {run().toolCalls} tool calls</dd></div>
                   <Show when={run().tokens}>
