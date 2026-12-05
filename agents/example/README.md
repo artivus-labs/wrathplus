@@ -132,7 +132,7 @@ Each agent is one of the Manager's agents: its own realm account, headless clien
 port, shared with the Manager's **Agents** page. The managed realm must be running.
 
 ```sh
-cd agents/mcp && bun install && cd ../example && bun install
+cd agents/mcp && bun install && cd ../console && bun install && cd ../example && bun install
 cp ../.env.example ../.env          # optional: your own keys (see above); it may stay empty
 
 bun run agent add Scout             # a realm account (AGENTSCOUT), port and token, via wrathplus-manager agents add
@@ -140,7 +140,13 @@ bun run agent run Scout --character Scoutly "Reach level 5 in Northshire."
 bun run agent list                  # every agent, its client and whether a planner drives it
 bun run agent note Scout "text"     # an outside note for a running agent
 bun run agent dashboard             # http://127.0.0.1:17900: the agent console (agents/console)
+bun run agent record Scout --seconds 30 --out clip.mp4   # record an MP4 clip from a running client
+bun run agent eval run --driver claude --model sonnet --agent Scout --character Evalchar --fresh
+bun run agent eval list             # list recorded eval runs & scores
+bun run agent eval score <session>  # deterministically re-score a wrath-session/1 folder offline
 ```
+
+For full headless setup, custom agents, and reproducible evals, see [Agents & Headless Guide](../../docs/AGENTS.md) and [Evals & Benchmarks Guide](../../docs/EVALS.md).
 
 - **`add`** runs the launcher's `wrathplus-manager agents add` (build it once: `cargo build --release -p
   wrathplus-manager`, or set `WRATHPLUS_MANAGER`), which makes the account and keeps its secrets.
@@ -188,7 +194,6 @@ its notes go to `WRATHPLUS_AGENT_HOME`, else `~/.local/share/wrathplus-agents/ag
 is the way to run it on a realm other than the Manager's, such as the open beta: `bun run agent`
 only knows the managed local realm.
 
-## Not yet
+## Evals & other drivers
 
-- **Other providers** (OpenAI-compatible, pi agent, Prime Intellect) after this works well.
-- **WrathBench run records** (#66).
+`bun run agent eval <run|list|score>` runs deterministic benchmarks (`northshire-goldshire@1`) with WrathBench contract mode, `wrath-session/1` recording, live Console streaming/recording, and pluggable drivers (`src/evals/types.ts`). See [docs/EVALS.md](../../docs/EVALS.md) to run evals or add new scenarios and model drivers.

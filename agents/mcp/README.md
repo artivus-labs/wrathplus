@@ -209,6 +209,10 @@ proposal, window and verdict is a line in `<judge dir>/ledger.jsonl`, read with 
 | `WRATHPLUS_JUDGE_DIR` | the judge's folder (default `judge` beside the client's modules folder: `<client home>/Agent/judge`) |
 | `WRATHPLUS_MCP_STATE_DIR` | the server's state folder, which holds the scratchpad (default `mcp` beside the client's modules folder: `<client home>/Agent/mcp`) |
 | `WOW_AGENT_CONTRACT` | `wrathbench`: [contract mode](#contract-mode), the same setting as the client's (unset: every assist on) |
+| `WRATHPLUS_SESSION_DIR` | optional: record a `wrath-session/1` trace (`session.json`, `trace/`, `events/`, `calls/`, finalized to `manifest.json` on clean stdin-EOF exit) into this directory |
+| `WRATHPLUS_SESSION_INTERVAL_MS` | optional: `wrath-session/1` state sampler cadence in ms (default `2000`, minimum `250`) |
+| `WRATHPLUS_SESSION_FRESH` | optional: set `1` when starting from a brand-new level-1 character so initial baseline quests stay empty |
+| `WRATHPLUS_SESSION_WORLD` | optional: world label recorded in `session.json` |
 
 The server exits at startup if the URL or the token is missing, or the contract is unknown. It
 never prints the token.
