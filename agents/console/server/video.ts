@@ -24,6 +24,7 @@ export async function proxyStream(
   signal: AbortSignal,
   keepAlive?: () => boolean,
   checkMs = 250,
+  open: (source: Source, query: URLSearchParams, signal: AbortSignal) => Promise<Response> = openStream,
 ): Promise<Response> {
   const query = new URLSearchParams({
     fps: clamp(url.searchParams.get("fps"), 1, 60, 30),
@@ -31,83 +32,127 @@ export async function proxyStream(
     quality: clamp(url.searchParams.get("quality"), 30, 95, 75),
   });
   const streamAbort = new AbortController();
-  const onReqAbort = () => streamAbort.abort();
-  if (signal.aborted) streamAbort.abort();
-  else signal.addEventListener("abort", onReqAbort, { once: true });
+  let endedByKeepAlive = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stopTimer = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  };
+  const onReqAbort = () => {
+    stopTimer();
+    if (!streamAbort.signal.aborted) streamAbort.abort();
+  };
+  const cleanupOuter = () => {
+    stopTimer();
+    signal.removeEventListener("abort", onReqAbort);
+  };
+
+  if (signal.aborted) {
+    streamAbort.abort();
+  } else {
+    signal.addEventListener("abort", onReqAbort, { once: true });
+  }
+
+  // Install lifetime monitoring BEFORE opening upstream so stalled headers are cancelled too.
+  if (keepAlive) {
+    if (!keepAlive()) {
+      endedByKeepAlive = true;
+      cleanupOuter();
+      return Response.json({ error: "eval client not live" }, { status: 404 });
+    }
+    timer = setInterval(() => {
+      if (!keepAlive()) {
+        endedByKeepAlive = true;
+        stopTimer();
+        if (!streamAbort.signal.aborted) streamAbort.abort();
+      }
+    }, checkMs);
+  }
 
   let upstream: Response;
   try {
-    upstream = await openStream(source, query, streamAbort.signal);
+    upstream = await open(source, query, streamAbort.signal);
   } catch {
-    signal.removeEventListener("abort", onReqAbort);
-    return Response.json({ error: "the client did not answer" }, { status: 502 });
+    cleanupOuter();
+    return endedByKeepAlive
+      ? Response.json({ error: "eval client not live" }, { status: 404 })
+      : Response.json({ error: "the client did not answer" }, { status: 502 });
   }
   if (!upstream.ok && (await screenshotsInstead(upstream))) {
-    signal.removeEventListener("abort", onReqAbort);
-    return Response.json({ error: "this client has no frame stream for this page", fallback: true }, { status: 404 });
+    cleanupOuter();
+    return endedByKeepAlive
+      ? Response.json({ error: "eval client not live" }, { status: 404 })
+      : Response.json({ error: "this client has no frame stream for this page", fallback: true }, { status: 404 });
   }
   if (!upstream.ok || !upstream.body) {
-    signal.removeEventListener("abort", onReqAbort);
+    cleanupOuter();
     await upstream.body?.cancel().catch(() => {});
-    return Response.json({ error: `the client answered ${upstream.status}` }, { status: 502 });
+    return endedByKeepAlive
+      ? Response.json({ error: "eval client not live" }, { status: 404 })
+      : Response.json({ error: `the client answered ${upstream.status}` }, { status: 502 });
   }
-  if (keepAlive && !keepAlive()) {
-    streamAbort.abort();
-    signal.removeEventListener("abort", onReqAbort);
+  if (endedByKeepAlive || streamAbort.signal.aborted) {
+    cleanupOuter();
     await upstream.body.cancel().catch(() => {});
     return Response.json({ error: "eval client not live" }, { status: 404 });
   }
 
   const reader = upstream.body.getReader();
-  let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
-  const finish = (controller?: ReadableStreamDefaultController<Uint8Array>) => {
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const finish = () => {
     if (closed) return;
     closed = true;
-    if (timer) {
-      clearInterval(timer);
-      timer = undefined;
-    }
-    signal.removeEventListener("abort", onReqAbort);
+    cleanupOuter();
+    streamAbort.signal.removeEventListener("abort", finish);
     if (!streamAbort.signal.aborted) streamAbort.abort();
     void reader.cancel().catch(() => {});
-    if (controller) {
+    if (streamController) {
       try {
-        controller.close();
+        streamController.close();
       } catch {
         // Already closed.
       }
+      streamController = undefined;
     }
   };
 
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const stop = () => finish(controller);
-      streamAbort.signal.addEventListener("abort", stop, { once: true });
-      if (keepAlive) {
-        timer = setInterval(() => {
-          if (!keepAlive()) stop();
-        }, checkMs);
-      }
-      void (async () => {
-        try {
-          while (!closed && !streamAbort.signal.aborted) {
-            const { done, value } = await reader.read();
-            if (done || closed || streamAbort.signal.aborted) break;
-            if (keepAlive && !keepAlive()) break;
-            if (value) controller.enqueue(value);
-          }
-        } catch {
-          // Upstream aborted or closed.
-        } finally {
-          finish(controller);
+  // Demand-driven pull() preserves downstream backpressure (never drains upstream eagerly)
+  // while still reacting immediately to browser abort or eval-lifetime termination.
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        streamController = controller;
+        if (streamAbort.signal.aborted) {
+          finish();
+          return;
         }
-      })();
+        streamAbort.signal.addEventListener("abort", finish, { once: true });
+      },
+      async pull(controller) {
+        if (closed || streamAbort.signal.aborted) {
+          finish();
+          return;
+        }
+        try {
+          const { done, value } = await reader.read();
+          if (done || closed || streamAbort.signal.aborted) {
+            finish();
+            return;
+          }
+          if (value) controller.enqueue(value);
+        } catch {
+          finish();
+        }
+      },
+      cancel() {
+        finish();
+      },
     },
-    cancel() {
-      finish();
-    },
-  });
+    { highWaterMark: 1 },
+  );
 
   return new Response(body, {
     headers: {

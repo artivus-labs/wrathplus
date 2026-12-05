@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { boundaryOf, CaptureOrder, ConstantRate, MjpegParser } from "../mjpeg.ts";
-import { videoRoute } from "../video.ts";
+import { proxyStream, videoRoute } from "../video.ts";
 import { clipFile, clipName, deleteClip, ffmpegBinary, listClips, maxSeconds, Recorder, startRecording, sweepPartials } from "../recordings.ts";
 
 const enc = new TextEncoder();
@@ -269,4 +269,113 @@ test("a stream declined with the screenshot fallback is recorded and shown from 
   expect(toPage.status).toBe(404);
   expect(await toPage.json()).toMatchObject({ fallback: true });
   expect((await page(`${source.url}/busy`))!.status).toBe(502);
+});
+
+test("proxyStream preserves downstream backpressure for a stalled consumer and cancels cleanly on abort", async () => {
+  let pulled = 0;
+  let upstreamCancelled = false;
+  let signalAborted = false;
+  const chunk = new Uint8Array(64 * 1024);
+  const ac = new AbortController();
+
+  const res = await proxyStream(
+    { url: "http://127.0.0.1:1", token: "tok" },
+    new URL("http://127.0.0.1/api/evals/x/stream?scale=1&fps=30"),
+    ac.signal,
+    undefined,
+    250,
+    async (_src, _q, sig) => {
+      sig.addEventListener("abort", () => { signalAborted = true; }, { once: true });
+      const upstream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulled >= 1000) {
+            controller.close();
+            return;
+          }
+          pulled++;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          upstreamCancelled = true;
+        },
+      });
+      return new Response(upstream, { headers: { "Content-Type": "multipart/x-mixed-replace; boundary=b" } });
+    },
+  );
+
+  expect(res.status).toBe(200);
+  // Leave the downstream response completely unread; demand-driven pull() must NOT eagerly drain 1000 chunks.
+  await Bun.sleep(120);
+  expect(pulled).toBeLessThanOrEqual(2);
+
+  // Reading one chunk pulls only on demand, then abort cancels upstream and closes downstream cleanly.
+  const reader = res.body!.getReader();
+  const first = await reader.read();
+  expect(first.done).toBe(false);
+  expect(first.value?.length).toBe(64 * 1024);
+  expect(pulled).toBeLessThanOrEqual(3);
+
+  ac.abort();
+  const drain = (async () => {
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) return "eof";
+    }
+  })();
+  expect(await Promise.race([drain, Bun.sleep(500).then(() => "timeout")])).toBe("eof");
+  await Bun.sleep(20);
+  expect(signalAborted).toBe(true);
+  expect(upstreamCancelled).toBe(true);
+});
+
+test("proxyStream cancels stalled upstream headers promptly when eval keepAlive flips false", async () => {
+  let upstreamAborted = false;
+  let markHeaderHit!: () => void;
+  const headerHit = new Promise<void>((resolve) => { markHeaderHit = resolve; });
+  let markAborted!: () => void;
+  const aborted = new Promise<void>((resolve) => { markAborted = resolve; });
+
+  const slow = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      markHeaderHit();
+      await new Promise<void>((resolve) => {
+        if (req.signal.aborted) {
+          upstreamAborted = true;
+          markAborted();
+          return resolve();
+        }
+        req.signal.addEventListener("abort", () => {
+          upstreamAborted = true;
+          markAborted();
+          resolve();
+        }, { once: true });
+      });
+      return new Response("late", { status: 200 });
+    },
+  });
+
+  try {
+    let alive = true;
+    const browserAc = new AbortController();
+    const t0 = Date.now();
+    const pending = proxyStream(
+      { url: `http://127.0.0.1:${slow.port}`, token: "tok" },
+      new URL("http://127.0.0.1/api/evals/x/stream?scale=1"),
+      browserAc.signal,
+      () => alive,
+      25,
+    );
+    await headerHit;
+    alive = false;
+    const res = await pending;
+    const elapsed = Date.now() - t0;
+    expect(res.status).toBe(404);
+    expect(elapsed).toBeLessThan(400);
+    await Promise.race([aborted, Bun.sleep(500)]);
+    expect(upstreamAborted).toBe(true);
+  } finally {
+    slow.stop(true);
+  }
 });
