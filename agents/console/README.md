@@ -47,6 +47,7 @@ runs.
   quest marks) and the other agents on the same map; drag, wheel or pinch to pan and zoom. The art
   is exported once into a local cache (**Export maps** on the map, or
   `wrathplus maps export --out <cache>`); a client too old to report its position says so.
+- **Evals** (`/evals` and `/evals/:id`): leaderboard of every recorded eval run (`northshire-goldshire@1` and custom evals) with driver/model, status, score, quests completed, level, deaths, duration, and spend. Opening a run shows its live MJPEG video stream (while running) with a **Record** button and **Recordings** MP4 clips panel (auto-stopping cleanly when the eval finishes), live zone map (`ZoneMap` with nearby NPCs/creatures), real-time 0–100 rubric breakdown, quest checklist, and a merged activity feed (driver narration + `wrath-session/1` MCP calls + game events). See [docs/EVALS.md](../../docs/EVALS.md).
 - **Across agents** (beside the list): the newest planner lines, levels and quests from every
   agent, a death in the last half hour on top in red.
 - **Numbers per agent**: XP per hour, deaths and quests handed in this session; spend this
@@ -86,6 +87,7 @@ A value the harness has not measured shows as "–" and counts as nothing in the
     agent, at most `WRATHPLUS_RECORD_MAX_SECONDS` (default 600) each, none started with under
     1 GiB free. Stopping the server finishes the clips running. From a terminal:
     `bun run agent record <agent> [--seconds 30] [--out clip.mp4] [--scale 1]`.
+  - Evals (`server/evals.ts`, `server/eval-live.ts`, `server/recordings.ts`): `GET /api/evals`, `GET /api/evals/:id`, plus live-only proxies while a run is active (`GET /api/evals/:id/status`, `/frame`, `/stream`, `/nearby`, `/activity`) and clip recording (`POST /api/evals/:id/record`, `POST …/record/stop`, `GET …/recordings`, `GET …/recordings/:name[?download=1]`, `DELETE …/recordings/:name`), stored under `<state home>/evals/<run-id>/recordings/`. Client URLs and token-file paths live in server-private `client.json` (loopback origins only) and are never sent to the browser.
   - `GET /api/harnesses`: the harnesses and their models, for the New/Edit drawer.
   - Changes (`agents/example/src/console-api.ts`): `POST /api/agents` (the launcher's
     `wrathplus-manager agents add`, then the agent's `agent.json`), `PUT /api/agents/:account`
