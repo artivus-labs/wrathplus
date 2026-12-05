@@ -47,6 +47,7 @@ export default function Evals() {
   const [runs, { refetch }] = createResource(api.evals);
   const navigate = useNavigate();
   const [filter, setFilter] = createSignal<StatusFilter>("all");
+  const [standardOnly, setStandardOnly] = createSignal(false);
   const [query, setQuery] = createSignal("");
   const [now, setNow] = createSignal(Date.now());
 
@@ -69,6 +70,7 @@ export default function Evals() {
   const shown = createMemo(() => {
     const q = query().trim().toLowerCase();
     return all().filter((v) => {
+      if (standardOnly() && v.run.standard === false) return false;
       if (filter() !== "all" && v.run.status !== filter()) return false;
       if (!q) return true;
       const hay = [v.run.id, v.run.evalId, v.run.driver, v.run.model, v.run.character?.name ?? "", v.run.lane].join(" ").toLowerCase();
@@ -118,6 +120,9 @@ export default function Evals() {
               </button>
             )}</For>
           </div>
+          <button class="btn small ghost" aria-pressed={standardOnly()} onClick={() => setStandardOnly((v) => !v)}>
+            {standardOnly() ? "Standard only ✓" : "Include non-standard"}
+          </button>
         </div>
 
         <div class="eval-table-wrap">
@@ -152,8 +157,11 @@ export default function Evals() {
                       </span>
                     </td>
                     <td>
-                      <div class="eval-model">{fmtModel(view.run.model)}</div>
-                      <div class="dim small">{view.run.driver} · {view.run.lane}{view.run.contract ? ` · ${view.run.contract}` : ""}</div>
+                      <div class="eval-model">
+                        {fmtModel(view.run.model)}
+                        <Show when={view.run.standard === false}><span class="chip">non-standard</span></Show>
+                      </div>
+                      <div class="dim small">{view.run.driver} · {view.run.lane}{view.run.contract ? ` · ${view.run.contract}` : ""}{view.run.autoplay ? " · autoplay" : ""}</div>
                     </td>
                     <td>
                       <div><code>{view.run.evalId}</code></div>

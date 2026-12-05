@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { NORTHSHIRE_EVAL_ID, readEvalRun } from "../../console/server/evals.ts";
 import { serveDashboard } from "../src/dashboard.ts";
-import { markRunning, runningOf } from "../src/manager.ts";
+import { canonicalClientUrl, clientLockOf, markRunning, runningOf } from "../src/manager.ts";
 import { runEval } from "../src/evals/runner.ts";
 import type { EvalDriver } from "../src/evals/types.ts";
 
@@ -364,6 +364,219 @@ describe("eval runner and console API", () => {
       expect(sawRunningDuringEval).toBe(true);
       expect(concurrentRejected).toBe(true);
       expect(runningOf(home, managed)).toBeNull();
+    } finally {
+      fakeClient.stop(true);
+    }
+  });
+
+  test("fails closed when initial QUEST_QUERY_COMPLETE never arrives on standard runs", async () => {
+    const home = makeTmp();
+    const token = "eval-unconfirmed-tok";
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Aldric", race: "Human", class: "PALADIN", class_name: "Paladin", level: 1, dead: false },
+            world: { map: 0, x: -8949.9, y: -132.5, z: 83.5, facing: 0, zone_id: 12, area_id: 9 },
+          });
+        }
+        if (url.pathname === "/events") return Response.json({ events: [], next: 1 }); // never emits QUEST_QUERY_COMPLETE
+        return Response.json({
+          ok: true,
+          values: [{ name: "Aldric", race: "Human", class: "Paladin", level: 1, xp: 0, money: 0, dead: false, completed: [] }],
+        });
+      },
+    });
+    try {
+      await expect(
+        runEval({
+          home,
+          driver: "stub",
+          model: "stub",
+          url: `http://127.0.0.1:${srv.port}`,
+          token,
+          questConfirmTimeoutMs: 80,
+          log: () => {},
+        }),
+      ).rejects.toThrow("initial quest history was not confirmed");
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("rejects post-deadline delayed poll evidence so expired episodes cannot pass", async () => {
+    const home = makeTmp();
+    const token = "eval-postdeadline-tok";
+    let driverStarted = false;
+    let evSeq = 1;
+    let queryPending = false;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          if (driverStarted) await Bun.sleep(200); // delayed reply lands well after 30ms deadline
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Aldric", race: "Human", class: "PALADIN", class_name: "Paladin", level: 1, dead: false },
+            world: driverStarted
+              ? { map: 0, x: -9465.5, y: 74.0, z: 56.8, facing: 0, zone_id: 12, area_id: 87 }
+              : { map: 0, x: -8949.9, y: -132.5, z: 83.5, facing: 0, zone_id: 12, area_id: 9 },
+          });
+        }
+        if (url.pathname === "/events") {
+          const events = queryPending ? [{ seq: ++evSeq, event: "QUEST_QUERY_COMPLETE", args: [] }] : [];
+          queryPending = false;
+          return Response.json({ events, next: evSeq });
+        }
+        const code = await req.text();
+        if (code.includes("if true and QueryQuestsCompleted")) queryPending = true;
+        return Response.json({
+          ok: true,
+          values: [{
+            name: "Aldric",
+            race: "Human",
+            class: "Paladin",
+            level: driverStarted ? 5 : 1,
+            xp: 0,
+            money: 0,
+            dead: false,
+            completed: driverStarted ? [54] : [],
+          }],
+        });
+      },
+    });
+    const waitDriver: EvalDriver = {
+      id: "wait",
+      label: "Wait",
+      async run(ctx) {
+        driverStarted = true;
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+          setTimeout(resolve, 1_000);
+        });
+        return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "wait-done" };
+      },
+    };
+    try {
+      const { run, score } = await runEval({
+        home,
+        driver: "wait",
+        model: "probe",
+        drivers: { wait: waitDriver },
+        url: `http://127.0.0.1:${srv.port}`,
+        token,
+        maxDurationMs: 30,
+        idleMs: 5_000,
+        pollMs: 10,
+        log: () => {},
+      });
+      expect(run.endReason).toBe("episode-limit");
+      expect(run.status).toBe("failed");
+      expect(score.passed).toBe(false);
+      expect(score.metrics.reportTurnedIn).toBe(false);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("positively requires Northshire start location and fails closed when world is missing", async () => {
+    const home = makeTmp();
+    const token = "eval-loc-tok";
+    const wrongSpot = freshClientServer(token, {
+      dynamic: () => ({ world: { map: 0, x: -5000, y: 0, z: 0, zone_id: 1, area_id: 1 } }),
+    });
+    const noWorld = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Aldric", race: "Human", class: "PALADIN", level: 1, dead: false },
+          });
+        }
+        if (url.pathname === "/events") return Response.json({ events: [{ seq: 2, event: "QUEST_QUERY_COMPLETE", args: [] }], next: 2 });
+        return Response.json({ ok: true, values: [{ name: "Aldric", race: "Human", class: "Paladin", level: 1, xp: 0, completed: [] }] });
+      },
+    });
+    try {
+      await expect(
+        runEval({ home, driver: "stub", model: "stub", url: `http://127.0.0.1:${wrongSpot.port}`, token, log: () => {} }),
+      ).rejects.toThrow("Northshire");
+      await expect(
+        runEval({ home, driver: "stub", model: "stub", url: `http://127.0.0.1:${noWorld.port}`, token, log: () => {} }),
+      ).rejects.toThrow("world coordinates are missing");
+    } finally {
+      wrongSpot.stop(true);
+      noWorld.stop(true);
+    }
+  });
+
+  test("shares canonical ownership lock across localhost/127.0.0.1 aliases and attached clients", async () => {
+    const home = makeTmp();
+    const token = "eval-alias-tok";
+    const fakeClient = freshClientServer(token);
+    const port = fakeClient.port!;
+
+    // Seed an attached client entry using localhost alias.
+    mkdirSync(join(home, "console"), { recursive: true });
+    writeFileSync(
+      join(home, "console", "attached.json"),
+      JSON.stringify([{ id: "wb-client", name: "WB Client", url: `http://localhost:${port}`, tokenFile: "/tmp/unused", logs: null }]),
+    );
+    expect(canonicalClientUrl(`http://localhost:${port}/`)).toBe(canonicalClientUrl(`http://127.0.0.1:${port}`));
+
+    let aliasRejected = false;
+    let sawSharedLock = false;
+    const aliasDriver: EvalDriver = {
+      id: "alias",
+      label: "Alias",
+      async run() {
+        sawSharedLock = clientLockOf(home, `http://localhost:${port}`) !== null;
+        try {
+          await runEval({
+            home,
+            driver: "stub",
+            model: "stub",
+            url: `http://localhost:${port}`,
+            token,
+            agentId: "wb-client",
+            log: () => {},
+          });
+        } catch (e) {
+          aliasRejected = String(e).includes("already owned");
+        }
+        return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "ok" };
+      },
+    };
+    try {
+      await runEval({
+        home,
+        driver: "alias",
+        model: "probe",
+        drivers: { alias: aliasDriver },
+        url: `http://127.0.0.1:${port}`,
+        token,
+        agentId: "wb-client",
+        log: () => {},
+      });
+      expect(sawSharedLock).toBe(true);
+      expect(aliasRejected).toBe(true);
+      expect(clientLockOf(home, `http://127.0.0.1:${port}`)).toBeNull();
     } finally {
       fakeClient.stop(true);
     }

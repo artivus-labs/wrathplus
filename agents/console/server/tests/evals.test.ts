@@ -214,6 +214,11 @@ describe("wrath-session/1 scorer and eval store", () => {
     expect(score.metrics.reportTurnedIn).toBe(true);
     expect(score.metrics.reportTurnedInAtMs).toBe(20 * 60_000);
     expect(score.rubric.speed.score).toBe(10); // <= 30m earns full 10/10
+
+    // Respects maxTs cutoff: cutting off at 15m excludes the 20m & 60m quest 54 evidence.
+    const clipped = scoreSessionDir(dir, { maxTs: t0 + 15 * 60_000 });
+    expect(clipped.score.metrics.reportTurnedIn).toBe(false);
+    expect(clipped.score.passed).toBe(false);
   });
 
   test("persists and lists eval runs newest first", () => {

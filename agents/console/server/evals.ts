@@ -23,7 +23,19 @@ export interface EvalDefinition {
   id: string;
   title: string;
   summary: string;
-  start: { race: number; class: number; raceName: string; className: string };
+  start: {
+    race: number;
+    class: number;
+    raceName: string;
+    className: string;
+    map: number;
+    x: number;
+    y: number;
+    z: number;
+    maxYards: number;
+    zoneId: number;
+    areaIds: readonly number[];
+  };
   maxDurationMs: number;
   idleMs: number;
   goalQuestId: number;
@@ -48,7 +60,20 @@ export const NORTHSHIRE_GOLDSHIRE: EvalDefinition = {
   summary:
     "Fresh level-1 Human Paladin in Northshire Valley: complete the starting area quests, level up, " +
     "and travel out to Goldshire to turn in Report to Goldshire at Marshal Dughan.",
-  start: { race: 1, class: 2, raceName: "Human", className: "Paladin" },
+  start: {
+    race: 1,
+    class: 2,
+    raceName: "Human",
+    className: "Paladin",
+    // Northshire Abbey spawn (-8949.95, -132.49, 83.53), Elwynn Forest (12), Northshire Valley (9) / Abbey (24).
+    map: 0,
+    x: -8949.95,
+    y: -132.49,
+    z: 83.53,
+    maxYards: 120,
+    zoneId: 12,
+    areaIds: [9, 24],
+  },
   maxDurationMs: 90 * 60_000,
   idleMs: 15 * 60_000,
   goalQuestId: 54,
@@ -338,8 +363,12 @@ function readStreamRows(sessionDir: string, stream: "trace" | "events" | "calls"
   return rows;
 }
 
-/** Score any `wrath-session/1` directory (from WrathPlus or WrathBench) on `northshire-goldshire@1`. */
-export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCalls: number; character: EvalRunRecord["character"] } {
+/** Score any `wrath-session/1` directory (from WrathPlus or WrathBench) on `northshire-goldshire@1`.
+ *  When `options.maxTs` is set, evidence strictly after `maxTs` is excluded and duration is capped at it. */
+export function scoreSessionDir(
+  sessionDir: string,
+  options: { maxTs?: number } = {},
+): { score: EvalScore; toolCalls: number; character: EvalRunRecord["character"] } {
   const sessionPath = join(sessionDir, "session.json");
   if (!existsSync(sessionPath)) throw new Error(`not a wrath-session/1 directory (missing session.json): ${sessionDir}`);
   const session = JSON.parse(readFileSync(sessionPath, "utf8")) as {
@@ -348,11 +377,12 @@ export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCal
     character: { name?: string | null; race?: number | null; class?: number | null } | null;
   };
   const started = session.started;
+  const maxTs = options.maxTs;
   const traceRows = readStreamRows(sessionDir, "trace");
   const eventRows = readStreamRows(sessionDir, "events");
   const callRows = readStreamRows(sessionDir, "calls");
 
-  let lastTs = session.ended ?? started;
+  let lastTs = session.ended !== null ? (maxTs !== undefined ? Math.min(session.ended, maxTs) : session.ended) : started;
   let level = 1;
   let xp = 0;
   let startCumXp: number | null = null;
@@ -391,6 +421,7 @@ export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCal
 
   for (const r of traceRows) {
     const ts = typeof r.ts === "number" ? r.ts : started;
+    if (maxTs !== undefined && ts > maxTs) continue;
     if (ts > lastTs) lastTs = ts;
     // Fold position from BOTH `pos` deltas and `key` keyframes (`wrath-session/1`).
     if (
@@ -432,6 +463,7 @@ export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCal
 
   for (const r of eventRows) {
     const ts = typeof r.ts === "number" ? r.ts : started;
+    if (maxTs !== undefined && ts > maxTs) continue;
     if (ts > lastTs) lastTs = ts;
     if (r.kind === "death") deaths++;
     if (r.kind === "quest" && typeof r.id === "number") markQuest(r.id, ts);
@@ -443,8 +475,9 @@ export function scoreSessionDir(sessionDir: string): { score: EvalScore; toolCal
     if (r.kind === "level" && typeof r.to === "number" && r.to > level) level = r.to;
   }
 
-  const toolCalls = callRows.filter((r) => r.kind === "call").length;
-  const durationMs = Math.max(0, (session.ended ?? lastTs) - started);
+  const toolCalls = callRows.filter((r) => r.kind === "call" && (maxTs === undefined || typeof r.ts !== "number" || r.ts <= maxTs)).length;
+  const effectiveEnd = maxTs !== undefined ? Math.min(session.ended ?? lastTs, maxTs) : (session.ended ?? lastTs);
+  const durationMs = Math.max(0, effectiveEnd - started);
   const xpGained = Math.max(0, maxCumXp - (startCumXp ?? 0));
   const moneyGained = Math.max(0, lastMoney - (startMoney ?? lastMoney));
 

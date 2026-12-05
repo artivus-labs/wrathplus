@@ -12,7 +12,8 @@
 //   <state home>/agents/<ACCOUNT>/running.json  while this example agent drives it
 //   <state home>/agents/<ACCOUNT>/agent.json    its harness settings (`agent-config.ts`)
 
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Subprocess } from "bun";
 
@@ -242,6 +243,101 @@ export function runningOf(home: string, agent: ManagedAgent): Running | null {
   } catch {
     return null;
   }
+}
+
+export interface ClientLock {
+  pid: number;
+  url: string;
+  owner: string;
+  agentId?: string | null;
+  startedAt: string;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
+
+/** Normalize a client control-port URL so loopback aliases (`localhost`, `127.0.0.1`, `[::1]`)
+ *  resolve to one canonical client identity (`http://127.0.0.1:<port>`). */
+export function canonicalClientUrl(raw: string): string {
+  const parsed = new URL(raw);
+  const proto = parsed.protocol.toLowerCase();
+  const host = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) ? "127.0.0.1" : parsed.hostname.toLowerCase();
+  const port = parsed.port || (proto === "https:" ? "443" : "80");
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${proto}//${host}:${port}${path}`;
+}
+
+function clientLockPath(home: string, canonicalUrl: string): string {
+  const key = createHash("sha256").update(canonicalUrl).digest("hex").slice(0, 16);
+  return join(home, "locks", `${key}.lock`);
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Active owner of a client control-port URL (ordinary harness or eval), if its PID is alive. */
+export function clientLockOf(home: string, url: string): ClientLock | null {
+  const path = clientLockPath(home, canonicalClientUrl(url));
+  if (!existsSync(path)) return null;
+  try {
+    const lock = JSON.parse(readFileSync(path, "utf8")) as ClientLock;
+    if (typeof lock.pid === "number" && pidAlive(lock.pid)) return lock;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Acquire exclusive ownership for a client control-port URL across ordinary and eval harnesses,
+ *  returning an idempotent release callback. Refuses if another live process holds it. */
+export function acquireClientLock(
+  home: string,
+  url: string,
+  info: { owner: string; agentId?: string | null },
+): () => void {
+  const canonical = canonicalClientUrl(url);
+  const path = clientLockPath(home, canonical);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+
+  const writeLock = () => {
+    const fd = openSync(path, "wx", 0o600);
+    try {
+      const payload: ClientLock = {
+        pid: process.pid,
+        url: canonical,
+        owner: info.owner,
+        ...(info.agentId ? { agentId: info.agentId } : {}),
+        startedAt: new Date().toISOString(),
+      };
+      writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`);
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  try {
+    writeLock();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    const existing = clientLockOf(home, canonical);
+    if (existing) {
+      throw new Error(`client ${canonical} is already owned by ${existing.owner} (pid ${existing.pid})`);
+    }
+    rmSync(path, { force: true });
+    writeLock();
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    rmSync(path, { force: true });
+  };
 }
 
 /** The launcher's binary, which owns accounts and the registry (`wrathplus-manager agents`):

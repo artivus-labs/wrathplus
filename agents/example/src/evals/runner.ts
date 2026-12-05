@@ -2,8 +2,8 @@
 // strict scenario preconditions, runs a pluggable driver over WrathPlus MCP with independent
 // wall-clock and gameplay-progress watchdogs, and persists live + final scores for the Console.
 
-import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   cumulativeXp,
@@ -21,7 +21,8 @@ import {
   type EvalRunRecord,
   type EvalScore,
 } from "../../../console/server/evals.ts";
-import { clearRunning, loadAgents, markRunning, runningOf } from "../manager.ts";
+import { loadAttached } from "../agent-config.ts";
+import { acquireClientLock, canonicalClientUrl, clearRunning, loadAgents, markRunning, runningOf, urlOf } from "../manager.ts";
 import { claudeDriver } from "./drivers/claude.ts";
 import { stubDriver } from "./drivers/stub.ts";
 import type { DriverProgress, EvalDriver, EvalRunnerSummary } from "./types.ts";
@@ -62,6 +63,8 @@ export interface RunEvalOptions {
   mcpEntry?: string;
   /** Polling interval for live rubric scoring (ms, default 3000). */
   pollMs?: number;
+  /** Max time to wait for initial QUEST_QUERY_COMPLETE confirmation (ms, default 4000). */
+  questConfirmTimeoutMs?: number;
   /** Custom driver registry override (testing). */
   drivers?: Readonly<Record<string, EvalDriver>>;
   log?: (line: string) => void;
@@ -145,29 +148,18 @@ function allocateRunDir(home: string, evalId: string, driver: string, model: str
   throw new Error("could not allocate a unique eval run directory");
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Acquire shared ownership for a client URL (and managed `running.json` when applicable). */
+/** Acquire shared canonical ownership across ordinary harnesses and evals (managed, attached, or raw URL). */
 function acquireClientOwnership(
   home: string,
   url: string,
   agentId: string | null,
   info: { evalId: string; driver: string; model: string },
 ): () => void {
-  const urlPort = Number(new URL(url).port) || null;
+  const canonical = canonicalClientUrl(url);
   const agents = loadAgents(home);
   const managed = agentId
     ? agents.find((a) => a.account.toLowerCase() === agentId.toLowerCase() || a.name.toLowerCase() === agentId.toLowerCase())
-    : urlPort
-      ? agents.find((a) => a.port === urlPort)
-      : undefined;
+    : agents.find((a) => canonicalClientUrl(urlOf(a)) === canonical);
   if (managed) {
     const existing = runningOf(home, managed);
     if (existing) {
@@ -175,37 +167,17 @@ function acquireClientOwnership(
     }
   }
 
-  const locksDir = join(evalsDir(home), ".locks");
-  mkdirSync(locksDir, { recursive: true, mode: 0o700 });
-  const key = createHash("sha256").update(url.replace(/\/+$/, "")).digest("hex").slice(0, 16);
-  const lockPath = join(locksDir, `${key}.lock`);
+  // Also resolve attached client id when matching by canonical URL.
+  const attached = loadAttached(home).find(
+    (a) =>
+      (agentId && (a.id.toLowerCase() === agentId.toLowerCase() || a.name.toLowerCase() === agentId.toLowerCase())) ||
+      canonicalClientUrl(a.url) === canonical,
+  );
 
-  const writeLock = () => {
-    const fd = openSync(lockPath, "wx", 0o600);
-    try {
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, url, agentId, ...info, startedAt: new Date().toISOString() }));
-    } finally {
-      closeSync(fd);
-    }
-  };
-
-  try {
-    writeLock();
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-    let ownerPid: number | null = null;
-    try {
-      const data = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: number };
-      if (typeof data.pid === "number") ownerPid = data.pid;
-    } catch {
-      // Corrupt/stale lock file.
-    }
-    if (ownerPid !== null && pidAlive(ownerPid)) {
-      throw new Error(`client ${url} is already owned by another running eval (pid ${ownerPid})`);
-    }
-    rmSync(lockPath, { force: true });
-    writeLock();
-  }
+  const releaseUrlLock = acquireClientLock(home, canonical, {
+    owner: `eval:${info.driver}:${info.model}`,
+    agentId: managed?.account ?? attached?.id ?? agentId,
+  });
 
   if (managed) {
     markRunning(home, managed, {
@@ -221,7 +193,7 @@ function acquireClientOwnership(
   return () => {
     if (released) return;
     released = true;
-    rmSync(lockPath, { force: true });
+    releaseUrlLock();
     if (managed) clearRunning(home, managed);
   };
 }
@@ -254,12 +226,13 @@ async function clientLua(url: string, token: string, contract: string | null, co
 }
 
 /** Wait for QUEST_QUERY_COMPLETE after sending QueryQuestsCompleted(), returning the server's
- *  confirmed completed quest list (or null if the client does not emit the event in time). */
+ *  confirmed completed quest list (or queryConfirmed: false on timeout). */
 async function fetchInitialCompletedQuests(
   url: string,
   token: string,
   contract: string | null,
   enforceNoAutoplay: boolean,
+  timeoutMs = 4_000,
 ): Promise<{ snap: PollSnapshot; queryConfirmed: boolean; cursor: number | undefined }> {
   // Read current event cursor first so we only observe replies to our QueryQuestsCompleted call.
   let cursor: number | undefined;
@@ -276,8 +249,7 @@ async function fetchInitialCompletedQuests(
   let snap = (await clientLua(url, token, contract, buildPollLua(true, enforceNoAutoplay))) as PollSnapshot;
   let queryConfirmed = false;
 
-  // Wait up to 4 s for QUEST_QUERY_COMPLETE (server reply to CMSG_QUERY_QUESTS_COMPLETED).
-  const deadline = Date.now() + 4_000;
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const q = cursor !== undefined ? `since=${cursor}&` : "";
@@ -294,7 +266,7 @@ async function fetchInitialCompletedQuests(
     } catch {
       break;
     }
-    await Bun.sleep(100);
+    await Bun.sleep(50);
   }
 
   return { snap, queryConfirmed, cursor };
@@ -375,47 +347,75 @@ return { found = false }`;
   throw new Error("timed out waiting for WrathPlus client to enter the world");
 }
 
-/** Verify standard eval start preconditions: race, class, name, level 1, 0 XP, 0 completed quests,
- *  and starting outside Goldshire. */
+/** Positively verify standard eval start preconditions (fail-closed on missing evidence):
+ *  identity, race, class, level 1, 0 XP, server-confirmed empty quest history, and Northshire spawn. */
 function verifyStartPreconditions(
   evalDef: EvalDefinition,
   status: ClientStatus,
   snap: PollSnapshot,
+  queryConfirmed: boolean,
   requestedChar?: string,
 ): void {
   const problems: string[] = [];
-  const name = snap.name ?? status.player?.name ?? "";
-  if (requestedChar && name.toLowerCase() !== requestedChar.toLowerCase()) {
+  const name = (snap.name ?? status.player?.name ?? "").trim();
+  if (!name) {
+    problems.push("character name is missing");
+  } else if (requestedChar && name.toLowerCase() !== requestedChar.toLowerCase()) {
     problems.push(`character name is "${name}", expected "${requestedChar}"`);
   }
-  const race = normToken(snap.race ?? status.player?.race);
-  if (race && race !== normToken(evalDef.start.raceName)) {
-    problems.push(`race is "${snap.race ?? status.player?.race}", expected ${evalDef.start.raceName}`);
+  const raceRaw = snap.race ?? status.player?.race;
+  const race = normToken(raceRaw);
+  if (!race) {
+    problems.push("character race is missing");
+  } else if (race !== normToken(evalDef.start.raceName)) {
+    problems.push(`race is "${raceRaw}", expected ${evalDef.start.raceName}`);
   }
-  const cls = normToken(snap.class ?? status.player?.class_name ?? status.player?.class);
-  if (cls && cls !== normToken(evalDef.start.className)) {
-    problems.push(`class is "${snap.class ?? status.player?.class}", expected ${evalDef.start.className}`);
+  const clsRaw = snap.class ?? status.player?.class_name ?? status.player?.class;
+  const cls = normToken(clsRaw);
+  if (!cls) {
+    problems.push("character class is missing");
+  } else if (cls !== normToken(evalDef.start.className)) {
+    problems.push(`class is "${clsRaw}", expected ${evalDef.start.className}`);
   }
   const level = snap.level ?? status.player?.level ?? 0;
   if (level !== 1) problems.push(`level is ${level}, expected fresh level 1`);
-  const xp = snap.xp ?? 0;
-  if (xp !== 0) problems.push(`starting XP is ${xp}, expected 0`);
-  if (Array.isArray(snap.completed) && snap.completed.length > 0) {
+  if (typeof snap.xp !== "number") {
+    problems.push("starting XP is missing");
+  } else if (snap.xp !== 0) {
+    problems.push(`starting XP is ${snap.xp}, expected 0`);
+  }
+  if (!queryConfirmed) {
+    problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
+  } else if (Array.isArray(snap.completed) && snap.completed.length > 0) {
     problems.push(`character already has ${snap.completed.length} completed quest(s) [${snap.completed.slice(0, 5).join(", ")}]`);
   }
+
+  // Positive Northshire start verification (fail closed when world/zone/area/coords are missing).
   const w = status.world;
-  if (w && typeof w.map === "number") {
-    if (w.map !== evalDef.targetNpc.map) {
-      problems.push(`starting map is ${w.map}, expected ${evalDef.targetNpc.map}`);
-    } else if (typeof w.area_id === "number" && evalDef.targetNpc.areaIds.includes(w.area_id)) {
-      problems.push(`character is already in target area ${w.area_id}`);
-    } else if (typeof w.x === "number" && typeof w.y === "number" && typeof w.z === "number") {
-      const dist = distanceToMarshal({ map: w.map, x: w.x, y: w.y, z: w.z });
-      if (dist !== null && dist <= evalDef.targetNpc.reachYards) {
-        problems.push(`character is already within ${dist.toFixed(1)} yd of ${evalDef.targetNpc.name}`);
-      }
+  if (
+    !w ||
+    typeof w.map !== "number" ||
+    typeof w.x !== "number" ||
+    typeof w.y !== "number" ||
+    typeof w.z !== "number"
+  ) {
+    problems.push("world coordinates are missing");
+  } else {
+    if (w.map !== evalDef.start.map) {
+      problems.push(`starting map is ${w.map}, expected ${evalDef.start.map}`);
+    }
+    if (w.zone_id !== evalDef.start.zoneId) {
+      problems.push(`starting zone_id is ${w.zone_id ?? "null"}, expected ${evalDef.start.zoneId}`);
+    }
+    if (typeof w.area_id !== "number" || !evalDef.start.areaIds.includes(w.area_id)) {
+      problems.push(`starting area_id is ${w.area_id ?? "null"}, expected Northshire (${evalDef.start.areaIds.join("/")})`);
+    }
+    const distFromSpawn = Math.hypot(w.x - evalDef.start.x, w.y - evalDef.start.y, w.z - evalDef.start.z);
+    if (distFromSpawn > evalDef.start.maxYards) {
+      problems.push(`starting position (${w.x.toFixed(1)}, ${w.y.toFixed(1)}, ${w.z.toFixed(1)}) is ${distFromSpawn.toFixed(1)} yd from Northshire spawn (max ${evalDef.start.maxYards} yd)`);
     }
   }
+
   if (problems.length > 0) {
     throw new Error(`eval start preconditions failed (pass --allow-existing for non-standard debug runs): ${problems.join("; ")}`);
   }
@@ -449,10 +449,10 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
   try {
     const { status: initialStatus, createdFresh } = await ensureReadyInWorld(evalDef, options, contract, log);
     const { snap: initialSnap, queryConfirmed: initialQuestConfirmed, cursor: initialCursor } =
-      await fetchInitialCompletedQuests(options.url, options.token, contract, !autoplay);
+      await fetchInitialCompletedQuests(options.url, options.token, contract, !autoplay, options.questConfirmTimeoutMs);
 
     if (!allowExisting) {
-      verifyStartPreconditions(evalDef, initialStatus, initialSnap, options.character);
+      verifyStartPreconditions(evalDef, initialStatus, initialSnap, initialQuestConfirmed, options.character);
     }
 
     const { runId, runDir } = allocateRunDir(options.home, evalId, driver.id, options.model);
@@ -533,10 +533,17 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
 
     let latestScore: EvalScore | null = null;
     let abortReason: string | null = null;
+    // Frozen scoring boundary: set when a watchdog/manual stop fires so post-deadline delayed
+    // responses can never mutate metrics or turn an expired episode into a pass.
+    let frozenEndMs: number | null = null;
+    const deadlineAtMs = startedMs + maxDurationMs;
     const abortController = new AbortController();
 
-    const triggerStop = (reason: string) => {
+    const triggerStop = (reason: string, boundaryMs?: number) => {
       if (!abortReason) abortReason = reason;
+      if (frozenEndMs === null && reason !== "goal-complete") {
+        frozenEndMs = boundaryMs ?? Date.now();
+      }
       if (!abortController.signal.aborted) abortController.abort();
     };
 
@@ -561,7 +568,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
 
     let pollInFlight: Promise<void> | null = null;
     const runPoll = async (): Promise<void> => {
-      const nowMs = Date.now();
+      if (frozenEndMs !== null || Date.now() > deadlineAtMs) return;
       try {
         const res = await clientGet(options.url, options.token, contract, "/status");
         if (!res.ok) return;
@@ -587,6 +594,12 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         }
 
         const snap = (await clientLua(options.url, options.token, contract, buildPollLua(true, !autoplay))) as PollSnapshot | null;
+
+        // Timestamp honestly AFTER replies land, and reject any post-boundary observation.
+        const observedMs = Date.now();
+        const cutoff = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : deadlineAtMs;
+        if (frozenEndMs !== null || observedMs > cutoff) return;
+
         if (snap) {
           if (snap.had_goals && !autoplay) {
             log("[eval] disabled Goals.on (autoplay is off for this eval)");
@@ -596,9 +609,9 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           if (startCumXp === null) startCumXp = cum;
           if (cum > maxCumXp) {
             maxCumXp = cum;
-            lastGameplayActivityMs = nowMs;
+            lastGameplayActivityMs = observedMs;
           }
-          if (snap.combat) lastGameplayActivityMs = nowMs;
+          if (snap.combat) lastGameplayActivityMs = observedMs;
           if (typeof snap.money === "number") {
             if (startMoney === null) startMoney = snap.money;
             lastMoney = snap.money;
@@ -617,12 +630,12 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
               for (const id of snap.completed) {
                 if (!baselineQuests.has(id) && !completedQuestIds.has(id)) {
                   completedQuestIds.add(id);
-                  lastGameplayActivityMs = nowMs;
+                  lastGameplayActivityMs = observedMs;
                   const qName = evalDef.quests.find((q) => q.id === id || q.aliases?.includes(id))?.title ?? `Quest #${id}`;
                   log(`[eval] quest completed: #${id} ${qName}`);
                   if (id === evalDef.goalQuestId && !reportTurnedIn) {
                     reportTurnedIn = true;
-                    reportTurnedInAtMs = Math.max(0, nowMs - startedMs);
+                    reportTurnedInAtMs = Math.max(0, observedMs - startedMs);
                     if (!reachedGoldshire) {
                       reachedGoldshire = true;
                       reachedGoldshireAtMs = reportTurnedInAtMs;
@@ -644,7 +657,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             Math.hypot(w.x - lastPos.x, w.y - lastPos.y) >= 2;
           if (moved) {
             lastPos = { map: w.map, x: w.x, y: w.y };
-            lastGameplayActivityMs = nowMs;
+            lastGameplayActivityMs = observedMs;
           }
           const dist = distanceToMarshal({ map: w.map, x: w.x, y: w.y, z: w.z });
           if (dist !== null) {
@@ -652,26 +665,26 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             if (closestMarshalYards === null || rounded < closestMarshalYards) closestMarshalYards = rounded;
             if (rounded <= evalDef.targetNpc.reachYards && !reachedGoldshire) {
               reachedGoldshire = true;
-              reachedGoldshireAtMs = Math.max(0, nowMs - startedMs);
+              reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
               log(`[eval] reached Marshal Dughan (${rounded} yd) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
             }
           }
           if (typeof w.zone_id === "number") {
-            if (!zones.has(w.zone_id)) lastGameplayActivityMs = nowMs;
+            if (!zones.has(w.zone_id)) lastGameplayActivityMs = observedMs;
             zones.add(w.zone_id);
           }
           if (typeof w.area_id === "number") {
-            if (!areas.has(w.area_id)) lastGameplayActivityMs = nowMs;
+            if (!areas.has(w.area_id)) lastGameplayActivityMs = observedMs;
             areas.add(w.area_id);
             if (goldshireAreas.has(w.area_id) && !reachedGoldshire) {
               reachedGoldshire = true;
-              reachedGoldshireAtMs = Math.max(0, nowMs - startedMs);
+              reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
               log(`[eval] entered Goldshire (area ${w.area_id}) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
             }
           }
         }
 
-        latestScore = scoreNorthshire(buildMetrics(nowMs), new Date(nowMs));
+        latestScore = scoreNorthshire(buildMetrics(observedMs), new Date(observedMs));
         writeEvalScore(options.home, runId, latestScore);
       } catch {
         // Transient client error: independent deadline & idle timers still enforce bounds.
@@ -689,7 +702,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     // Independent wall-clock deadline timer — fires even if the client is 503 or hung.
     const deadlineTimer = setTimeout(() => {
       log(`[eval] wall-clock limit reached (${(maxDurationMs / 60_000).toFixed(1)}m)`);
-      triggerStop("episode-limit");
+      triggerStop("episode-limit", deadlineAtMs);
     }, maxDurationMs);
 
     // Independent gameplay-idle watchdog — checks gameplay progress even on failed polls or driver chatter.
@@ -697,7 +710,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     const idleTimer = setInterval(() => {
       if (Date.now() - lastGameplayActivityMs >= idleMs) {
         log(`[eval] gameplay idle limit reached (${(idleMs / 60_000).toFixed(1)}m without in-game progress)`);
-        triggerStop("idle-limit");
+        triggerStop("idle-limit", Math.min(Date.now(), deadlineAtMs));
       }
     }, idleCheckMs);
 
@@ -707,7 +720,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
 
     const onSig = () => {
       log("[eval] interrupted by signal");
-      triggerStop("manual-stop");
+      triggerStop("manual-stop", Math.min(Date.now(), deadlineAtMs));
     };
     process.once("SIGINT", onSig);
     process.once("SIGTERM", onSig);
@@ -776,16 +789,19 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       process.off("SIGTERM", onSig);
     }
 
-    // Drain any in-flight poll before taking one final snapshot and writing final artifacts.
-    if (pollInFlight) await pollInFlight;
-    await pollOnce();
+    // Drain any in-flight poll with a bounded wait; only take one final poll if the episode
+    // ended naturally BEFORE its deadline (never poll post-deadline on an expired episode).
+    if (pollInFlight) await Promise.race([pollInFlight, Bun.sleep(200)]);
+    if (frozenEndMs === null && Date.now() <= deadlineAtMs) {
+      await pollOnce();
+    }
 
-    const endedMs = Date.now();
-    let finalScore = scoreNorthshire(buildMetrics(endedMs), new Date(endedMs));
+    const effectiveEndMs = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : Math.min(Date.now(), deadlineAtMs);
+    let finalScore = scoreNorthshire(buildMetrics(effectiveEndMs), new Date(effectiveEndMs));
     const hasSession = existsSync(join(sessionDir, "session.json"));
     if (hasSession) {
       try {
-        const fromSession = scoreSessionDir(sessionDir);
+        const fromSession = scoreSessionDir(sessionDir, { maxTs: effectiveEndMs });
         if (fromSession.toolCalls > driverRes.toolCalls) driverRes.toolCalls = fromSession.toolCalls;
         if (fromSession.score.total > finalScore.total) finalScore = fromSession.score;
       } catch {
@@ -794,7 +810,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     }
 
     const endReason = abortReason ?? driverRes.endReason;
-    runRecord.endedAt = new Date(endedMs).toISOString();
+    runRecord.endedAt = new Date(effectiveEndMs).toISOString();
     runRecord.endReason = driverRes.error ? `${endReason}: ${driverRes.error}` : endReason;
     runRecord.turns = driverRes.turns;
     runRecord.toolCalls = driverRes.toolCalls;

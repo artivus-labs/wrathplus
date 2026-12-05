@@ -25,9 +25,11 @@ import { claudeAuth, envFile, loadEnv } from "./env.ts";
 import { runAgent, type Config } from "./index.ts";
 import { sendNote } from "./outside.ts";
 import {
+  acquireClientLock,
   agentDir,
   answering,
   clearRunning,
+  clientLockOf,
   addAgent,
   clientBinary,
   findAgent,
@@ -89,12 +91,15 @@ async function run(argv: string[]): Promise<void> {
   const agent = findAgent(loadAgents(home), name);
   if (!agent) throw new Error(`No agent "${name}": bun run agent add <name> (bun run agent list).`);
   if (runningOf(home, agent)) throw new Error(`${agent.name} is already being driven by another example agent.`);
+  const existingLock = clientLockOf(home, urlOf(agent));
+  if (existingLock) throw new Error(`${agent.name} is already owned by ${existingLock.owner} (pid ${existingLock.pid}).`);
   const token = tokenOf(home, agent);
   // What the console shows for this agent is what runs: its run's template, its agent.json, then
   // these flags (`effectiveSettings`).
   const settings = effectiveSettings(home, agent.account, { harness: "example", model: values.model, goal: goalWords.join(" ") });
   const model = settings.model!;
 
+  const releaseLock = acquireClientLock(home, urlOf(agent), { owner: `example:${model}`, agentId: agent.account });
   // Its client: the one already running (started from the Manager), or a new one that stops with us.
   let client = (await answering(agent, token)) ? undefined : startClient(home, agent, values.character);
   const abortController = new AbortController();
@@ -102,6 +107,7 @@ async function run(argv: string[]): Promise<void> {
     abortController.abort();
     client?.kill();
     clearRunning(home, agent);
+    releaseLock();
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => {
