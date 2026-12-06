@@ -14,10 +14,9 @@ use bevy::prelude::*;
 
 use wrathplus_protocol::EntityKind;
 
-use crate::app_core::session::Embodied;
-use crate::app_core::session::ObjectStore;
-use crate::app_core::session::SelfPlayer;
+use crate::app_core::session::{Embodied, ObjectStore, SelfPlayer};
 use crate::net::{Guid, GuidIndex, NetEntity, UnitSpeeds};
+use crate::target::go_reach;
 
 use super::follow::{self, FollowInput, FollowState};
 use super::state::Player;
@@ -382,6 +381,7 @@ pub(super) fn steer_approach(
     mover: Query<&UnitSpeeds, With<Embodied>>,
     index: Res<GuidIndex>,
     targets: Query<(&Transform, Option<&ObjectStore>, Option<&NetEntity>)>,
+    go_bounds: Option<Res<crate::go_templates::GameObjectBounds>>,
     input: FollowInput,
 ) {
     let Some(goal) = approach.goal.as_mut() else {
@@ -411,17 +411,17 @@ pub(super) fn steer_approach(
             // `0x610f13`-`0x610f40`: a unit on a taxi ends it, a dead one too unless the verb
             // wants a body.
             if kind.is_some_and(|k| matches!(k.kind, EntityKind::Unit | EntityKind::Player)) {
-                let store = store.map(|s| &s.0);
-                let taxi =
-                    store.is_some_and(|s| s.unit_flags() & super::UNIT_FLAG_TAXI_FLIGHT != 0);
-                let dead = store.is_none_or(|s| s.unit_health().unwrap_or(0) == 0);
+                let s = store.map(|s| &s.0);
+                let taxi = s.is_some_and(|s| s.unit_flags() & super::UNIT_FLAG_TAXI_FLIGHT != 0);
+                let dead = s.is_none_or(|s| s.unit_health().unwrap_or(0) == 0);
                 if taxi || (dead && !matches!(verb, ApproachVerb::Loot | ApproachVerb::Skin)) {
                     info!("approach: the target left reach (taxi {taxi}, dead {dead})");
                     approach.stop();
                     return;
                 }
             }
-            Some(tf.translation)
+            let b = go_bounds.as_deref();
+            Some(go_reach::approach_target(tf, store, kind, b, player.pos))
         }
         Toward::Ground(anchor) | Toward::Melee(anchor) => match anchor.frame {
             None => Some(anchor.at),

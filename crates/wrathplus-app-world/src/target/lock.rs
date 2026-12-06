@@ -31,6 +31,8 @@ pub struct GoLockInputs<'w, 's> {
     pub templates: Res<'w, crate::go_templates::GameObjectTemplates>,
     pub locks: Option<Res<'w, crate::go_templates::Locks>>,
     pub lock_types: Option<Res<'w, crate::go_templates::LockTypes>>,
+    /// Display `GeoBox` bounds from `GameObjectDisplayInfo.dbc` for surface-reach distance.
+    pub bounds: Option<Res<'w, crate::go_templates::GameObjectBounds>>,
     pub spells: Option<Res<'w, crate::app_core::state::Spells>>,
     /// The spell to skill-line hop of [`crate::spell::spell_skill_value`]; absent, the skill reads
     /// 0.
@@ -169,24 +171,33 @@ pub fn resolve_lock(
 
 /// `0x5f8260`, the targeting cursor's question for the pending spell (`[0xceac58]`) over a
 /// GameObject, from the object dispatcher `0x4828d0` through `0x6e6460`. Unlike [`resolve_lock`]
-/// it matches the spell's own `OPEN_LOCK` effects against each slot's `Index` and compares no skill
-/// values, so the cursor lights on a chest the skill cannot open and the server refuses the click;
-/// no `Lock.dbc` row (`0x5f8180` null) is false, so the cursor greys over a mailbox.
-///
-/// Not built: the `SPELL_EFFECT_OPEN_LOCK_ITEM` (59) arm, which matches the cast item's entry
-/// against a KEY slot; the catalog lacks its per-effect id.
+/// it matches the spell's own `OPEN_LOCK` / `OPEN_LOCK_ITEM` effects against each slot's `Index`
+/// (and `cast_item_entry` against `LOCK_KEY_ITEM` slots when the spell is cast from an item) and
+/// compares no skill values, so the cursor lights on a chest the skill cannot open and the server
+/// refuses the click; no `Lock.dbc` row (`0x5f8180` null) is false, so the cursor greys over a
+/// mailbox.
 pub(crate) fn spell_opens_lock(
     slots: &[LockSlot],
     spell: &wrathplus_formats::SpellDisplay,
+    cast_item_entry: Option<u32>,
     go: GoFacts,
 ) -> bool {
-    let Some(lock_type) = spell.open_lock_type() else {
+    let lock_type = spell.open_lock_type();
+    let has_open_lock = spell.open_lock.is_some()
+        || spell
+            .effects
+            .contains(&wrathplus_formats::SPELL_EFFECT_OPEN_LOCK_ITEM);
+    if !has_open_lock {
         return false;
-    };
+    }
     slots.iter().any(|slot| {
-        slot.key_type == LOCK_KEY_SKILL
-            && slot.index == lock_type
-            && slot.available(go.state, go.flag_locked)
+        slot.available(go.state, go.flag_locked)
+            && slot.index != 0
+            && match slot.key_type {
+                LOCK_KEY_SKILL => lock_type == Some(slot.index),
+                LOCK_KEY_ITEM => cast_item_entry == Some(slot.index),
+                _ => false,
+            }
     })
 }
 
@@ -251,30 +262,32 @@ mod tests {
         // A Lockpicking slot demanding 300 skill, Action 1 (applies while flagged locked).
         let matching = [skill_slot(1, 300, 1), LockSlot::default()];
         assert!(
-            spell_opens_lock(&matching, &pick_lock, unlocked),
+            spell_opens_lock(&matching, &pick_lock, None, unlocked),
             "the right LockType through an applicable slot lights the cursor"
         );
 
         // No skill compare: a slot far beyond Pick Lock still lights, and the server refuses.
         let brutal = [skill_slot(1, 9999, 1), LockSlot::default()];
         assert!(
-            spell_opens_lock(&brutal, &pick_lock, unlocked),
+            spell_opens_lock(&brutal, &pick_lock, None, unlocked),
             "0x5f8260 compares no skill values — an out-of-reach lock still lights"
         );
 
         // Wrong LockType (3, Mining): a lockpick greys over an ore vein.
         let mining = [skill_slot(3, 0, 1), LockSlot::default()];
-        assert!(!spell_opens_lock(&mining, &pick_lock, unlocked));
+        assert!(!spell_opens_lock(&mining, &pick_lock, None, unlocked));
 
         // The shared Action gate: Action 0 applies only while not flagged locked.
         assert!(!spell_opens_lock(
             &[skill_slot(1, 0, 0)],
             &pick_lock,
+            None,
             unlocked
         ));
         assert!(spell_opens_lock(
             &[skill_slot(1, 0, 0)],
             &pick_lock,
+            None,
             GoFacts {
                 flag_locked: false,
                 ..unlocked
@@ -282,10 +295,11 @@ mod tests {
         ));
 
         // No lock row is false, unlike `resolve_lock`: no Pick Lock on a mailbox.
-        assert!(!spell_opens_lock(&[], &pick_lock, unlocked));
+        assert!(!spell_opens_lock(&[], &pick_lock, None, unlocked));
         assert!(!spell_opens_lock(
             &[LockSlot::default()],
             &pick_lock,
+            None,
             unlocked
         ));
 
@@ -293,17 +307,70 @@ mod tests {
         assert!(!spell_opens_lock(
             &matching,
             &SpellDisplay::default(),
+            None,
             unlocked
         ));
 
-        // A KEY slot belongs to the unbuilt effect-59 arm.
+        // A KEY slot requires a matching cast item entry; a non-item spell like Pick Lock misses.
         let key = [LockSlot {
             key_type: LOCK_KEY_ITEM,
             index: 1,
             skill: 0,
             action: 1,
         }];
-        assert!(!spell_opens_lock(&key, &pick_lock, unlocked));
+        assert!(!spell_opens_lock(&key, &pick_lock, None, unlocked));
+        assert!(spell_opens_lock(&key, &pick_lock, Some(1), unlocked));
+        assert!(!spell_opens_lock(&key, &pick_lock, Some(2), unlocked));
+
+        // Key-item quests: e.g. Neutralizing Agent (item 22955, spell 28700 with OPEN_LOCK
+        // lock_type 0) on Irradiated Power Crystal (Lock 1640, LOCK_KEY_ITEM 22955, Action 0),
+        // and SPELL_EFFECT_OPEN_LOCK_ITEM (59) keys.
+        let open_lock_key_spell = SpellDisplay {
+            open_lock: Some(wrathplus_formats::OpenLock {
+                effect: 0,
+                lock_type: 0,
+            }),
+            ..SpellDisplay::default()
+        };
+        let open_lock_item_spell = SpellDisplay {
+            effects: [wrathplus_formats::SPELL_EFFECT_OPEN_LOCK_ITEM, 0, 0],
+            ..SpellDisplay::default()
+        };
+        let crystal_lock = [LockSlot {
+            key_type: LOCK_KEY_ITEM,
+            index: 22955,
+            skill: 0,
+            action: 0,
+        }];
+        let crystal_facts = GoFacts {
+            state: GO_STATE_READY,
+            flag_locked: false,
+            level: 0,
+        };
+        assert!(spell_opens_lock(
+            &crystal_lock,
+            &open_lock_key_spell,
+            Some(22955),
+            crystal_facts
+        ));
+        assert!(spell_opens_lock(
+            &crystal_lock,
+            &open_lock_item_spell,
+            Some(22955),
+            crystal_facts
+        ));
+        assert!(!spell_opens_lock(
+            &crystal_lock,
+            &open_lock_key_spell,
+            Some(99999),
+            crystal_facts
+        ));
+        assert!(!spell_opens_lock(
+            &crystal_lock,
+            &SpellDisplay::default(),
+            Some(22955),
+            crystal_facts
+        ));
     }
 
     #[test]

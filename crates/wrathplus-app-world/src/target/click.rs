@@ -279,6 +279,43 @@ impl Dispatch<'_, '_> {
         Some(a.distance_squared(self.places.get(target).ok()?.translation))
     }
 
+    /// Nearest point on a GameObject's scaled, oriented `GeoBox` to the local player (or its
+    /// origin when no `GeoBox` applies).
+    fn go_nearest_point(&self, target: Entity) -> Option<Vec3> {
+        let (me, ..) = self.me()?;
+        let from = self.places.get(me).ok()?.translation;
+        let go_tf = self.places.get(target).ok()?;
+        let store = self.stores.get(target).ok().map(|(s, _)| s);
+        Some(super::go_reach::go_nearest_point(
+            go_tf,
+            store,
+            self.go_inputs.bounds.as_deref(),
+            from,
+        ))
+    }
+
+    /// Whether the local player is within `max_radius_sq` of a GameObject (expanded oriented
+    /// `GeoBox` containment when bounds exist, origin distance otherwise).
+    fn go_in_reach(&self, target: Entity, max_radius_sq: f32) -> bool {
+        let Some((me, ..)) = self.me() else {
+            return false;
+        };
+        let (Ok(from), Ok(go_tf)) = (
+            self.places.get(me).map(|t| t.translation),
+            self.places.get(target),
+        ) else {
+            return false;
+        };
+        let store = self.stores.get(target).ok().map(|(s, _)| s);
+        super::go_reach::go_in_interact_reach(
+            go_tf,
+            store,
+            self.go_inputs.bounds.as_deref(),
+            from,
+            max_radius_sq,
+        )
+    }
+
     fn melee_reach(&self, target: Entity) -> f32 {
         match (self.stores.get(target).ok(), self.self_store()) {
             (Some((it, _)), Some(me)) => cursor_mode::melee_reach(it, me),
@@ -327,14 +364,21 @@ impl Dispatch<'_, '_> {
     fn walk_to_object(&mut self, entity: Entity, guid: u64, go_type: i32, walk: bool) -> bool {
         let walked = walk
             && go_type != cursor_mode::GO_TYPE_FISHINGNODE
-            && self.approach(
-                crate::player::ApproachVerb::Use,
-                entity,
-                guid,
-                crate::player::Subject::GameObject,
-                crate::player::RANGE_STOP_FRACTION
-                    * cursor_mode::go_interact_range_sq(go_type).sqrt(),
-            );
+            && self
+                .go_nearest_point(entity)
+                .or_else(|| self.places.get(entity).ok().map(|t| t.translation))
+                .is_some_and(|at| {
+                    let stop = crate::player::RANGE_STOP_FRACTION
+                        * cursor_mode::go_interact_range_sq(go_type).sqrt();
+                    let started = self.auto.start(
+                        crate::player::ApproachVerb::Use,
+                        guid,
+                        crate::player::Subject::GameObject,
+                        at,
+                        stop,
+                    );
+                    self.feedback.walked(started)
+                });
         if !walked {
             self.feedback
                 .errors
@@ -801,9 +845,7 @@ fn interact(dispatch: &mut Dispatch, press: &PressPick, mut select: Select) {
                         .stores
                         .get(entity)
                         .map_or(-1, |(s, _)| s.0.gameobject_type_id());
-                    dispatch
-                        .dist_sq(entity)
-                        .is_some_and(|d2| d2 <= cursor_mode::go_interact_range_sq(go_type))
+                    dispatch.go_in_reach(entity, cursor_mode::go_interact_range_sq(go_type))
                 } else {
                     !cursor.unable
                 };
@@ -1113,14 +1155,10 @@ pub(super) fn act_on_arrival(
                 .stores
                 .get(entity)
                 .map_or(-1, |(s, _)| s.0.gameobject_type_id());
+            let in_reach = dispatch.go_in_reach(entity, cursor_mode::go_interact_range_sq(go_type));
             // Still out of range, `0x5f86b0`'s range arm walks again (`0x610300`).
             let walk = dispatch.auto.can_auto_interact();
-            dispatch.use_gameobject(
-                entity,
-                guid,
-                d2 <= cursor_mode::go_interact_range_sq(go_type),
-                walk,
-            );
+            dispatch.use_gameobject(entity, guid, in_reach, walk);
         }
         // The spell by the target: a corpse or a player's body takes `[0xb700e8]` (`0x5f0608`).
         ApproachVerb::Skin => {

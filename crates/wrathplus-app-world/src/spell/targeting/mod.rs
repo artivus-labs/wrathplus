@@ -287,6 +287,14 @@ impl SpellTargeting {
         self.0.as_ref().map(|t| t.spell_id)
     }
 
+    /// The cast item's entry when the pending cast is an item use (`CastCommit::Item`).
+    pub(crate) fn item_entry(&self) -> Option<u32> {
+        match self.0.as_ref()?.commit {
+            super::cast_send::CastCommit::Item { entry, .. } => Some(entry),
+            _ => None,
+        }
+    }
+
     /// Whether the standing word answers `wants`' mask test.
     pub fn wants(&self, wants: TargetingWants) -> bool {
         self.0.as_ref().is_some_and(|t| wants.matches(t.word))

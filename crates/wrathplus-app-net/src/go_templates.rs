@@ -18,6 +18,33 @@ pub struct Locks(pub LockCatalog);
 #[derive(Resource)]
 pub struct LockTypes(pub LockTypeCatalog);
 
+/// `GameObjectDisplayInfo.dbc` `GeoBox` bounds (`MinX..MaxZ`, WoW local coords) indexed by
+/// `GAMEOBJECT_DISPLAYID`, read by GameObject interact and spell-targeting range checks.
+#[derive(Resource, Default, Clone)]
+pub struct GameObjectBounds(std::collections::HashMap<u32, ([f32; 3], [f32; 3])>);
+
+impl GameObjectBounds {
+    pub fn from_catalog(catalog: &wrathplus_formats::GameObjectCatalog) -> Self {
+        Self(catalog.geo_boxes().clone())
+    }
+
+    pub fn from_boxes(boxes: impl IntoIterator<Item = (u32, ([f32; 3], [f32; 3]))>) -> Self {
+        Self(boxes.into_iter().collect())
+    }
+
+    pub fn get(&self, display_id: u32) -> Option<([f32; 3], [f32; 3])> {
+        self.0.get(&display_id).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// A cached GameObject template, as the interact routing and the hover tooltip need it.
 #[derive(Clone)]
 pub struct GoTemplate {
