@@ -81,7 +81,9 @@ pub use wrath_friends_frame::{
 pub use wrath_guild_bank::{WrathGuildBankItemLog, WrathGuildBankMoneyLog, WrathGuildBankSlot};
 pub use wrath_petition_vendor::{WrathPetitionItem, WrathPetitionVendorRequest};
 pub use wrath_player_names::PlayerNameInfo;
-pub use wrath_quest_poi::{blob::QuestBlobDraw, WrathQuestPoi, WrathQuestPoiBlob};
+pub use wrath_quest_poi::{
+    blob::QuestBlobDraw, SelectedQuestPoi, WrathQuestPoi, WrathQuestPoiBlob,
+};
 pub use wrath_static_popup::{WrathInstanceLock, WrathPopupRequest, WrathPopupState};
 pub use wrath_titles::WrathCharTitle;
 pub use wrath_unit_casts::WrathUnitCast;
