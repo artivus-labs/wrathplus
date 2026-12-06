@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 use wrathplus_assets::{M2Model, WmoModel};
 use wrathplus_formats::{
-    load_creature_catalog, load_gameobject_catalog, load_item_display_catalog, CharCreateCatalog,
-    CharSections, CharacterGeosets, CreatureCatalog, GameObjectCatalog,
+    load_creature_catalog, load_item_display_catalog, CharCreateCatalog, CharSections,
+    CharacterGeosets, CreatureCatalog, GameObjectCatalog,
 };
 use wrathplus_protocol::EntityKind;
 
@@ -371,9 +371,9 @@ pub(crate) struct DisplayRig<'a> {
 
 /// The `GameObjectDisplayInfo` catalog and per-display [`DisplayModel`] cache.
 #[derive(Resource)]
-struct GameObjects {
-    catalog: GameObjectCatalog,
-    models: HashMap<u32, DisplayModel>,
+pub(super) struct GameObjects {
+    pub(super) catalog: GameObjectCatalog,
+    pub(super) models: HashMap<u32, DisplayModel>,
 }
 
 /// The customization → visible-geoset tables; without them players render every geoset.
@@ -788,16 +788,7 @@ fn setup_entities(
         }
         Err(e) => warn!("creature catalog unavailable, NPCs stay cubes: {e:#}"),
     }
-    match load_gameobject_catalog(&mut chain) {
-        Ok(catalog) => {
-            info!("gameobject catalog: {} display entries", catalog.len());
-            commands.insert_resource(GameObjects {
-                catalog,
-                models: HashMap::new(),
-            });
-        }
-        Err(e) => warn!("gameobject catalog unavailable, GameObjects stay cubes: {e:#}"),
-    }
+    display::install_gameobject_catalog(&mut chain, &mut commands);
     match wrathplus_formats::load_lock_catalog(&mut chain) {
         Ok(catalog) => {
             info!("lock catalog: {} locks", catalog.len());

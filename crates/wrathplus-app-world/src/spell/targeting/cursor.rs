@@ -11,7 +11,7 @@ use crate::target::{CursorKind, PickOcclusion, WorldCursor};
 
 use super::{SpellTargeting, TargetingWants};
 
-use super::cursor_range::{ground_point_in_range, range_call, RangeCall};
+use super::cursor_range::{gameobject_in_range, ground_point_in_range, range_call, RangeCall};
 
 /// `GetCurrentCastRadius 0x6e6350`: per effect `radius + casterLevel × perLevel` over
 /// `EffectRadiusIndex[0]` and `[1]` only, the larger with slot 1 winning ties and NaN, clamped to
@@ -102,6 +102,7 @@ pub fn drive_targeting_cursor(
             &go_tf,
             &lock_inputs,
             spell_id,
+            targeting.item_entry(),
             range,
             me,
         )
@@ -142,6 +143,7 @@ fn object_arm(
     go_tf: &Query<&Transform>,
     lock_inputs: &crate::target::lock::GoLockInputs,
     spell_id: u32,
+    cast_item_entry: Option<u32>,
     range: Option<RangeCall>,
     me: Option<Vec3>,
 ) -> bool {
@@ -165,18 +167,22 @@ fn object_arm(
     let Some(spell) = spells.catalog.get(spell_id) else {
         return false;
     };
+    let go_store = stores.get(entity).ok();
     let facts = crate::target::lock::go_facts(
-        stores
-            .get(entity)
-            .ok()
-            .map(|(s, anim, _)| (s, crate::go_anim::go_state(anim, s))),
+        go_store.map(|(s, anim, _)| (s, crate::go_anim::go_state(anim, s))),
     );
-    if !crate::target::lock::spell_opens_lock(slots, spell, facts) {
+    if !crate::target::lock::spell_opens_lock(slots, spell, cast_item_entry, facts) {
         return false;
     }
-    // The range tail: the caster-to-object distance against the spell's min and max.
+    // The range tail: caster distance to the object's scaled `GeoBox` (or origin without one).
     match (me, go_tf.get(entity)) {
-        (Some(me), Ok(tf)) => ground_point_in_range(range, me, tf.translation),
+        (Some(me), Ok(tf)) => gameobject_in_range(
+            range,
+            me,
+            tf,
+            go_store.map(|(s, _, _)| s),
+            lock_inputs.bounds.as_deref(),
+        ),
         _ => false,
     }
 }

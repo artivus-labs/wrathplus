@@ -224,7 +224,7 @@ pub(crate) const GO_TYPE_FISHINGNODE: i32 = 17;
 /// `GAMEOBJECT_TYPE_CHAIR` (7): its own range predicate `0x5f5670` accepts within 3.0 yd
 /// (`[0xc4d808]`, written only by `0x5f98b0` as 3.0 squared).
 pub(crate) const GO_TYPE_CHAIR: i32 = 7;
-pub(super) fn go_interact_range_sq(type_id: i32) -> f32 {
+pub(crate) fn go_interact_range_sq(type_id: i32) -> f32 {
     match type_id {
         GO_TYPE_FISHINGNODE => 100.0 * 100.0,
         // Measured to the object; the reference (seats from `0x5f5760`) and vmangos
@@ -684,7 +684,12 @@ pub(super) fn classify(
             go_inputs.lock_types.as_deref(),
         );
         let kind = go_cursor_kind(store.0.gameobject_type_id(), lock_cursor);
-        let dist_sq = go_tf.translation.distance_squared(self_tf.translation);
+        let dist_sq = super::go_reach::go_dist_sq(
+            go_tf,
+            Some(store),
+            go_inputs.bounds.as_deref(),
+            self_tf.translation,
+        );
         // `usable 0x5f3130`'s lock arm (`0x5f32a6`) then range arm (`0x5f330c`); its player-state
         // arm is not applied. The lock arm needs `GO_FLAG_LOCKED`, so an herb the player cannot
         // gather stays lit and refuses on the click, while a padlocked door grays.

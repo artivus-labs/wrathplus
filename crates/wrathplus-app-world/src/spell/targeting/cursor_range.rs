@@ -51,3 +51,23 @@ pub(super) fn ground_point_in_range(call: Option<RangeCall>, self_pos: Vec3, poi
     let dist_sq = self_pos.distance_squared(point);
     super::super::cast_range::in_interval(bounds, dist_sq)
 }
+
+/// Range check for a GameObject targeting hover (`0x803a50`), measured to the nearest point on the
+/// object's scaled, oriented `GeoBox`. Spells with `rangeIndex = 0` (`row == None`, e.g. key-item
+/// quest spell 28700) fall back to the GameObject's interact range rather than `(0.0, 0.0)`.
+pub(super) fn gameobject_in_range(
+    call: Option<RangeCall>,
+    self_pos: Vec3,
+    go_tf: &Transform,
+    store: Option<&crate::app_core::session::ObjectStore>,
+    bounds: Option<&crate::go_templates::GameObjectBounds>,
+) -> bool {
+    let nearest = crate::target::go_reach::go_nearest_point(go_tf, store, bounds, self_pos);
+    if call.is_some_and(|r| r.row.is_none() && !r.spell.on_next_swing()) {
+        let go_type = store.map_or(-1, |s| s.0.gameobject_type_id());
+        self_pos.distance_squared(nearest)
+            <= crate::target::cursor_mode::go_interact_range_sq(go_type)
+    } else {
+        ground_point_in_range(call, self_pos, nearest)
+    }
+}

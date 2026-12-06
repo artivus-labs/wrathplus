@@ -228,6 +228,31 @@ pub(super) fn new_creature_display(
     }
 }
 
+/// Load `GameObjectDisplayInfo.dbc` into both [`super::GameObjects`] and the read-only
+/// [`crate::go_templates::GameObjectBounds`] resource used by reach checks.
+pub(super) fn install_gameobject_catalog(
+    chain: &mut wrathplus_formats::Chain,
+    commands: &mut Commands,
+) {
+    match wrathplus_formats::load_gameobject_catalog(chain) {
+        Ok(catalog) => {
+            info!(
+                "gameobject catalog: {} display entries ({} geo boxes)",
+                catalog.len(),
+                catalog.geo_boxes().len()
+            );
+            commands.insert_resource(crate::go_templates::GameObjectBounds::from_catalog(
+                &catalog,
+            ));
+            commands.insert_resource(super::GameObjects {
+                catalog,
+                models: std::collections::HashMap::new(),
+            });
+        }
+        Err(e) => warn!("gameobject catalog unavailable, GameObjects stay cubes: {e:#}"),
+    }
+}
+
 /// A GameObject display's M2 or WMO; one with no model path is empty.
 pub(super) fn new_gameobject_display(
     catalog: &GameObjectCatalog,
