@@ -9012,6 +9012,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "toml",
  "wrathplus-formats",
  "wrathplus-mpq",
  "wrathplus-srp",

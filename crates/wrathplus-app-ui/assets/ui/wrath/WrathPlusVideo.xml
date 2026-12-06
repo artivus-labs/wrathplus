@@ -1,0 +1,173 @@
+<!--
+	WrathPlus Experience & Plus graphics category inside stock 3.3.5 VideoOptionsFrame.
+	Classic remains the default; toggles apply live for instant preview and persist to
+	[experience] in config.toml on Okay. Silently skips registration when VideoOptionsFrame
+	is absent (bare test VMs without stock FrameXML).
+-->
+<Ui xmlns="http://www.blizzard.com/wow/ui/">
+	<Script>
+		local function WrathPlusVideo_Build()
+			if not VideoOptionsFrame or not VideoOptionsFramePanelContainer or not OptionsFrame_AddCategory then
+				return;
+			end
+			if WrathPlusVideoPanel then
+				return;
+			end
+
+			local panel = CreateFrame("Frame", "WrathPlusVideoPanel", VideoOptionsFramePanelContainer);
+			panel.name = "WrathPlus";
+			panel:Hide();
+
+			local title = panel:CreateFontString("$parentTitle", "ARTWORK", "GameFontNormalLarge");
+			title:SetPoint("TOPLEFT", 16, -16);
+			title:SetText("WrathPlus Experience");
+
+			local subtitle = panel:CreateFontString("$parentSubText", "ARTWORK", "GameFontHighlightSmall");
+			subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8);
+			subtitle:SetWidth(360);
+			subtitle:SetJustifyH("LEFT");
+			subtitle:SetText("Classic matches stock 3.3.5a rendering. Enable Plus for modern lighting, shadows, atmospheric fog, and post-processing.");
+
+			local plusCheck = CreateFrame("CheckButton", "WrathPlusVideoEnablePlus", panel, "OptionsCheckButtonTemplate");
+			plusCheck:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -14);
+			_G[plusCheck:GetName() .. "Text"]:SetText("Enable Plus Experience");
+
+			local note = panel:CreateFontString("$parentNote", "ARTWORK", "GameFontHighlightSmall");
+			note:SetPoint("TOPLEFT", plusCheck, "BOTTOMLEFT", 4, -4);
+			note:SetWidth(360);
+			note:SetJustifyH("LEFT");
+			note:SetText("Features marked (restart) apply on next client launch.");
+
+			local featureButtons = {};
+			local localDirty = false;
+
+			local function isDirty()
+				local hostDirty = WrathPlusGetExperienceTransaction();
+				return localDirty or (hostDirty and true or false);
+			end
+
+			local function syncApplyButton()
+				if isDirty() and VideoOptionsFrameApply then
+					VideoOptionsFrameApply:Enable();
+				end
+			end
+
+			local function markDirty()
+				localDirty = true;
+				if VideoOptionsFrameApply then
+					VideoOptionsFrameApply:Enable();
+				end
+			end
+
+			local function ensureFeatureButtons()
+				local count = WrathPlusGetExperienceFeatureCount();
+				if #featureButtons == count then
+					return;
+				end
+				for i = #featureButtons + 1, count do
+					local name, label, _, _, bootOnly = WrathPlusGetExperienceFeatureInfo(i);
+					local btn = CreateFrame("CheckButton", "WrathPlusVideoFeature" .. i, panel, "OptionsCheckButtonTemplate");
+					btn:SetPoint("TOPLEFT", note, "BOTTOMLEFT", 12, -10 - (i - 1) * 26);
+					btn.featureName = name;
+					local suffix = bootOnly and " (restart)" or "";
+					_G[btn:GetName() .. "Text"]:SetText((label or name) .. suffix);
+					btn:SetScript("OnClick", function(self)
+						local checked = self:GetChecked() and true or false;
+						WrathPlusSetExperienceFeature(self.featureName, checked);
+						markDirty();
+					end);
+					featureButtons[i] = btn;
+				end
+			end
+
+			local function refreshPanel()
+				ensureFeatureButtons();
+				local isPlus, _, packCount = WrathPlusGetExperience();
+				local _, saveError = WrathPlusGetExperienceTransaction();
+				plusCheck:SetChecked(isPlus and 1 or nil);
+				for _, btn in ipairs(featureButtons) do
+					local _, _, configured, _, _ = WrathPlusGetExperienceFeatureInfo(btn.featureName);
+					btn:SetChecked(configured and 1 or nil);
+					if isPlus then
+						btn:Enable();
+						_G[btn:GetName() .. "Text"]:SetTextColor(1.0, 0.82, 0.0);
+					else
+						btn:Disable();
+						_G[btn:GetName() .. "Text"]:SetTextColor(0.5, 0.5, 0.5);
+					end
+				end
+				if saveError then
+					note:SetText("Save failed: " .. saveError .. " (click Apply/Okay to retry or Cancel to revert).");
+					note:SetTextColor(1.0, 0.25, 0.25);
+				else
+					note:SetTextColor(1.0, 1.0, 1.0);
+					if packCount and packCount > 0 then
+						note:SetText("Features marked (restart) apply on next launch. Active mod packs: " .. packCount .. " (configured in Launcher).");
+					else
+						note:SetText("Features marked (restart) apply on next launch. Manage mod packs in the Launcher.");
+					end
+				end
+				syncApplyButton();
+			end
+
+			plusCheck:SetScript("OnClick", function(self)
+				local checked = self:GetChecked() and true or false;
+				WrathPlusSetExperienceProfile(checked);
+				markDirty();
+				refreshPanel();
+			end);
+
+			panel:SetScript("OnShow", function()
+				refreshPanel();
+			end);
+
+			panel.refresh = refreshPanel;
+			panel.onSync = function()
+				refreshPanel();
+			end;
+			panel.okay = function()
+				if isDirty() then
+					WrathPlusSaveExperience();
+					localDirty = false;
+				end
+			end;
+			panel.cancel = function()
+				WrathPlusRevertExperience();
+				localDirty = false;
+				refreshPanel();
+			end;
+			panel.default = function()
+				WrathPlusResetExperience();
+				markDirty();
+				refreshPanel();
+			end;
+
+			if hooksecurefunc then
+				if type(VideoOptionsFrame_SetCurrentToDefaults) == "function" then
+					hooksecurefunc("VideoOptionsFrame_SetCurrentToDefaults", syncApplyButton);
+				end
+				if type(VideoOptionsFrame_SetAllToDefaults) == "function" then
+					hooksecurefunc("VideoOptionsFrame_SetAllToDefaults", syncApplyButton);
+				end
+			end
+
+			if VideoOptionsFrame.HookScript then
+				VideoOptionsFrame:HookScript("OnShow", function()
+					syncApplyButton();
+				end);
+				VideoOptionsFrame:HookScript("OnHide", function()
+					if localDirty then
+						WrathPlusRevertExperience();
+						localDirty = false;
+					else
+						WrathPlusEndExperienceTransaction();
+					end
+				end);
+			end
+
+			OptionsFrame_AddCategory(VideoOptionsFrame, panel);
+		end
+
+		WrathPlusVideo_Build();
+	</Script>
+</Ui>

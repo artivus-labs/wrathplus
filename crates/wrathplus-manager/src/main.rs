@@ -6,6 +6,7 @@ mod branding;
 mod build_feedback;
 mod cli;
 mod client_actions;
+mod experience_ui;
 mod module_config;
 mod module_ui;
 mod modules;
@@ -81,6 +82,7 @@ enum Message {
     Navigate(Page),
     Server(server::Input),
     Agents(agents::Input),
+    Experience(experience_ui::Input),
     Modules(module_ui::Input),
     ModuleConfig(module_config::Input),
     AddonImportFinished(Result<String, String>),
@@ -119,6 +121,7 @@ struct Manager {
     page: Page,
     server_state: server::Server,
     agents: agents::Agents,
+    experience: experience_ui::State,
     module_state: module_ui::State,
     config_editor: module_config::State,
     profile: String,
@@ -151,6 +154,7 @@ impl Default for Manager {
             page: Page::Play,
             server_state: server::Server::default(),
             agents: agents::Agents::default(),
+            experience: experience_ui::State::default(),
             module_state: module_ui::State::default(),
             config_editor: module_config::State::default(),
             profile: profiles::NAMES[0].into(),
@@ -375,6 +379,7 @@ fn main() -> iced::Result {
             manager.host = manager.config.server.clone();
             manager.profile = profiles::active(&manager.config);
             manager.refresh_addons();
+            manager.experience.refresh(&manager.config);
             manager
         },
         Manager::update,

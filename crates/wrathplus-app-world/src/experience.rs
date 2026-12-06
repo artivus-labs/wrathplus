@@ -4,9 +4,13 @@
 //! in individual systems. Profile/feature setters also provide the runtime switch seam.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+
+#[path = "experience_persist.rs"]
+mod persist;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,8 +64,29 @@ impl Feature {
         }
     }
 
+    /// Human-readable label for settings UI.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AssetOverrides => "Mod / Asset Packs",
+            Self::Shadows => "Dynamic Shadows",
+            Self::Fog => "Atmospheric Fog",
+            Self::Bloom => "Highlight Bloom",
+            Self::ToneMapping => "Filmic Tone Mapping",
+            Self::ColourGrading => "Colour Grading",
+            Self::ReadableText => "Readable Chat Text (16 pt min)",
+            Self::AmbientOcclusion => "Ambient Occlusion (SSAO)",
+        }
+    }
+
+    /// Look up a feature by its config name (case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|f| f.name().eq_ignore_ascii_case(name))
+    }
+
     /// Fixed at boot: packs mount once and AO latches the startup antialiasing.
-    const fn boot_only(self) -> bool {
+    pub const fn boot_only(self) -> bool {
         matches!(self, Self::AssetOverrides | Self::AmbientOcclusion)
     }
 }
@@ -107,6 +132,45 @@ impl Experience {
 
     pub fn set_feature(&mut self, feature: Feature, enabled: bool) {
         self.config.features.insert(feature, enabled);
+    }
+
+    /// The configured toggle value for `feature` (ignoring the Classic profile mask), falling back
+    /// to `feature.plus_default()` when unset.
+    pub fn configured_feature(&self, feature: Feature) -> bool {
+        self.config
+            .features
+            .get(&feature)
+            .copied()
+            .unwrap_or(feature.plus_default())
+    }
+
+    pub fn allow_classic_overrides(&self) -> bool {
+        self.config.allow_classic_overrides
+    }
+
+    pub fn set_allow_classic_overrides(&mut self, allow: bool) {
+        self.config.allow_classic_overrides = allow;
+    }
+
+    pub fn set_packs(&mut self, packs: Vec<String>) {
+        self.config.packs = packs;
+    }
+
+    pub fn reset_defaults(&mut self) {
+        self.config = ExperienceConfig::default();
+    }
+
+    /// Persist `[experience]` to the active local `config.toml`, if persistence is enabled.
+    pub fn save(&self) -> anyhow::Result<()> {
+        let Some(path) = crate::local_state::config_path() else {
+            return Ok(());
+        };
+        self.save_to_path(&path)
+    }
+
+    /// Persist `[experience]` to an explicit `config.toml` path, preserving other tables.
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        persist::save_to_path(&self.config, path)
     }
 
     pub fn enabled(&self, feature: Feature) -> bool {

@@ -224,13 +224,18 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
 
     var primary = in.primary;
     var sun_visibility = 1.0;
-    if (wow_light.sh_c16.w > 0.5 && (mesh[in.instance_index].flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u) {
+    let plus_shadows = wow_light.sh_c16.w > 0.5
+        && (mesh[in.instance_index].flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+    if (plus_shadows) {
         let view_z = (view.view_from_world * in.world_position).z;
         for (var i = 0u; i < lights.n_directional_lights; i += 1u) {
             if ((lights.directional_lights[i].flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
                 sun_visibility *= fetch_directional_shadow(i, in.world_position, normalize(in.world_normal), view_z);
             }
         }
+        // Smooth fade near the 220 yd cascade horizon so distant shadows never pop off abruptly.
+        let shadow_fade = clamp((220.0 - (-view_z)) / 35.0, 0.0, 1.0);
+        sun_visibility = mix(1.0, sun_visibility, shadow_fade);
         primary = clamp(in.non_sun + in.sun * sun_visibility, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
@@ -255,9 +260,14 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     // The `terrainp_s.bls` combine, then an LDR clamp:
     //   diffuse  = tex · primary · (0.3·shadow + 0.7)   (a flat −30% in shadow, no tint)
     //   specular = sheen · mask · shadow                 (none in shadow)
-    let diffuse_term = color * primary * (0.3 * shadow_lit + 0.7);
+    // Under Plus shadows, avoid double-darkening ground already darkened by dynamic sun_visibility.
+    var mcsh_factor = 0.3 * shadow_lit + 0.7;
+    if (plus_shadows) {
+        mcsh_factor = mix(1.0, mcsh_factor, sun_visibility);
+    }
+    let diffuse_term = color * primary * mcsh_factor;
     var spec_term = in.specular * specmask * shadow_lit;
-    if (wow_light.sh_c16.w > 0.5 && (mesh[in.instance_index].flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u) {
+    if (plus_shadows) {
         spec_term *= sun_visibility;
     }
     var tuned = clamp(diffuse_term + spec_term, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -268,15 +278,16 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
         let eye_z = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
         let denom = max(wow_light.fog_params.y - wow_light.fog_params.x, 0.001);
         var factor = clamp((wow_light.fog_params.y - eye_z) / denom, 0.0, 1.0);
-        // Plus only: radial extinction with an exponential height density. No new fog
-        // arithmetic runs under Classic; the old planar factor above is unchanged.
+        // Plus only: gentle radial atmospheric perspective with bounded height density and
+        // smooth horizon convergence to 0.0 at fog_end so detailed terrain blends into WDL.
         if (wow_light.fog_params.z > 0.5) {
             let ray = in.world_position.xyz - view.world_position.xyz;
             let distance = length(ray);
             let midpoint_y = 0.5 * (in.world_position.xyz.y + view.world_position.y);
-            let density = exp(clamp(-(wow_light.wmo_fog_params.w) * (midpoint_y - wow_light.wmo_fog_params.z), -4.0, 4.0));
-            let optical_depth = max(distance - wow_light.fog_params.xy.x, 0.0) * 3.0 / denom * density;
-            factor = exp(-optical_depth);
+            let density = exp(clamp(-wow_light.wmo_fog_params.w * (midpoint_y - wow_light.wmo_fog_params.z), -0.45, 0.45));
+            let t = clamp((distance - wow_light.fog_params.x) / denom, 0.0, 1.0);
+            let horizon_fade = 1.0 - smoothstep(0.70, 1.0, t);
+            factor = clamp(exp(-t * 1.65 * density) * horizon_fade, 0.0, 1.0);
         }
         tuned = mix(wow_light.fog_color.xyz, tuned, factor);
     }
