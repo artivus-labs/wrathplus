@@ -28,7 +28,8 @@ use crate::net::{GuidIndex, NetCommands, NetHandlerApp};
 /// Register the spell's handlers; called from [`super::SpellPlugin`].
 pub(super) fn register(app: &mut App) {
     use SessionEventKind as K;
-    app.init_resource::<LastItemCast>();
+    app.init_resource::<LastItemCast>()
+        .init_resource::<super::multi_cast::MultiCastRebuilds>();
     app.net_handler(K::SpellBook, on_spell_book)
         .net_handler(K::ActionButtons, on_action_buttons)
         .net_handler(K::SpellLearned, on_spell_learned)
@@ -65,6 +66,7 @@ pub(crate) struct Lifecycle<'w> {
     net: Res<'w, NetCommands>,
     actions: ResMut<'w, PlayerActions>,
     learned_in_tab: ResMut<'w, LearnedInTab>,
+    multi_cast: ResMut<'w, super::multi_cast::MultiCastRebuilds>,
     pending: ResMut<'w, PendingCast>,
     queued_melee: ResMut<'w, QueuedMeleeSpell>,
     cooldowns: ResMut<'w, Cooldowns>,
@@ -121,6 +123,8 @@ fn on_action_buttons(In(ev): In<SessionEvent>, mut l: Lifecycle) {
 
 fn on_spell_learned(In(ev): In<SessionEvent>, mut l: Lifecycle, mut errors: ResMut<UiErrorKeys>) {
     if let SessionEvent::SpellLearned { spell_id } = ev {
+        let spells = l.spells.as_deref();
+        l.multi_cast.learned(spell_id, &l.actions.spells, spells);
         learned_spell(
             spell_id,
             &mut l.actions,
@@ -133,6 +137,8 @@ fn on_spell_learned(In(ev): In<SessionEvent>, mut l: Lifecycle, mut errors: ResM
 
 fn on_spell_removed(In(ev): In<SessionEvent>, mut l: Lifecycle, mut errors: ResMut<UiErrorKeys>) {
     if let SessionEvent::SpellRemoved { spell_id } = ev {
+        let spells = l.spells.as_deref();
+        l.multi_cast.unlearned(spell_id, &l.actions.spells, spells);
         removed_spell(spell_id, &mut l.actions, l.spells.as_deref(), &mut errors);
     }
 }
@@ -147,6 +153,12 @@ fn on_spell_superceded(
         new_spell_id,
     } = ev
     {
+        // `0x542eb0`: the old rank's unlearn, then the new rank's announced learn.
+        let spells = l.spells.as_deref();
+        l.multi_cast
+            .unlearned(old_spell_id, &l.actions.spells, spells);
+        l.multi_cast
+            .learned(new_spell_id, &l.actions.spells, spells);
         superceded_spell(
             old_spell_id,
             new_spell_id,
@@ -1405,6 +1417,47 @@ mod tests {
         assert_eq!(errors.0[0].arg_s(), Some("Heroic Strike (Rank 1)"));
         // The same live-learn flag gates the tab flash.
         assert_eq!(flash.0, vec![78], "queued for LEARNED_SPELL_IN_TAB");
+
+        // It also calls the multi-cast rebuild for a player totem joining a list (fire 4, earth
+        // 2) or a page spell; an unlearn calls it for a page spell or a list's last totem.
+        let totem = |category| wrathplus_formats::SpellDisplay {
+            attributes_ex7: 0x20,
+            totem_categories: [category, 0],
+            ..Default::default()
+        };
+        let mut spells = Spells::empty_for_tests();
+        spells.catalog = wrathplus_formats::SpellCatalog::from_displays(
+            [
+                (3599, totem(4)),
+                (6363, totem(4)),
+                (8071, totem(2)),
+                (78, Default::default()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut rebuilds = super::super::multi_cast::MultiCastRebuilds::default();
+        let mut known = std::collections::BTreeSet::new();
+        for (spell, learn, count) in [
+            (3599, true, 1),
+            (78, true, 1),
+            (66842, true, 2),
+            (3599, true, 2),
+            (6363, true, 3),
+            (3599, false, 3),
+            (8071, true, 4),
+            (8071, false, 5),
+            (36936, false, 6),
+        ] {
+            if learn {
+                rebuilds.learned(spell, &known, Some(&spells));
+                known.insert(spell);
+            } else {
+                rebuilds.unlearned(spell, &known, Some(&spells));
+                known.remove(&spell);
+            }
+            assert_eq!(rebuilds.0, count, "{spell} learn {learn}");
+        }
     }
 
     /// A plain row is a spell; a tradeskill row is a recipe whose argText drops the rank (it
