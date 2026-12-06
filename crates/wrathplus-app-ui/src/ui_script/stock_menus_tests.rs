@@ -70,3 +70,59 @@ fn the_escape_menu_and_its_settings_windows_open() {
         "ESC closes the bindings window"
     );
 }
+
+#[test]
+fn wrathplus_video_options_panel_toggles_and_persists_cleanly() {
+    use wrathplus_ui::script::{ExperienceAction, ExperienceFeatureView, ExperienceSnapshot};
+    wrathplus_formats::wow_data_or_skip!();
+    let _l = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut s, failures) = super::production_load::production_load_with("wp-video", "", |_| {});
+    assert!(failures.is_empty(), "load failures: {failures:#?}");
+    s.sync_experience(ExperienceSnapshot {
+        profile_plus: false,
+        allow_classic_overrides: false,
+        packs: Vec::new(),
+        features: vec![
+            ExperienceFeatureView {
+                name: "shadows".into(),
+                label: "Dynamic Shadows".into(),
+                configured: true,
+                effective: false,
+                boot_only: false,
+            },
+            ExperienceFeatureView {
+                name: "bloom".into(),
+                label: "Highlight Bloom".into(),
+                configured: true,
+                effective: false,
+                boot_only: false,
+            },
+        ],
+    });
+    for event in ["VARIABLES_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD"] {
+        s.fire_event(event, vec![]);
+    }
+    s.tick(0.05);
+
+    step(&mut s, "ToggleGameMenu()");
+    step(&mut s, "GameMenuButtonOptions:Click()");
+    assert!(shown(&s, "VideoOptionsFrame"));
+    step(
+        &mut s,
+        "OptionsFrame_OpenToCategory(VideoOptionsFrame, WrathPlusVideoPanel)",
+    );
+    assert!(
+        shown(&s, "WrathPlusVideoPanel"),
+        "WrathPlus category opens inside VideoOptionsFrame"
+    );
+    step(&mut s, "WrathPlusVideoEnablePlus:Click()");
+    step(&mut s, "WrathPlusVideoFeature2:Click()");
+    step(&mut s, "VideoOptionsFrameOkay:Click()");
+
+    let actions = s.drain_experience_actions();
+    assert!(actions.contains(&ExperienceAction::SetProfile(true)));
+    assert!(actions.contains(&ExperienceAction::SetFeature("bloom".into(), false)));
+    assert!(actions.contains(&ExperienceAction::Save));
+}

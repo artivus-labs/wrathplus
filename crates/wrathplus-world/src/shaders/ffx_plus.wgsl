@@ -34,23 +34,24 @@ fn fs_downsample(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         + decode_sample(in.uv + vec2<f32>(-1.5, 0.5) * texel)) * 0.25;
 }
 
-// Gauss4: taps at ±0.5 and ±2.5 source texels (0x6cad10), weights from FFXGauss4.bls.
-fn gauss4(uv: vec2<f32>, axis: vec2<f32>) -> vec4<f32> {
+// Separable 9-tap Gaussian via 5 bilinear taps for a wide, smooth optical bloom halo.
+fn gauss9(uv: vec2<f32>, axis: vec2<f32>) -> vec4<f32> {
     let texel = axis / vec2<f32>(textureDimensions(in_tex));
-    return textureSample(in_tex, in_samp, uv - 2.5 * texel) * 0.125
-        + textureSample(in_tex, in_samp, uv - 0.5 * texel) * 0.375
-        + textureSample(in_tex, in_samp, uv + 0.5 * texel) * 0.375
-        + textureSample(in_tex, in_samp, uv + 2.5 * texel) * 0.125;
+    return textureSample(in_tex, in_samp, uv) * 0.22702703
+        + (textureSample(in_tex, in_samp, uv - 1.3846154 * texel)
+            + textureSample(in_tex, in_samp, uv + 1.3846154 * texel)) * 0.31621622
+        + (textureSample(in_tex, in_samp, uv - 3.2307692 * texel)
+            + textureSample(in_tex, in_samp, uv + 3.2307692 * texel)) * 0.07027027;
 }
 
 @fragment
 fn fs_gauss_h(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    return gauss4(in.uv, vec2<f32>(1.0, 0.0));
+    return gauss9(in.uv, vec2<f32>(1.0, 0.0));
 }
 
 @fragment
 fn fs_gauss_v(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    return gauss4(in.uv, vec2<f32>(0.0, 1.0));
+    return gauss9(in.uv, vec2<f32>(0.0, 1.0));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -89,11 +90,23 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
         c * 12.92, c <= vec3<f32>(0.0031308));
 }
 
-// Fitted filmic curve, linear input/output. Exposure is intentional: the Plus look is darker.
+// Neutral highlight-preserving filmic curve tuned for WoW's authored LDR [0, 1] art plus bloom:
+// keeps shadows and daylight midtones faithful and crisp while rolling off bright highlights smoothly.
 fn filmic(c: vec3<f32>) -> vec3<f32> {
-    let x = c * 0.85;
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
-        vec3<f32>(0.0), vec3<f32>(1.0));
+    let x = max(c, vec3<f32>(0.0));
+    let start = 0.78;
+    let peak = max(x.r, max(x.g, x.b));
+    if (peak <= start) {
+        return x;
+    }
+    let span = 1.0 - start;
+    let d = peak - start;
+    let mapped_peak = start + span * (d / (d + span));
+    var out = x * (mapped_peak / max(peak, 0.0001));
+    // Subtle natural desaturation only in the hottest bloomed highlight cores.
+    let hot = clamp((peak - 0.90) / 0.80, 0.0, 0.35);
+    out = mix(out, vec3<f32>(mapped_peak), hot);
+    return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
@@ -102,25 +115,34 @@ fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     let blur = max(textureSample(blur_tex, in_samp, uv).rgb, vec3<f32>(0.0));
     var colour = mix(source, blur, ffx.lane.z);
 #ifdef PLUS_BLOOM
-    // A soft knee avoids the old hard per-channel cutoff bleaching saturated spell/water
-    // highlights. Scale all channels together: bloom retains the blurred highlight's hue.
-    // Extraction remains after blur so the same RGB buffer still serves underwater haze;
-    // no new full-screen pass/target, and this is not an emissive/material-selective effect.
+    // Selective highlight bloom: leaves normal daylight terrain/characters sharp while giving
+    // bright emissives, lanterns, spells, crystals, and sunlit sky a soft hue-preserving halo.
     let brightness = max(blur.r, max(blur.g, blur.b));
-    let knee = clamp(brightness - 0.35 + 0.15, 0.0, 0.30);
-    let soft = knee * knee / 0.60;
-    let contribution = max(brightness - 0.35, soft) / max(brightness, 0.0001);
-    colour += blur * contribution * (0.25 + 0.15 * clamp(ffx.lane.x, 0.0, 1.0));
+    let knee = clamp(brightness - 0.68 + 0.22, 0.0, 0.44);
+    let soft = knee * knee / 0.88;
+    let contribution = max(brightness - 0.68, soft) / max(brightness, 0.0001);
+    colour += blur * contribution * (0.18 + 0.14 * clamp(ffx.lane.x, 0.0, 1.0));
 #endif
 #ifdef PLUS_TONE_MAPPING
     colour = filmic(colour);
 #endif
 #ifdef PLUS_COLOUR_GRADING
+    // Painterly fantasy grade: gentle selective vibrance, subtle cool shadow / warm sun split-tone,
+    // and light micro-contrast with neutral overall brightness (no dimming).
     let luma = dot(colour, vec3<f32>(0.2126, 0.7152, 0.0722));
-    colour = mix(vec3<f32>(luma), colour, 0.88);
-    // Cool shadows, slightly warm highlights, restrained saturation.
-    colour *= mix(vec3<f32>(0.90, 0.96, 1.04), vec3<f32>(1.02, 0.99, 0.94), clamp(luma, 0.0, 1.0));
-    colour *= 0.94;
+    let max_c = max(colour.r, max(colour.g, colour.b));
+    let min_c = min(colour.r, min(colour.g, colour.b));
+    let sat = (max_c - min_c) / max(max_c, 0.001);
+    let vibrance = 1.0 + 0.10 * (1.0 - clamp(sat, 0.0, 1.0));
+    colour = max(mix(vec3<f32>(luma), colour, vibrance), vec3<f32>(0.0));
+    let split = mix(
+        vec3<f32>(0.97, 0.99, 1.03),
+        vec3<f32>(1.03, 1.01, 0.97),
+        smoothstep(0.05, 0.75, clamp(luma, 0.0, 1.0)),
+    );
+    colour *= split;
+    let c01 = clamp(colour, vec3<f32>(0.0), vec3<f32>(1.0));
+    colour = mix(colour, c01 * c01 * (3.0 - 2.0 * c01), 0.08);
 #endif
     var gamma = linear_to_srgb(max(colour, vec3<f32>(0.0)));
     if (ffx.lane.y > 0.0) {

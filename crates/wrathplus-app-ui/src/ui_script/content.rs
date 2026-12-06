@@ -101,7 +101,11 @@ mod tests {
             .map(str::to_owned)
             .collect();
         // The fork's authored Wrath root is a separate profile tree, never Vanilla layer growth.
-        for file in ["wrath/bootstrap.toc", "wrath/UIParent.xml"] {
+        for file in [
+            "wrath/bootstrap.toc",
+            "wrath/UIParent.xml",
+            "wrath/WrathPlusVideo.xml",
+        ] {
             assert_eq!(
                 super::UI
                     .get_file(file)

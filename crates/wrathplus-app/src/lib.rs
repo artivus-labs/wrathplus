@@ -324,9 +324,12 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     );
     app.add_systems(
         Update,
-        experience_ui::sync_text
-            .after(ui_script::UiFeed)
-            .before(ui_script::UiInput),
+        (
+            experience_ui::sync_text
+                .after(ui_script::UiFeed)
+                .before(ui_script::UiInput),
+            experience_ui::sync_options.after(ui_script::UiInput),
+        ),
     );
     // Static-scene transform tracking pinned on: the default threshold re-decides every frame with
     // two full scans of the rows the tracking exists to skip, and this scene is static-heavy. It

@@ -135,22 +135,62 @@ impl Manager {
                         text_input("3.3.5a Data folder", &self.assets)
                             .on_input(Message::Assets)
                             .padding(10),
-                        button(if self.choosing { "Choosing…" } else { "Browse…" }).on_press_maybe((!self.choosing && !self.busy).then_some(Message::BrowseAssets)),
+                        button(if self.choosing {
+                            "Choosing…"
+                        } else {
+                            "Browse…"
+                        })
+                        .on_press_maybe(
+                            (!self.choosing && !self.busy).then_some(Message::BrowseAssets)
+                        ),
                         button("Check files").on_press(Message::Validate)
                     ]
                     .spacing(10),
-                    row![text("Locale").width(90), text_input("enUS", &self.locale).on_input(Message::Locale).padding(10).width(120),
-                        text(if self.validated { "Files ready" } else { "Select and check your game files" }).size(12).color(style::MUTED)].spacing(12).align_y(iced::Center),
+                    row![
+                        text("Locale").width(90),
+                        text_input("enUS", &self.locale)
+                            .on_input(Message::Locale)
+                            .padding(10)
+                            .width(120),
+                        text(if self.validated {
+                            "Files ready"
+                        } else {
+                            "Select and check your game files"
+                        })
+                        .size(12)
+                        .color(style::MUTED)
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Center),
                     text("3 · Build / client directory").size(16),
                     row![
-                        text_input("Build or existing client folder", &self.build_directory).padding(10)
-                            .on_input_maybe((!self.busy && !self.checking && self.child.is_none()).then_some(Message::BuildDirectory)),
-                        button("Browse…").on_press_maybe((!self.choosing && !self.busy && !self.checking && self.child.is_none()).then_some(Message::BrowseBuildDirectory))
-                    ].spacing(10),
-                    text(super::setup::discover(&self.config).map(|p| format!("Detected client: {}", p.display())).unwrap_or_else(|| "No playable client found at this location".into())).size(11).color(style::MUTED),
-                    button("Save settings").on_press_maybe((!self.busy && !self.checking && self.child.is_none()).then_some(Message::Validate)),
+                        text_input("Build or existing client folder", &self.build_directory)
+                            .padding(10)
+                            .on_input_maybe(
+                                (!self.busy && !self.checking && self.child.is_none())
+                                    .then_some(Message::BuildDirectory)
+                            ),
+                        button("Browse…").on_press_maybe(
+                            (!self.choosing
+                                && !self.busy
+                                && !self.checking
+                                && self.child.is_none())
+                            .then_some(Message::BrowseBuildDirectory)
+                        )
+                    ]
+                    .spacing(10),
+                    text(
+                        super::setup::discover(&self.config)
+                            .map(|p| format!("Detected client: {}", p.display()))
+                            .unwrap_or_else(|| "No playable client found at this location".into())
+                    )
+                    .size(11)
+                    .color(style::MUTED),
+                    button("Save settings").on_press_maybe(
+                        (!self.busy && !self.checking && self.child.is_none())
+                            .then_some(Message::Validate)
+                    ),
                     self.prerequisite_list(),
-
                     text("4 · Build your client").size(16),
                     text("Already have a client? Launch it. Otherwise build one below.").size(13),
                     build,
@@ -165,9 +205,7 @@ impl Manager {
                     text_input("host:port", &self.host)
                         .on_input(Message::Host)
                         .padding(10),
-                    text("Classic is the default. Experience and graphics settings are configured in-game.").size(12).color(style::MUTED),
                     row![
-                        action("Graphics", "graphics settings are a stub."),
                         action("Audio & input", "audio/input settings are a stub."),
                         action("Logs", "client logs are not connected."),
                         self.client_control()
@@ -175,6 +213,11 @@ impl Manager {
                     .spacing(8),
                 ]
                 .spacing(14)
+            ),
+            card(
+                self.experience
+                    .view(&self.config, self.child.is_some())
+                    .map(Message::Experience)
             ),
         ]
         .spacing(14)

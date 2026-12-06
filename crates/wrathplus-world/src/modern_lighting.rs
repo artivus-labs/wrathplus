@@ -28,8 +28,8 @@ pub(crate) fn pack_fog(rows: &mut [[f32; 4]; 21], policy: ModernLighting, eye_y:
     }
     if policy.fog {
         rows[5][2] = 1.0;
-        rows[19][2] = eye_y - 8.0;
-        rows[19][3] = 0.025;
+        rows[19][2] = eye_y - 12.0;
+        rows[19][3] = 0.008;
     }
 }
 
@@ -76,7 +76,7 @@ mod tests {
             100.0,
         );
         assert_eq!(rows[5], [0.0, 0.0, 1.0, 0.0]);
-        assert_eq!(rows[19], [0.0, 0.0, 92.0, 0.025]);
+        assert_eq!(rows[19], [0.0, 0.0, 88.0, 0.008]);
         rows[5][2] = 0.0;
         rows[19][2] = 0.0;
         rows[19][3] = 0.0;
