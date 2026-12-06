@@ -9,7 +9,19 @@ pub fn sync_text(experience: Res<Experience>, script: Option<NonSend<UiScript>>)
     script.sync_chat_text_minimum(experience.enabled(Feature::ReadableText).then_some(16.0));
 }
 
-fn snapshot(experience: &Experience) -> ExperienceSnapshot {
+#[derive(Default)]
+pub struct OptionsVmState {
+    baseline: Option<Experience>,
+    dirty: bool,
+    save_error: Option<String>,
+    last_published: Option<ExperienceSnapshot>,
+}
+
+fn snapshot(
+    experience: &Experience,
+    dirty: bool,
+    save_error: Option<String>,
+) -> ExperienceSnapshot {
     ExperienceSnapshot {
         profile_plus: experience.profile() == Profile::Plus,
         allow_classic_overrides: experience.allow_classic_overrides(),
@@ -24,59 +36,91 @@ fn snapshot(experience: &Experience) -> ExperienceSnapshot {
                 boot_only: f.boot_only(),
             })
             .collect(),
+        dirty,
+        save_error,
     }
 }
 
 /// Drain Lua mutations from the in-game WrathPlus options panel, apply them live to `Experience`,
-/// track the full pre-edit transaction baseline (including packs and Classic override permission)
-/// for Cancel rollback, persist only on explicit Save, and keep the VM's snapshot synchronized.
+/// track the full pre-edit transaction baseline keyed to the active VM (so `/reload` starts a
+/// fresh transaction cleanly), acknowledge save success/failure back to Lua, and keep the VM's
+/// snapshot synchronized.
 pub fn sync_options(
     mut experience: ResMut<Experience>,
     script: Option<NonSend<UiScript>>,
-    mut baseline: Local<Option<Experience>>,
-    mut last: Local<crate::app_core::vm_memo::VmMemo<Option<ExperienceSnapshot>>>,
+    mut vm_state: Local<crate::app_core::vm_memo::VmMemo<OptionsVmState>>,
 ) {
-    let Some(script) = script else { return };
+    let Some(script) = script else {
+        let _ = vm_state.get_for(None);
+        return;
+    };
+    let (state, reset) = vm_state.get_reset(&script);
     let actions = script.drain_experience_actions();
+    let mut force_sync = false;
     for action in actions {
         match action {
             ExperienceAction::SetProfile(plus) => {
-                baseline.get_or_insert_with(|| experience.clone());
+                state.baseline.get_or_insert_with(|| experience.clone());
                 experience.set_profile(if plus {
                     Profile::Plus
                 } else {
                     Profile::Classic
                 });
+                state.dirty = true;
+                state.save_error = None;
             }
             ExperienceAction::SetFeature(name, enabled) => {
                 if let Some(feature) = Feature::from_name(&name) {
-                    baseline.get_or_insert_with(|| experience.clone());
+                    state.baseline.get_or_insert_with(|| experience.clone());
                     experience.set_feature(feature, enabled);
+                    state.dirty = true;
+                    state.save_error = None;
                 }
             }
             ExperienceAction::ResetDefaults => {
-                baseline.get_or_insert_with(|| experience.clone());
+                state.baseline.get_or_insert_with(|| experience.clone());
                 experience.reset_defaults();
+                state.dirty = true;
+                state.save_error = None;
             }
             ExperienceAction::Save => match experience.save() {
-                Ok(()) => *baseline = Some(experience.clone()),
-                Err(err) => warn!("experience: failed to save config.toml: {err}"),
+                Ok(()) => {
+                    state.baseline = Some(experience.clone());
+                    state.dirty = false;
+                    state.save_error = None;
+                }
+                Err(err) => {
+                    warn!("experience: failed to save config.toml: {err}");
+                    // Preserve rollback baseline & dirty flag so the player can retry or Cancel.
+                    state.dirty = true;
+                    state.save_error = Some(err.to_string());
+                    force_sync = true;
+                }
             },
             ExperienceAction::Revert => {
-                if let Some(prev) = baseline.take() {
+                if let Some(prev) = state.baseline.take() {
                     *experience = prev;
                 }
+                state.dirty = false;
+                state.save_error = None;
             }
             ExperienceAction::EndTransaction => {
-                *baseline = None;
+                if !state.dirty {
+                    state.baseline = None;
+                    state.save_error = None;
+                }
             }
         }
     }
-    let now = snapshot(&experience);
-    let (memo, reset) = last.get_reset(&script);
-    if reset || memo.as_ref() != Some(&now) {
+    let now = snapshot(&experience, state.dirty, state.save_error.clone());
+    if reset || force_sync || state.last_published.as_ref() != Some(&now) {
         script.sync_experience(now.clone());
-        *memo = Some(now);
+        state.last_published = Some(now);
+        let _ = script.run(
+            "if WrathPlusVideoPanel and WrathPlusVideoPanel.onSync then \
+                 WrathPlusVideoPanel.onSync() \
+             end",
+        );
     }
 }
 
@@ -162,6 +206,9 @@ mod tests {
         VideoOptionsFrame.panelContainer = VideoOptionsFramePanelContainer
 
         VideoOptionsFrameApply = CreateFrame("Button", "VideoOptionsFrameApply", VideoOptionsFrame)
+        VideoOptionsFrameApply:SetScript("OnClick", function(self)
+            VideoOptionsFrameOkay_OnClick(true)
+        end)
         VideoOptionsFrame:HookScript("OnShow", function()
             VideoOptionsFrameApply:Disable()
         end)
@@ -214,6 +261,16 @@ mod tests {
             VideoOptionsFrameApply:Disable()
         end
 
+        function VideoOptionsFrame_SetAllToDefaults()
+            for _, cat in ipairs(VideoOptionsFrame.categoryList) do
+                if cat.default then cat.default(cat) end
+            end
+            for _, cat in ipairs(VideoOptionsFrame.categoryList) do
+                if cat.refresh then cat.refresh(cat) end
+            end
+            VideoOptionsFrameApply:Disable()
+        end
+
         ResolutionPanel = CreateFrame("Frame", "ResolutionPanel", VideoOptionsFramePanelContainer)
         ResolutionPanel.name = "Resolution"
         ResolutionPanel:Hide()
@@ -241,8 +298,7 @@ mod tests {
         </Ui>
     "#;
 
-    fn load_shipped_wrathplus_video_app(experience: Experience) -> App {
-        let mut app = App::new();
+    fn build_shipped_wrathplus_vm() -> UiScript {
         let s = UiScript::new().unwrap();
         let tmpl = wrathplus_ui::framexml::parse(CHECKBOX_TEMPLATE_XML).unwrap();
         let r = wrathplus_ui::loader::load(&s, &tmpl, &|_| None);
@@ -252,7 +308,12 @@ mod tests {
         let doc = wrathplus_ui::framexml::parse(xml).unwrap();
         let r = wrathplus_ui::loader::load(&s, &doc, &|_| None);
         assert!(r.errors.is_empty(), "WrathPlusVideo errors: {:?}", r.errors);
-        app.insert_non_send_resource(s);
+        s
+    }
+
+    fn load_shipped_wrathplus_video_app(experience: Experience) -> App {
+        let mut app = App::new();
+        app.insert_non_send_resource(build_shipped_wrathplus_vm());
         app.insert_resource(experience)
             .add_systems(Update, sync_options);
         app.update();
@@ -424,5 +485,301 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defaults_current_and_all_enable_apply_after_stock_wrappers() {
+        use crate::local_state::test_env::{EnvGuard, ENV_LOCK};
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "wrathplus-exp-ui-def-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _home = EnvGuard::set("WRATHPLUS_HOME", dir.to_str().unwrap());
+        let _cap = EnvGuard::unset("WOW_CAPTURE");
+        let config_path = dir.join("config.toml");
+
+        let mut initial = Experience::default();
+        initial.set_profile(Profile::Plus);
+        initial.save().unwrap();
+        let mut app = load_shipped_wrathplus_video_app(initial);
+        let apply_enabled = |app: &App| -> bool {
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
+                .unwrap()
+        };
+
+        // Current-category Defaults on unrelated Resolution leaves Apply disabled.
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'Resolution') \
+                 VideoOptionsFrame_SetCurrentToDefaults()",
+            )
+            .unwrap();
+        app.update();
+        assert!(!apply_enabled(&app));
+
+        // Current-category Defaults on WrathPlus enables Apply AFTER the stock wrapper returns,
+        // and clicking Apply persists Classic defaults to disk.
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus') \
+                 VideoOptionsFrame_SetCurrentToDefaults()",
+            )
+            .unwrap();
+        app.update();
+        assert!(
+            apply_enabled(&app),
+            "SetCurrentToDefaults must leave Apply enabled for WrathPlus"
+        );
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run("VideoOptionsFrameApply:Click()")
+            .unwrap();
+        app.update();
+        assert!(!apply_enabled(&app));
+        assert!(!std::fs::read_to_string(&config_path)
+            .unwrap_or_default()
+            .contains("[experience]"));
+
+        // Re-enable Plus, switch to Resolution, run SetAllToDefaults -> Apply must be enabled.
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "WrathPlusVideoEnablePlus:Click() \
+                 VideoOptionsFrameApply:Click()",
+            )
+            .unwrap();
+        app.update();
+        assert!(std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("profile = \"plus\""));
+
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'Resolution') \
+                 VideoOptionsFrame_SetAllToDefaults()",
+            )
+            .unwrap();
+        app.update();
+        assert!(
+            apply_enabled(&app),
+            "SetAllToDefaults must leave Apply enabled when WrathPlus resets"
+        );
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run("VideoOptionsFrameApply:Click()")
+            .unwrap();
+        app.update();
+        assert!(!std::fs::read_to_string(&config_path)
+            .unwrap_or_default()
+            .contains("[experience]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_apply_and_okay_preserve_rollback_surface_error_and_retry_without_new_edit() {
+        use crate::local_state::test_env::{EnvGuard, ENV_LOCK};
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "wrathplus-exp-ui-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _home = EnvGuard::set("WRATHPLUS_HOME", dir.to_str().unwrap());
+        let _cap = EnvGuard::unset("WOW_CAPTURE");
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "[[[corrupt toml").unwrap();
+
+        let mut app = load_shipped_wrathplus_video_app(Experience::default());
+        let apply_enabled = |app: &App| -> bool {
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
+                .unwrap()
+        };
+        let tx_state = |app: &App| -> (bool, Option<String>) {
+            app.world()
+                .non_send_resource::<UiScript>()
+                .eval("return WrathPlusGetExperienceTransaction()")
+                .unwrap()
+        };
+
+        // 1) Failed Apply keeps Apply enabled, surfaces error, and retries cleanly without a new edit.
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus') \
+                 WrathPlusVideoEnablePlus:Click() \
+                 VideoOptionsFrameApply:Click()",
+            )
+            .unwrap();
+        app.update();
+        let (dirty, err) = tx_state(&app);
+        assert!(dirty && err.is_some(), "failed Apply must surface error");
+        assert!(
+            apply_enabled(&app),
+            "failed Apply must re-enable Apply for retry"
+        );
+        let note_text: String = app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval("return WrathPlusVideoPanelNote:GetText()")
+            .unwrap();
+        assert!(note_text.contains("Save failed:"), "note={note_text}");
+
+        // Second failed Apply with identical error must still re-enable Apply.
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run("VideoOptionsFrameApply:Click()")
+            .unwrap();
+        app.update();
+        assert!(apply_enabled(&app));
+
+        // Fix file and press Apply with NO further setting edit -> commits cleanly.
+        std::fs::remove_file(&config_path).unwrap();
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run("VideoOptionsFrameApply:Click()")
+            .unwrap();
+        app.update();
+        assert_eq!(tx_state(&app), (false, None));
+        assert!(!apply_enabled(&app));
+        assert!(std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("profile = \"plus\""));
+
+        // 2) Failed Okay hides the dialog, must NOT drop rollback baseline, and supports Cancel OR retry Okay.
+        std::fs::write(&config_path, "[[[corrupt toml").unwrap();
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "WrathPlusVideoFeature4:Click() \
+                 VideoOptionsFrameOkay_OnClick(false)",
+            )
+            .unwrap();
+        app.update();
+        let (dirty, err) = tx_state(&app);
+        assert!(
+            dirty && err.is_some(),
+            "failed Okay must retain dirty + error across OnHide"
+        );
+        assert!(!app.world().resource::<Experience>().enabled(Feature::Bloom));
+
+        // Reopen -> Cancel must roll back to the post-Apply baseline (Bloom=true).
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run("OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus')")
+            .unwrap();
+        assert!(
+            apply_enabled(&app),
+            "reopening after failed Okay enables Apply"
+        );
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run("VideoOptionsFrameCancel_OnClick()")
+            .unwrap();
+        app.update();
+        assert!(
+            app.world().resource::<Experience>().enabled(Feature::Bloom),
+            "Cancel after failed Okay must restore post-Apply baseline"
+        );
+        assert_eq!(tx_state(&app), (false, None));
+
+        // Failed Okay -> fix file -> reopen -> Okay WITHOUT another edit must persist!
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus') \
+                 WrathPlusVideoFeature4:Click() \
+                 VideoOptionsFrameOkay_OnClick(false)",
+            )
+            .unwrap();
+        app.update();
+        assert!(tx_state(&app).0);
+
+        std::fs::remove_file(&config_path).unwrap();
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus') \
+                 VideoOptionsFrameOkay_OnClick(false)",
+            )
+            .unwrap();
+        app.update();
+        assert_eq!(tx_state(&app), (false, None));
+        let persisted = std::fs::read_to_string(&config_path).unwrap();
+        assert!(persisted.contains("bloom = false"), "persisted={persisted}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm_reload_in_same_app_starts_fresh_transaction() {
+        let mut app = load_shipped_wrathplus_video_app(Experience::default());
+
+        // VM #1: Classic -> preview Plus (uncommitted).
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus') \
+                 WrathPlusVideoEnablePlus:Click()",
+            )
+            .unwrap();
+        app.update();
+        assert_eq!(
+            app.world().resource::<Experience>().profile(),
+            Profile::Plus
+        );
+
+        // Simulate /reload: replace UiScript in the SAME App.
+        app.insert_non_send_resource(build_shipped_wrathplus_vm());
+        app.update();
+
+        // Untouched Cancel in VM #2 must NOT consume VM #1's dead Classic baseline.
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus') \
+                 VideoOptionsFrameCancel_OnClick()",
+            )
+            .unwrap();
+        app.update();
+        assert_eq!(
+            app.world().resource::<Experience>().profile(),
+            Profile::Plus,
+            "untouched Cancel after /reload must not consume the prior VM's baseline"
+        );
+
+        // Edit a feature in VM #2 -> Cancel restores VM #2's baseline (Plus, Bloom=true), not VM #1's Classic.
+        app.world()
+            .non_send_resource::<UiScript>()
+            .run(
+                "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus') \
+                 WrathPlusVideoFeature4:Click() \
+                 VideoOptionsFrameCancel_OnClick()",
+            )
+            .unwrap();
+        app.update();
+        let exp = app.world().resource::<Experience>();
+        assert_eq!(exp.profile(), Profile::Plus);
+        assert!(exp.enabled(Feature::Bloom));
     }
 }

@@ -100,6 +100,8 @@ fn wrathplus_video_options_panel_toggles_and_persists_cleanly() {
                 boot_only: false,
             },
         ],
+        dirty: false,
+        save_error: None,
     });
     for event in ["VARIABLES_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD"] {
         s.fire_event(event, vec![]);
@@ -158,6 +160,30 @@ fn wrathplus_video_options_panel_toggles_and_persists_cleanly() {
         shown(&s, "VideoOptionsFrame"),
         "Apply keeps VideoOptionsFrame open"
     );
+    // Simulate host commit acknowledgment (dirty=false) after Apply succeeds.
+    s.sync_experience(ExperienceSnapshot {
+        profile_plus: true,
+        allow_classic_overrides: false,
+        packs: Vec::new(),
+        features: vec![
+            ExperienceFeatureView {
+                name: "shadows".into(),
+                label: "Dynamic Shadows".into(),
+                configured: true,
+                effective: true,
+                boot_only: false,
+            },
+            ExperienceFeatureView {
+                name: "bloom".into(),
+                label: "Highlight Bloom".into(),
+                configured: true,
+                effective: true,
+                boot_only: false,
+            },
+        ],
+        dirty: false,
+        save_error: None,
+    });
     step(&mut s, "WrathPlusVideoFeature2:Click()");
     assert!(
         s.eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
@@ -173,4 +199,32 @@ fn wrathplus_video_options_panel_toggles_and_persists_cleanly() {
         .eval("return WrathPlusGetExperienceFeatureInfo('bloom')")
         .unwrap();
     assert!(is_plus && bloom_cfg, "Cancel restores post-Apply baseline");
+
+    // Both stock Defaults wrappers (current-category and all-categories) leave Apply enabled.
+    step(&mut s, "GameMenuButtonOptions:Click()");
+    step(
+        &mut s,
+        "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus')",
+    );
+    step(&mut s, "VideoOptionsFrame_SetCurrentToDefaults()");
+    assert!(
+        s.eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
+            .unwrap(),
+        "VideoOptionsFrame_SetCurrentToDefaults leaves Apply enabled for WrathPlus"
+    );
+    step(&mut s, "VideoOptionsFrameCancel:Click()");
+    let _ = s.drain_experience_actions();
+
+    step(&mut s, "GameMenuButtonOptions:Click()");
+    step(
+        &mut s,
+        "OptionsFrame_OpenToCategory(VideoOptionsFrame, VideoOptionsFrame.categoryList[1].name)",
+    );
+    step(&mut s, "VideoOptionsFrame_SetAllToDefaults()");
+    assert!(
+        s.eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
+            .unwrap(),
+        "VideoOptionsFrame_SetAllToDefaults leaves Apply enabled for WrathPlus"
+    );
+    step(&mut s, "VideoOptionsFrameCancel:Click()");
 }

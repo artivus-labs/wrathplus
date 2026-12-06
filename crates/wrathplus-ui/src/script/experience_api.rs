@@ -26,6 +26,10 @@ pub struct ExperienceSnapshot {
     pub allow_classic_overrides: bool,
     pub packs: Vec<String>,
     pub features: Vec<ExperienceFeatureView>,
+    /// True while the host holds uncommitted or failed-to-save edits.
+    pub dirty: bool,
+    /// Last persistence error from `Save`, cleared on next edit, successful save, or revert.
+    pub save_error: Option<String>,
 }
 
 /// Mutations queued by the in-game WrathPlus options panel for the host to apply.
@@ -151,6 +155,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     g.set(
+        "WrathPlusGetExperienceTransaction",
+        lua.create_function(|lua, ()| {
+            let b = lua.app_data_ref::<Bridge>().expect("experience bridge");
+            let err = match &b.snapshot.save_error {
+                Some(msg) => Value::String(lua.create_string(msg)?),
+                None => Value::Nil,
+            };
+            Ok(MultiValue::from_vec(vec![
+                Value::Boolean(b.snapshot.dirty),
+                err,
+            ]))
+        })?,
+    )?;
+
+    g.set(
         "WrathPlusSetExperienceProfile",
         lua.create_function(|lua, arg: Value| {
             let Some(plus) = parse_profile(Some(&arg)) else {
@@ -159,6 +178,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
             b.ensure_baseline();
             b.snapshot.profile_plus = plus;
+            b.snapshot.dirty = true;
+            b.snapshot.save_error = None;
             b.recompute_effective();
             b.actions.push(ExperienceAction::SetProfile(plus));
             Ok(())
@@ -184,6 +205,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 {
                     let key = f.name.clone();
                     f.configured = enabled;
+                    b.snapshot.dirty = true;
+                    b.snapshot.save_error = None;
                     b.recompute_effective();
                     b.actions.push(ExperienceAction::SetFeature(key, enabled));
                 }
@@ -196,7 +219,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "WrathPlusSaveExperience",
         lua.create_function(|lua, ()| {
             let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
-            b.baseline = Some(b.snapshot.clone());
+            // Do NOT advance baseline optimistically: the host confirms commit via sync_experience.
             b.actions.push(ExperienceAction::Save);
             Ok(())
         })?,
@@ -210,6 +233,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             b.snapshot.profile_plus = false;
             b.snapshot.allow_classic_overrides = false;
             b.snapshot.packs.clear();
+            b.snapshot.dirty = true;
+            b.snapshot.save_error = None;
             for f in &mut b.snapshot.features {
                 f.configured = !matches!(f.name.as_str(), "readable_text" | "ambient_occlusion");
             }
@@ -226,6 +251,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if let Some(prev) = b.baseline.take() {
                 b.snapshot = prev;
             }
+            b.snapshot.dirty = false;
+            b.snapshot.save_error = None;
             b.actions.push(ExperienceAction::Revert);
             Ok(())
         })?,
@@ -235,7 +262,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "WrathPlusEndExperienceTransaction",
         lua.create_function(|lua, ()| {
             let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
-            b.baseline = None;
+            if !b.snapshot.dirty {
+                b.baseline = None;
+            }
             b.actions.push(ExperienceAction::EndTransaction);
             Ok(())
         })?,
@@ -248,6 +277,9 @@ impl super::UiScript {
     /// Publish the host's live `Experience` snapshot into the VM.
     pub fn sync_experience(&self, snapshot: ExperienceSnapshot) {
         if let Some(mut b) = self.lua.app_data_mut::<Bridge>() {
+            if !snapshot.dirty {
+                b.baseline = None;
+            }
             b.snapshot = snapshot;
         }
     }
@@ -289,6 +321,8 @@ mod tests {
                     boot_only: true,
                 },
             ],
+            dirty: false,
+            save_error: None,
         });
 
         let (is_plus, name, packs): (bool, String, i64) =
@@ -324,6 +358,31 @@ mod tests {
             ]
         );
         assert!(s.drain_experience_actions().is_empty());
+
+        // Save does NOT advance baseline optimistically; simulate host ack before Reset->Revert.
+        s.sync_experience(ExperienceSnapshot {
+            profile_plus: true,
+            allow_classic_overrides: false,
+            packs: vec!["hd".into()],
+            features: vec![
+                ExperienceFeatureView {
+                    name: "shadows".into(),
+                    label: "Dynamic Shadows".into(),
+                    configured: false,
+                    effective: false,
+                    boot_only: false,
+                },
+                ExperienceFeatureView {
+                    name: "ambient_occlusion".into(),
+                    label: "Ambient Occlusion (SSAO)".into(),
+                    configured: false,
+                    effective: false,
+                    boot_only: true,
+                },
+            ],
+            dirty: false,
+            save_error: None,
+        });
 
         // Reset must be preview-only (no Save) and Revert must restore packs immediately.
         s.run("WrathPlusResetExperience()").unwrap();

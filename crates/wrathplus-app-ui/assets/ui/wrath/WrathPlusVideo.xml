@@ -39,10 +39,21 @@
 			note:SetText("Features marked (restart) apply on next client launch.");
 
 			local featureButtons = {};
-			local dirty = false;
+			local localDirty = false;
+
+			local function isDirty()
+				local hostDirty = WrathPlusGetExperienceTransaction();
+				return localDirty or (hostDirty and true or false);
+			end
+
+			local function syncApplyButton()
+				if isDirty() and VideoOptionsFrameApply then
+					VideoOptionsFrameApply:Enable();
+				end
+			end
 
 			local function markDirty()
-				dirty = true;
+				localDirty = true;
 				if VideoOptionsFrameApply then
 					VideoOptionsFrameApply:Enable();
 				end
@@ -72,6 +83,7 @@
 			local function refreshPanel()
 				ensureFeatureButtons();
 				local isPlus, _, packCount = WrathPlusGetExperience();
+				local _, saveError = WrathPlusGetExperienceTransaction();
 				plusCheck:SetChecked(isPlus and 1 or nil);
 				for _, btn in ipairs(featureButtons) do
 					local _, _, configured, _, _ = WrathPlusGetExperienceFeatureInfo(btn.featureName);
@@ -84,11 +96,18 @@
 						_G[btn:GetName() .. "Text"]:SetTextColor(0.5, 0.5, 0.5);
 					end
 				end
-				if packCount and packCount > 0 then
-					note:SetText("Features marked (restart) apply on next launch. Active mod packs: " .. packCount .. " (configured in Launcher).");
+				if saveError then
+					note:SetText("Save failed: " .. saveError .. " (click Apply/Okay to retry or Cancel to revert).");
+					note:SetTextColor(1.0, 0.25, 0.25);
 				else
-					note:SetText("Features marked (restart) apply on next launch. Manage mod packs in the Launcher.");
+					note:SetTextColor(1.0, 1.0, 1.0);
+					if packCount and packCount > 0 then
+						note:SetText("Features marked (restart) apply on next launch. Active mod packs: " .. packCount .. " (configured in Launcher).");
+					else
+						note:SetText("Features marked (restart) apply on next launch. Manage mod packs in the Launcher.");
+					end
 				end
+				syncApplyButton();
 			end
 
 			plusCheck:SetScript("OnClick", function(self)
@@ -103,15 +122,18 @@
 			end);
 
 			panel.refresh = refreshPanel;
+			panel.onSync = function()
+				refreshPanel();
+			end;
 			panel.okay = function()
-				if dirty then
+				if isDirty() then
 					WrathPlusSaveExperience();
-					dirty = false;
+					localDirty = false;
 				end
 			end;
 			panel.cancel = function()
 				WrathPlusRevertExperience();
-				dirty = false;
+				localDirty = false;
 				refreshPanel();
 			end;
 			panel.default = function()
@@ -120,11 +142,23 @@
 				refreshPanel();
 			end;
 
+			if hooksecurefunc then
+				if type(VideoOptionsFrame_SetCurrentToDefaults) == "function" then
+					hooksecurefunc("VideoOptionsFrame_SetCurrentToDefaults", syncApplyButton);
+				end
+				if type(VideoOptionsFrame_SetAllToDefaults) == "function" then
+					hooksecurefunc("VideoOptionsFrame_SetAllToDefaults", syncApplyButton);
+				end
+			end
+
 			if VideoOptionsFrame.HookScript then
+				VideoOptionsFrame:HookScript("OnShow", function()
+					syncApplyButton();
+				end);
 				VideoOptionsFrame:HookScript("OnHide", function()
-					if dirty then
+					if localDirty then
 						WrathPlusRevertExperience();
-						dirty = false;
+						localDirty = false;
 					else
 						WrathPlusEndExperienceTransaction();
 					end
