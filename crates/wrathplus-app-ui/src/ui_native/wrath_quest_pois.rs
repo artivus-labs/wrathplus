@@ -38,7 +38,7 @@ fn logged_quests(store: &wrathplus_protocol::ObjectFields) -> Vec<u32> {
 /// What `GetQuestWorldMapAreaID` reads beside the POIs: each logged quest's header top zone and
 /// the player's world `(x, y)`.
 #[derive(Clone, Debug, PartialEq)]
-struct QuestMapContext {
+pub(super) struct QuestMapContext {
     zones: Vec<(u32, u32)>,
     player: Option<(f32, f32)>,
 }
@@ -64,7 +64,7 @@ fn quest_zones(
 }
 
 #[allow(clippy::type_complexity)] // the map context bundled as one param, under the arg cap
-fn feed_quest_pois(
+pub(super) fn feed_quest_pois(
     script: Option<NonSendMut<UiScript>>,
     mut pois: ResMut<QuestPois>,
     self_q: Query<&ObjectStore, With<SelfPlayer>>,

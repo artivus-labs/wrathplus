@@ -41,6 +41,29 @@ pub struct WrathQuestPoi {
     pub blobs: Vec<WrathQuestPoiBlob>,
 }
 
+/// Active world-space POI target for the currently selected quest log entry (`SelectQuestLogEntry`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SelectedQuestPoi {
+    /// No quest selected, or a header row is selected.
+    None,
+    /// Selected quest has `SMSG_QUEST_POI_QUERY_RESPONSE` blobs and resolved an active blob on the
+    /// player's current map: the `-1` turn-in blob when complete, else the nearest open-objective
+    /// blob.
+    Poi {
+        quest_id: u32,
+        map_id: u32,
+        x: f32,
+        y: f32,
+        title: String,
+    },
+    /// Selected quest has `SMSG_QUEST_POI_QUERY_RESPONSE` blobs, but no active blob lies on the
+    /// player's current map (e.g. turn-in or remaining objectives are on another map).
+    PoiOffMap { quest_id: u32 },
+    /// Selected quest has no `SMSG_QUEST_POI_QUERY_RESPONSE` entry (non-Wrath, POI-less quest, or
+    /// POI query in flight). `done` is true once the quest is ready to turn in.
+    NoPoi { quest_id: u32, done: bool },
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct State {
     pois: Vec<WrathQuestPoi>,
@@ -78,6 +101,66 @@ impl super::UiScript {
     pub fn set_wrath_quest_special_items(&mut self, items: Vec<(u32, i64, u32)>) {
         self.model_mut().wrath_quest_poi.special_items =
             items.into_iter().map(|(q, b, s)| (q, (b, s))).collect();
+    }
+
+    /// Resolve the active world-space POI target on `current_map` for the currently selected quest
+    /// log row (`SelectQuestLogEntry`), using the same `incomplete_mask` / `marks` rules as the
+    /// world map (`-1` turn-in when complete, else nearest open-objective blob on `current_map`).
+    pub fn selected_quest_poi_point(&self, current_map: u32) -> SelectedQuestPoi {
+        selected_poi_point(&self.model_ref(), current_map)
+    }
+}
+
+fn selected_poi_point(m: &Model, current_map: u32) -> SelectedQuestPoi {
+    let Some(entry) = m
+        .quest_log_selection
+        .checked_sub(1)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| m.quest_log.entries.get(i))
+        .filter(|e| !e.is_header && e.quest_id != 0)
+    else {
+        return SelectedQuestPoi::None;
+    };
+    let mask = incomplete_mask(m, entry.quest_id).unwrap_or(0);
+    let done = mask == u32::MAX;
+    let Some(poi) = m
+        .wrath_quest_poi
+        .pois
+        .iter()
+        .find(|p| p.quest_id == entry.quest_id)
+    else {
+        return SelectedQuestPoi::NoPoi {
+            quest_id: entry.quest_id,
+            done,
+        };
+    };
+    let player = m
+        .wrath_quest_poi
+        .player
+        .filter(|(px, py)| px.is_finite() && py.is_finite());
+    let mut best: Option<(f32, f32, f32)> = None;
+    for b in poi
+        .blobs
+        .iter()
+        .filter(|b| marks(mask, b) && b.map_id == current_map && !b.points.is_empty())
+    {
+        let (cx, cy) = centroid(b);
+        let d2 = player.map_or(0.0, |(px, py)| (px - cx).powi(2) + (py - cy).powi(2));
+        if best.is_none_or(|(bd2, ..)| player.is_some() && d2 < bd2) {
+            best = Some((d2, cx, cy));
+        }
+    }
+    match best {
+        Some((_, x, y)) => SelectedQuestPoi::Poi {
+            quest_id: entry.quest_id,
+            map_id: current_map,
+            x,
+            y,
+            title: entry.title.clone(),
+        },
+        None => SelectedQuestPoi::PoiOffMap {
+            quest_id: entry.quest_id,
+        },
     }
 }
 
