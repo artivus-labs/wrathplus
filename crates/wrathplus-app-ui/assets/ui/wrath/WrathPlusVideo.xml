@@ -39,7 +39,14 @@
 			note:SetText("Features marked (restart) apply on next client launch.");
 
 			local featureButtons = {};
-			local snapshot = nil;
+			local dirty = false;
+
+			local function markDirty()
+				dirty = true;
+				if VideoOptionsFrameApply then
+					VideoOptionsFrameApply:Enable();
+				end
+			end
 
 			local function ensureFeatureButtons()
 				local count = WrathPlusGetExperienceFeatureCount();
@@ -56,6 +63,7 @@
 					btn:SetScript("OnClick", function(self)
 						local checked = self:GetChecked() and true or false;
 						WrathPlusSetExperienceFeature(self.featureName, checked);
+						markDirty();
 					end);
 					featureButtons[i] = btn;
 				end
@@ -83,53 +91,45 @@
 				end
 			end
 
-			local function captureSnapshot()
-				ensureFeatureButtons();
-				local isPlus = WrathPlusGetExperience();
-				local feats = {};
-				for _, btn in ipairs(featureButtons) do
-					local _, _, configured = WrathPlusGetExperienceFeatureInfo(btn.featureName);
-					feats[btn.featureName] = configured and true or false;
-				end
-				snapshot = { isPlus = isPlus and true or false, features = feats };
-			end
-
 			plusCheck:SetScript("OnClick", function(self)
 				local checked = self:GetChecked() and true or false;
 				WrathPlusSetExperienceProfile(checked);
+				markDirty();
 				refreshPanel();
 			end);
 
 			panel:SetScript("OnShow", function()
-				if not snapshot then
-					captureSnapshot();
-				end
 				refreshPanel();
-			end);
-			panel:SetScript("OnHide", function()
-				snapshot = nil;
 			end);
 
 			panel.refresh = refreshPanel;
 			panel.okay = function()
-				WrathPlusSaveExperience();
-				captureSnapshot();
+				if dirty then
+					WrathPlusSaveExperience();
+					dirty = false;
+				end
 			end;
 			panel.cancel = function()
-				if snapshot then
-					WrathPlusSetExperienceProfile(snapshot.isPlus);
-					for name, val in pairs(snapshot.features) do
-						WrathPlusSetExperienceFeature(name, val);
-					end
-					snapshot = nil;
-				end
+				WrathPlusRevertExperience();
+				dirty = false;
 				refreshPanel();
 			end;
 			panel.default = function()
 				WrathPlusResetExperience();
-				snapshot = nil;
+				markDirty();
 				refreshPanel();
 			end;
+
+			if VideoOptionsFrame.HookScript then
+				VideoOptionsFrame:HookScript("OnHide", function()
+					if dirty then
+						WrathPlusRevertExperience();
+						dirty = false;
+					else
+						WrathPlusEndExperienceTransaction();
+					end
+				end);
+			end
 
 			OptionsFrame_AddCategory(VideoOptionsFrame, panel);
 		end

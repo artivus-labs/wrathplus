@@ -35,15 +35,24 @@ pub enum ExperienceAction {
     SetFeature(String, bool),
     ResetDefaults,
     Save,
+    Revert,
+    EndTransaction,
 }
 
 #[derive(Default)]
 struct Bridge {
     snapshot: ExperienceSnapshot,
+    baseline: Option<ExperienceSnapshot>,
     actions: Vec<ExperienceAction>,
 }
 
 impl Bridge {
+    fn ensure_baseline(&mut self) {
+        if self.baseline.is_none() {
+            self.baseline = Some(self.snapshot.clone());
+        }
+    }
+
     fn recompute_effective(&mut self) {
         for f in &mut self.snapshot.features {
             f.effective = if self.snapshot.profile_plus {
@@ -148,6 +157,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(());
             };
             let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
+            b.ensure_baseline();
             b.snapshot.profile_plus = plus;
             b.recompute_effective();
             b.actions.push(ExperienceAction::SetProfile(plus));
@@ -160,16 +170,23 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (name, enabled): (String, Value)| {
             let enabled = truthy(Some(&enabled));
             let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
-            if let Some(f) = b
-                .snapshot
+            if b.snapshot
                 .features
-                .iter_mut()
-                .find(|f| f.name.eq_ignore_ascii_case(&name))
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(&name))
             {
-                let key = f.name.clone();
-                f.configured = enabled;
-                b.recompute_effective();
-                b.actions.push(ExperienceAction::SetFeature(key, enabled));
+                b.ensure_baseline();
+                if let Some(f) = b
+                    .snapshot
+                    .features
+                    .iter_mut()
+                    .find(|f| f.name.eq_ignore_ascii_case(&name))
+                {
+                    let key = f.name.clone();
+                    f.configured = enabled;
+                    b.recompute_effective();
+                    b.actions.push(ExperienceAction::SetFeature(key, enabled));
+                }
             }
             Ok(())
         })?,
@@ -179,6 +196,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "WrathPlusSaveExperience",
         lua.create_function(|lua, ()| {
             let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
+            b.baseline = Some(b.snapshot.clone());
             b.actions.push(ExperienceAction::Save);
             Ok(())
         })?,
@@ -188,6 +206,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "WrathPlusResetExperience",
         lua.create_function(|lua, ()| {
             let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
+            b.ensure_baseline();
             b.snapshot.profile_plus = false;
             b.snapshot.allow_classic_overrides = false;
             b.snapshot.packs.clear();
@@ -196,7 +215,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             }
             b.recompute_effective();
             b.actions.push(ExperienceAction::ResetDefaults);
-            b.actions.push(ExperienceAction::Save);
+            Ok(())
+        })?,
+    )?;
+
+    g.set(
+        "WrathPlusRevertExperience",
+        lua.create_function(|lua, ()| {
+            let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
+            if let Some(prev) = b.baseline.take() {
+                b.snapshot = prev;
+            }
+            b.actions.push(ExperienceAction::Revert);
+            Ok(())
+        })?,
+    )?;
+
+    g.set(
+        "WrathPlusEndExperienceTransaction",
+        lua.create_function(|lua, ()| {
+            let mut b = lua.app_data_mut::<Bridge>().expect("experience bridge");
+            b.baseline = None;
+            b.actions.push(ExperienceAction::EndTransaction);
             Ok(())
         })?,
     )?;
@@ -284,5 +324,21 @@ mod tests {
             ]
         );
         assert!(s.drain_experience_actions().is_empty());
+
+        // Reset must be preview-only (no Save) and Revert must restore packs immediately.
+        s.run("WrathPlusResetExperience()").unwrap();
+        let (is_plus, _, packs): (bool, String, i64) =
+            s.eval("return WrathPlusGetExperience()").unwrap();
+        assert_eq!((is_plus, packs), (false, 0));
+        assert_eq!(
+            s.drain_experience_actions(),
+            vec![ExperienceAction::ResetDefaults]
+        );
+
+        s.run("WrathPlusRevertExperience()").unwrap();
+        let (is_plus, _, packs): (bool, String, i64) =
+            s.eval("return WrathPlusGetExperience()").unwrap();
+        assert_eq!((is_plus, packs), (true, 1));
+        assert_eq!(s.drain_experience_actions(), vec![ExperienceAction::Revert]);
     }
 }

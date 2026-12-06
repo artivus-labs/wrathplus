@@ -126,15 +126,17 @@ fn apply_fog(rgb: vec3<f32>, world_pos: vec3<f32>, room_fog: u32) -> vec3<f32> {
     let eye_z = -(view.view_from_world * vec4<f32>(world_pos, 1.0)).z;
     let denom = max(fog_span.y - fog_span.x, 0.001);
     var factor = clamp((fog_span.y - eye_z) / denom, 0.0, 1.0);
-        // Plus only: gentle radial atmospheric perspective with bounded height density.
-        if (wow_light.fog_params.z > 0.5) {
-            let ray = world_pos - view.world_position.xyz;
-            let distance = length(ray);
-            let midpoint_y = 0.5 * (world_pos.y + view.world_position.y);
-            let density = exp(clamp(-(wow_light.wmo_fog_params.w) * (midpoint_y - wow_light.wmo_fog_params.z), -0.45, 0.45));
-            let t = clamp((distance - fog_span.x) / denom, 0.0, 1.0);
-            factor = clamp(exp(-t * 1.65 * density) * (1.0 - t * t * t * 0.25), 0.0, 1.0);
-        }
+    // Plus only: gentle radial atmospheric perspective with bounded height density and
+    // smooth horizon convergence to 0.0 at fog_end.
+    if (wow_light.fog_params.z > 0.5) {
+        let ray = world_pos - view.world_position.xyz;
+        let distance = length(ray);
+        let midpoint_y = 0.5 * (world_pos.y + view.world_position.y);
+        let density = exp(clamp(-wow_light.wmo_fog_params.w * (midpoint_y - wow_light.wmo_fog_params.z), -0.45, 0.45));
+        let t = clamp((distance - fog_span.x) / denom, 0.0, 1.0);
+        let horizon_fade = 1.0 - smoothstep(0.70, 1.0, t);
+        factor = clamp(exp(-t * 1.65 * density) * horizon_fade, 0.0, 1.0);
+    }
     return mix(fog_color.xyz, rgb, factor);
 }
 

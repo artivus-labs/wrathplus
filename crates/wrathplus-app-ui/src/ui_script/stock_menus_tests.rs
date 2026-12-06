@@ -109,20 +109,68 @@ fn wrathplus_video_options_panel_toggles_and_persists_cleanly() {
     step(&mut s, "ToggleGameMenu()");
     step(&mut s, "GameMenuButtonOptions:Click()");
     assert!(shown(&s, "VideoOptionsFrame"));
+    // Stock 3.3.5 OptionsFrame_OpenToCategory requires the category name string, not a frame table.
     step(
         &mut s,
-        "OptionsFrame_OpenToCategory(VideoOptionsFrame, WrathPlusVideoPanel)",
+        "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus')",
     );
     assert!(
         shown(&s, "WrathPlusVideoPanel"),
         "WrathPlus category opens inside VideoOptionsFrame"
     );
-    step(&mut s, "WrathPlusVideoEnablePlus:Click()");
-    step(&mut s, "WrathPlusVideoFeature2:Click()");
-    step(&mut s, "VideoOptionsFrameOkay:Click()");
+    assert!(
+        !s.eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
+            .unwrap(),
+        "Apply starts disabled on fresh VideoOptionsFrame open"
+    );
 
+    // Toggle Plus -> Apply enables -> switch category -> Cancel rolls back without saving.
+    step(&mut s, "WrathPlusVideoEnablePlus:Click()");
+    assert!(
+        s.eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
+            .unwrap(),
+        "WrathPlus profile edit enables VideoOptionsFrameApply"
+    );
+    step(
+        &mut s,
+        "OptionsFrame_OpenToCategory(VideoOptionsFrame, VideoOptionsFrame.categoryList[1].name)",
+    );
+    assert!(!shown(&s, "WrathPlusVideoPanel"));
+    step(&mut s, "VideoOptionsFrameCancel:Click()");
     let actions = s.drain_experience_actions();
     assert!(actions.contains(&ExperienceAction::SetProfile(true)));
-    assert!(actions.contains(&ExperienceAction::SetFeature("bloom".into(), false)));
+    assert!(actions.contains(&ExperienceAction::Revert));
+    assert!(!actions.contains(&ExperienceAction::Save));
+    let (is_plus, _, _): (bool, String, i64) = s.eval("return WrathPlusGetExperience()").unwrap();
+    assert!(!is_plus, "Cancel after category switch restores Classic");
+
+    // Reopen, toggle Plus + Apply -> toggle feature -> Cancel restores post-Apply baseline.
+    step(&mut s, "GameMenuButtonOptions:Click()");
+    step(
+        &mut s,
+        "OptionsFrame_OpenToCategory(VideoOptionsFrame, 'WrathPlus')",
+    );
+    step(&mut s, "WrathPlusVideoEnablePlus:Click()");
+    step(&mut s, "VideoOptionsFrameApply:Click()");
+    let actions = s.drain_experience_actions();
     assert!(actions.contains(&ExperienceAction::Save));
+    assert!(
+        shown(&s, "VideoOptionsFrame"),
+        "Apply keeps VideoOptionsFrame open"
+    );
+    step(&mut s, "WrathPlusVideoFeature2:Click()");
+    assert!(
+        s.eval::<bool>("return VideoOptionsFrameApply:IsEnabled() == 1")
+            .unwrap(),
+        "Feature edit after Apply re-enables VideoOptionsFrameApply"
+    );
+    step(&mut s, "VideoOptionsFrameCancel:Click()");
+    let actions = s.drain_experience_actions();
+    assert!(actions.contains(&ExperienceAction::SetFeature("bloom".into(), false)));
+    assert!(actions.contains(&ExperienceAction::Revert));
+    let (is_plus, _, _): (bool, String, i64) = s.eval("return WrathPlusGetExperience()").unwrap();
+    let (_, _, bloom_cfg, _, _): (String, String, bool, bool, bool) = s
+        .eval("return WrathPlusGetExperienceFeatureInfo('bloom')")
+        .unwrap();
+    assert!(is_plus && bloom_cfg, "Cancel restores post-Apply baseline");
 }
