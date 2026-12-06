@@ -54,10 +54,11 @@ pub(super) fn ground_point_in_range(call: Option<RangeCall>, self_pos: Vec3, poi
 
 /// Range check for a GameObject targeting hover (`0x803a50`).
 ///
-/// Uses expanded oriented-box containment (`GameObject::IsAtInteractDistance` / `IsInRange`) when
-/// the object has a `GeoBox` and falls back to origin distance otherwise. Spells with
-/// `rangeIndex = 0` (`row == None`, e.g. key-item quest spell 28700) use the GameObject's interact
-/// range rather than `range_limits`'s `(0.0, 0.0)`.
+/// When the object has a `GeoBox`, matches AzerothCore `Spell::CheckRange` →
+/// `GameObject::IsAtInteractDistance` (maximum expanded oriented-box reach, with no minimum-range
+/// `GeoBox` exclusion); when no `GeoBox` is present, falls back to the native origin-distance
+/// interval. Spells with `rangeIndex = 0` (`row == None`, e.g. key-item quest spell 28700) use the
+/// GameObject's interact range rather than `range_limits`'s `(0.0, 0.0)`.
 pub(super) fn gameobject_in_range(
     call: Option<RangeCall>,
     self_pos: Vec3,

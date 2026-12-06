@@ -58,17 +58,6 @@ fn in_expanded_box(local_from: Vec3, bmin: Vec3, bmax: Vec3, radius: f32) -> boo
         && local_from.z <= bmax.z + radius
 }
 
-fn strictly_inside_expanded_box(local_from: Vec3, bmin: Vec3, bmax: Vec3, radius: f32) -> bool {
-    radius.is_finite()
-        && radius > 0.0
-        && local_from.x > bmin.x - radius
-        && local_from.x < bmax.x + radius
-        && local_from.y > bmin.y - radius
-        && local_from.y < bmax.y + radius
-        && local_from.z > bmin.z - radius
-        && local_from.z < bmax.z + radius
-}
-
 /// Whether `from` is within `max_radius_sq` of the GameObject: expanded oriented-box containment
 /// (`[bmin - r, bmax + r]`) when `GeoBox` bounds exist, falling back to origin distance otherwise.
 pub(crate) fn go_in_interact_reach(
@@ -85,9 +74,12 @@ pub(crate) fn go_in_interact_reach(
     }
 }
 
-/// Whether `from` satisfies `(min, max)` spell range bounds against the GameObject's scaled,
-/// oriented `GeoBox` (expanded-box containment for `max`, excluding strictly inside `min`), or
+/// Whether `from` satisfies spell reach against the GameObject's scaled, oriented `GeoBox`, or
 /// `None` when the GameObject has no `GeoBox` so the caller uses its origin-distance evaluator.
+///
+/// Matches AzerothCore `Spell::CheckRange` → `GameObject::IsAtInteractDistance`: GameObject targets
+/// test maximum expanded-box reach (`max`) with no minimum-range exclusion around the `GeoBox`,
+/// while still rejecting NaN inputs.
 pub(crate) fn go_in_range_bounds(
     go_tf: &Transform,
     store: Option<&ObjectStore>,
@@ -99,9 +91,7 @@ pub(crate) fn go_in_range_bounds(
     if !min.is_finite() || !max.is_finite() || !local_from.is_finite() {
         return Some(false);
     }
-    let within_max = in_expanded_box(local_from, bmin, bmax, max);
-    let outside_min = min <= 0.0 || !strictly_inside_expanded_box(local_from, bmin, bmax, min);
-    Some(within_max && outside_min)
+    Some(in_expanded_box(local_from, bmin, bmax, max))
 }
 
 /// Nearest point in Bevy world space on a GameObject's scaled, oriented `GeoBox` to `from`, or the

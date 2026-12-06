@@ -255,14 +255,16 @@ fn rotated_geobox_handles_corners_and_steering_in_local_frame() {
         range_sq
     ));
 
-    // Banded spell range `(min, max)` and NaN rejection on `go_in_range_bounds`.
+    // Server GO spell reach (`Spell::CheckRange` -> `GameObject::IsAtInteractDistance`) checks
+    // maximum expanded-box reach only (no minimum-range exclusion around the GeoBox), while
+    // rejecting NaN bounds.
     assert_eq!(
         go_in_range_bounds(
             &tf90,
             Some(&store),
             Some(&bounds),
             rotated_corner,
-            (3.0, 5.0)
+            (4.5, 10.0)
         ),
         Some(true)
     );
@@ -272,7 +274,7 @@ fn rotated_geobox_handles_corners_and_steering_in_local_frame() {
             Some(&store),
             Some(&bounds),
             rotated_corner,
-            (4.5, 10.0)
+            (4.5, 3.5)
         ),
         Some(false)
     );
@@ -283,6 +285,16 @@ fn rotated_geobox_handles_corners_and_steering_in_local_frame() {
             Some(&bounds),
             rotated_corner,
             (0.0, f32::NAN)
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        go_in_range_bounds(
+            &tf90,
+            Some(&store),
+            Some(&bounds),
+            rotated_corner,
+            (f32::NAN, 10.0)
         ),
         Some(false)
     );
