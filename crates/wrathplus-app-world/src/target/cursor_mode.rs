@@ -684,11 +684,12 @@ pub(super) fn classify(
             go_inputs.lock_types.as_deref(),
         );
         let kind = go_cursor_kind(store.0.gameobject_type_id(), lock_cursor);
-        let dist_sq = super::go_reach::go_dist_sq(
+        let in_reach = super::go_reach::go_in_interact_reach(
             go_tf,
             Some(store),
             go_inputs.bounds.as_deref(),
             self_tf.translation,
+            go_interact_range_sq(store.0.gameobject_type_id()),
         );
         // `usable 0x5f3130`'s lock arm (`0x5f32a6`) then range arm (`0x5f330c`); its player-state
         // arm is not applied. The lock arm needs `GO_FLAG_LOCKED`, so an herb the player cannot
@@ -711,8 +712,7 @@ pub(super) fn classify(
                 )
                 .blocks_usable(facts.flag_locked)
             });
-        let unable = kind != CursorKind::PickLock
-            && (lock_unmet || dist_sq > go_interact_range_sq(store.0.gameobject_type_id()));
+        let unable = kind != CursorKind::PickLock && (lock_unmet || !in_reach);
         Some((kind, unable))
     };
     // The reference picks once over all objects; WrathPlus picks units and GameObjects apart and

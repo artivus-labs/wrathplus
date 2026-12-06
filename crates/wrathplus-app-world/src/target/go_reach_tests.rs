@@ -4,13 +4,13 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use wrathplus_assets::coords::wow_to_bevy;
 use wrathplus_formats::{
-    LockCatalog, LockSlot, OpenLock, SpellCatalog, SpellDisplay, GO_STATE_READY, LOCK_KEY_ITEM,
-    MAX_LOCK_SLOTS, SPELL_EFFECT_OPEN_LOCK_ITEM,
+    LockCatalog, LockSlot, OpenLock, SpellCatalog, SpellDisplay, SpellRange, SpellRangeCatalog,
+    GO_STATE_READY, LOCK_KEY_ITEM, MAX_LOCK_SLOTS, SPELL_EFFECT_OPEN_LOCK_ITEM,
 };
 use wrathplus_protocol::types::Field;
 use wrathplus_protocol::ObjectFields;
 
-use super::{go_dist_sq, go_nearest_point};
+use super::{go_in_interact_reach, go_in_range_bounds, go_nearest_point};
 use crate::app_core::session::{ObjectStore, SelfGuid, SelfPlayer};
 use crate::app_core::state::{GoOpener, GoOpenerCasts, Spells};
 use crate::go_templates::{GameObjectBounds, GameObjectTemplates, Locks};
@@ -72,75 +72,225 @@ fn crystal_templates() -> GameObjectTemplates {
 }
 
 /// Player swimming at Silverline Lake surface (`z = 41.34`, 8.1 yd above the crystal's underwater
-/// origin) at `extra_x` yards east of the crystal's center (`+X` in WoW space).
-fn swimmer_pos_wow(extra_x: f32) -> Vec3 {
+/// origin) at `(extra_x, extra_y)` yards from the crystal's origin in WoW space.
+fn swimmer_pos_wow(extra_x: f32, extra_y: f32) -> Vec3 {
     wow_to_bevy([
         CRYSTAL_ORIGIN_WOW[0] + extra_x,
-        CRYSTAL_ORIGIN_WOW[1],
+        CRYSTAL_ORIGIN_WOW[1] + extra_y,
         41.34,
     ])
 }
 
 #[test]
-fn large_scaled_geobox_brings_crystal_wall_into_interact_reach() {
+fn large_scaled_geobox_wall_and_corner_match_expanded_box_containment() {
     let tf = Transform::from_translation(wow_to_bevy(CRYSTAL_ORIGIN_WOW));
     let store = crystal_store();
     let bounds = crystal_bounds();
-    // Scaled +X wall sits at 2.558609 * 3.74 = 9.569 yd; swimming at +10.0 yd, z = 41.34 is
-    // ~12.87 yd center-to-center (impossible under flat 5 yd) yet ~0.43 yd from the scaled wall.
-    let at_wall = swimmer_pos_wow(10.0);
-    let center_d2 = at_wall.distance_squared(tf.translation);
-    assert!(
-        center_d2 > go_interact_range_sq(10),
-        "center-to-center ({center_d2:.1}) exceeds 5 yd"
-    );
-    let surface_d2 = go_dist_sq(&tf, Some(&store), Some(&bounds), at_wall);
-    assert!(
-        surface_d2 < 0.25 && surface_d2 <= go_interact_range_sq(10),
-        "surface distance² ({surface_d2:.3}) is well within 5 yd"
-    );
+    let range_sq = go_interact_range_sq(10); // SERVICE_RANGE_SQ (~5.5556² yd)
+    let reach = range_sq.sqrt();
 
-    // 20 yd from center is ~10.43 yd outside the scaled wall — still out of 5 yd reach.
-    let far = swimmer_pos_wow(20.0);
-    assert!(go_dist_sq(&tf, Some(&store), Some(&bounds), far) > go_interact_range_sq(10));
+    // Scaled +X wall sits at 2.558609 * 3.74 = 9.569 yd; scaled +Y wall at 2.570418 * 3.74 = 9.613 yd.
+    let wall_x = CRYSTAL_GEO_MAX[0] * CRYSTAL_SCALE;
+    let wall_y = CRYSTAL_GEO_MAX[1] * CRYSTAL_SCALE;
 
-    // Without a GeoBox entry, falls back cleanly to the object's origin.
+    // Swimming right against the wall is ~12.87 yd center-to-center yet within reach of the box.
+    let at_wall = swimmer_pos_wow(10.0, 0.0);
+    assert!(at_wall.distance_squared(tf.translation) > range_sq);
+    assert!(go_in_interact_reach(
+        &tf,
+        Some(&store),
+        Some(&bounds),
+        at_wall,
+        range_sq
+    ));
+
+    // Corner counterexample: 4 yd outside BOTH horizontal box faces for a 5 yd interaction range.
+    // Euclidean distance² to the nearest corner point is 4² + 4² = 32 > 25, while AzerothCore's
+    // expanded-box containment (`IsAtInteractDistance`) accepts it because both axes are <= 5 yd.
+    let corner_4_4 = swimmer_pos_wow(wall_x + 4.0, wall_y + 4.0);
+    let nearest = go_nearest_point(&tf, Some(&store), Some(&bounds), corner_4_4);
+    let euclidean_d2 = corner_4_4.distance_squared(nearest);
+    assert!(
+        (euclidean_d2 - 32.0).abs() < 1e-2,
+        "nearest-point distance² should be 4²+4²=32, got {euclidean_d2}"
+    );
+    assert!(
+        go_in_interact_reach(&tf, Some(&store), Some(&bounds), corner_4_4, 25.0),
+        "expanded-box containment must accept (4, 4) corner outside a 5 yd interact box"
+    );
+    assert!(go_in_interact_reach(
+        &tf,
+        Some(&store),
+        Some(&bounds),
+        corner_4_4,
+        range_sq
+    ));
+
+    // 0.1 yd past reach outside any face (X, Y, or top Z) is rejected.
+    let past_x = swimmer_pos_wow(wall_x + reach + 0.1, 0.0);
+    let past_y = swimmer_pos_wow(0.0, wall_y + reach + 0.1);
+    let past_z = wow_to_bevy([
+        CRYSTAL_ORIGIN_WOW[0],
+        CRYSTAL_ORIGIN_WOW[1],
+        CRYSTAL_ORIGIN_WOW[2] + CRYSTAL_GEO_MAX[2] * CRYSTAL_SCALE + reach + 0.1,
+    ]);
+    assert!(!go_in_interact_reach(
+        &tf,
+        Some(&store),
+        Some(&bounds),
+        past_x,
+        range_sq
+    ));
+    assert!(!go_in_interact_reach(
+        &tf,
+        Some(&store),
+        Some(&bounds),
+        past_y,
+        range_sq
+    ));
+    assert!(!go_in_interact_reach(
+        &tf,
+        Some(&store),
+        Some(&bounds),
+        past_z,
+        range_sq
+    ));
+
+    // Without a GeoBox entry, falls back to Euclidean origin distance (4² + 4² = 32 > 25 rejected,
+    // 3² + 4² = 25 <= 25 accepted).
     assert_eq!(
         go_nearest_point(&tf, Some(&store), None, at_wall),
         tf.translation
     );
-    assert_eq!(go_dist_sq(&tf, Some(&store), None, at_wall), center_d2);
+    let origin_4_4 = tf.translation + Vec3::new(4.0, 0.0, 4.0);
+    let origin_3_4 = tf.translation + Vec3::new(3.0, 0.0, 4.0);
+    assert!(!go_in_interact_reach(
+        &tf,
+        Some(&store),
+        None,
+        origin_4_4,
+        25.0
+    ));
+    assert!(go_in_interact_reach(
+        &tf,
+        Some(&store),
+        None,
+        origin_3_4,
+        25.0
+    ));
 }
 
 #[test]
-fn rotated_geobox_clamps_in_the_objects_local_frame() {
+fn rotated_geobox_handles_corners_and_steering_in_local_frame() {
     // Asymmetric box: WoW +X extends 10 yd, +Y extends 1 yd.
     let bounds = GameObjectBounds::from_boxes([(9001, ([-1.0, -1.0, 0.0], [10.0, 1.0, 2.0]))]);
     let store = ObjectStore(ObjectFields::from_pairs(&[
         (Field::ObjectScaleX.index(), 1.0f32.to_bits()),
         (Field::GameobjectDisplayId.index(), 9001),
     ]));
-    // Rotate +90° around Bevy +Y (= WoW +Z): WoW +X maps onto WoW +Y (Bevy -X).
-    let tf = Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
-    // Point at WoW (0, +10.5, 1.0) is 0.5 yd past the rotated +X tip.
-    let past_tip = wow_to_bevy([0.0, 10.5, 1.0]);
-    let d2_tip = go_dist_sq(&tf, Some(&store), Some(&bounds), past_tip);
+    let range_sq = 25.0; // 5 yd
+
+    // Rotate +90° around Bevy +Y (= WoW +Z): local WoW +X maps to world WoW +Y, local +Y to -X.
+    let tf90 = Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+    // Local (+14.0, +5.0, 1.0) is 4 yd past both local +X (10) and local +Y (1) faces:
+    // world WoW = (-5.0, +14.0, 1.0).
+    let rotated_corner = wow_to_bevy([-5.0, 14.0, 1.0]);
+    let nearest = go_nearest_point(&tf90, Some(&store), Some(&bounds), rotated_corner);
     assert!(
-        (d2_tip - 0.25).abs() < 1e-3,
-        "expected 0.5² yd from rotated tip, got {d2_tip}"
+        (rotated_corner.distance_squared(nearest) - 32.0).abs() < 1e-2,
+        "steering still clamps to rotated surface corner (distance² = 32)"
     );
-    // Point at WoW (+10.5, 0, 1.0) is now 9.5 yd outside the narrow 1 yd side.
-    let past_side = wow_to_bevy([10.5, 0.0, 1.0]);
-    let d2_side = go_dist_sq(&tf, Some(&store), Some(&bounds), past_side);
     assert!(
-        (d2_side - 90.25).abs() < 1e-2,
-        "expected 9.5² yd from rotated side, got {d2_side}"
+        go_in_interact_reach(&tf90, Some(&store), Some(&bounds), rotated_corner, range_sq),
+        "expanded rotated box accepts (4, 4) past both local faces"
+    );
+    assert_eq!(
+        go_in_range_bounds(
+            &tf90,
+            Some(&store),
+            Some(&bounds),
+            rotated_corner,
+            (0.0, 5.0)
+        ),
+        Some(true)
+    );
+
+    // Local (+15.1, +5.0, 1.0) -> world WoW (-5.0, +15.1, 1.0): 5.1 yd past local +X tip -> refused.
+    let past_rotated_tip = wow_to_bevy([-5.0, 15.1, 1.0]);
+    assert!(!go_in_interact_reach(
+        &tf90,
+        Some(&store),
+        Some(&bounds),
+        past_rotated_tip,
+        range_sq
+    ));
+    // World WoW (+10.5, 0, 1.0) is local (0, -10.5, 1.0): 9.5 yd outside the narrow -Y face -> refused.
+    let past_narrow_side = wow_to_bevy([10.5, 0.0, 1.0]);
+    assert!(!go_in_interact_reach(
+        &tf90,
+        Some(&store),
+        Some(&bounds),
+        past_narrow_side,
+        range_sq
+    ));
+
+    // Also check a non-axis-aligned 45° yaw rotation: local (+14, +5, 1) -> world rotated +45°.
+    let angle = std::f32::consts::FRAC_PI_4;
+    let tf45 = Transform::from_rotation(Quat::from_rotation_y(angle));
+    let (s, c) = angle.sin_cos();
+    let corner45_in = wow_to_bevy([14.0 * c - 5.0 * s, 14.0 * s + 5.0 * c, 1.0]);
+    let corner45_out = wow_to_bevy([15.1 * c - 5.0 * s, 15.1 * s + 5.0 * c, 1.0]);
+    assert!(go_in_interact_reach(
+        &tf45,
+        Some(&store),
+        Some(&bounds),
+        corner45_in,
+        range_sq
+    ));
+    assert!(!go_in_interact_reach(
+        &tf45,
+        Some(&store),
+        Some(&bounds),
+        corner45_out,
+        range_sq
+    ));
+
+    // Banded spell range `(min, max)` and NaN rejection on `go_in_range_bounds`.
+    assert_eq!(
+        go_in_range_bounds(
+            &tf90,
+            Some(&store),
+            Some(&bounds),
+            rotated_corner,
+            (3.0, 5.0)
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        go_in_range_bounds(
+            &tf90,
+            Some(&store),
+            Some(&bounds),
+            rotated_corner,
+            (4.5, 10.0)
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        go_in_range_bounds(
+            &tf90,
+            Some(&store),
+            Some(&bounds),
+            rotated_corner,
+            (0.0, f32::NAN)
+        ),
+        Some(false)
     );
 }
 
 #[test]
-fn gear_cursor_and_right_click_succeed_at_irradiated_crystal_wall() {
-    let run = |extra_x: f32| -> (WorldCursor, Vec<GoOpener>, Vec<String>) {
+fn gear_cursor_and_right_click_succeed_at_irradiated_crystal_wall_and_corner() {
+    let run = |extra_x: f32, extra_y: f32| -> (WorldCursor, Vec<GoOpener>, Vec<String>) {
         let (tx, _rx) = crossbeam_channel::unbounded::<ClientCommand>();
         let mut world = World::new();
         world.insert_resource(NetCommands(tx));
@@ -235,7 +385,7 @@ fn gear_cursor_and_right_click_succeed_at_irradiated_crystal_wall() {
         world.spawn((
             SelfPlayer,
             Guid(ME_GUID),
-            Transform::from_translation(swimmer_pos_wow(extra_x)),
+            Transform::from_translation(swimmer_pos_wow(extra_x, extra_y)),
             self_store,
         ));
         let crystal = world
@@ -280,29 +430,36 @@ fn gear_cursor_and_right_click_succeed_at_irradiated_crystal_wall() {
         (cursor, openers, errors)
     };
 
-    // Swimming right against the crystal wall: gear is lit and right-click uses Neutralizing Agent.
-    let (near_cursor, near_openers, near_errors) = run(10.0);
-    assert_eq!(
-        near_cursor,
-        WorldCursor {
-            kind: CursorKind::Interact,
-            unable: false,
-        }
-    );
-    assert!(
-        near_errors.is_empty(),
-        "no ERR_USE_TOO_FAR when touching crystal wall: {near_errors:?}"
-    );
-    assert!(
-        matches!(
-            near_openers.as_slice(),
-            [GoOpener::Key(it)] if it.entry == AGENT_ENTRY && it.on_object == Some(CRYSTAL_GUID)
-        ),
-        "expected GoOpener::Key for Neutralizing Agent, got {near_openers:?}"
-    );
+    let wall_x = CRYSTAL_GEO_MAX[0] * CRYSTAL_SCALE;
+    let wall_y = CRYSTAL_GEO_MAX[1] * CRYSTAL_SCALE;
+
+    // Swimming right against the crystal wall and at the (4, 4) expanded-box corner: gear is lit
+    // and right-click uses Neutralizing Agent with no ERR_USE_TOO_FAR.
+    for (label, dx, dy) in [
+        ("wall", 10.0, 0.0),
+        ("expanded corner (4, 4)", wall_x + 4.0, wall_y + 4.0),
+    ] {
+        let (cursor, openers, errors) = run(dx, dy);
+        assert_eq!(
+            cursor,
+            WorldCursor {
+                kind: CursorKind::Interact,
+                unable: false,
+            },
+            "{label}"
+        );
+        assert!(errors.is_empty(), "{label}: unexpected errors {errors:?}");
+        assert!(
+            matches!(
+                openers.as_slice(),
+                [GoOpener::Key(it)] if it.entry == AGENT_ENTRY && it.on_object == Some(CRYSTAL_GUID)
+            ),
+            "{label}: expected GoOpener::Key for Neutralizing Agent, got {openers:?}"
+        );
+    }
 
     // 20 yd away from center (> 10 yd from wall): gear stays grey and right-click reports too far.
-    let (far_cursor, far_openers, far_errors) = run(20.0);
+    let (far_cursor, far_openers, far_errors) = run(20.0, 0.0);
     assert_eq!(
         far_cursor,
         WorldCursor {
@@ -315,8 +472,13 @@ fn gear_cursor_and_right_click_succeed_at_irradiated_crystal_wall() {
 }
 
 #[test]
-fn hand_cursor_lights_for_key_item_spell_with_range_index_zero_on_large_crystal() {
-    let run = |extra_x: f32, cast_item: u32, effect_59: bool| -> WorldCursor {
+fn hand_cursor_lights_for_key_item_spell_on_large_crystal_wall_and_corner() {
+    let run = |extra_x: f32,
+               extra_y: f32,
+               cast_item: u32,
+               range_index: u32,
+               effect_59: bool|
+     -> WorldCursor {
         let mut world = World::new();
         world.init_resource::<WorldCursor>();
         world.init_resource::<SpellTargeting>();
@@ -332,14 +494,14 @@ fn hand_cursor_lights_for_key_item_spell_with_range_index_zero_on_large_crystal(
 
         let spell = if effect_59 {
             SpellDisplay {
-                range_index: 0,
+                range_index,
                 effects: [SPELL_EFFECT_OPEN_LOCK_ITEM, 0, 0],
                 ..SpellDisplay::default()
             }
         } else {
-            // Exact Spell #28700 shape: rangeIndex = 0, Effect1 = SPELL_EFFECT_OPEN_LOCK, misc = 0.
+            // Exact Spell #28700 shape when range_index = 0: Effect1 = SPELL_EFFECT_OPEN_LOCK, misc = 0.
             SpellDisplay {
-                range_index: 0,
+                range_index,
                 effects: [33, 61, 0],
                 open_lock: Some(OpenLock {
                     effect: 0,
@@ -350,11 +512,19 @@ fn hand_cursor_lights_for_key_item_spell_with_range_index_zero_on_large_crystal(
         };
         let mut spells = Spells::empty_for_tests();
         spells.catalog = SpellCatalog::from_displays(HashMap::from([(AGENT_SPELL_ID, spell)]));
+        spells.ranges = SpellRangeCatalog::from_rows(HashMap::from([(
+            2,
+            SpellRange {
+                min: 0.0,
+                max: 5.0,
+                flags: 1,
+            },
+        )]));
         world.insert_resource(spells);
 
         world.spawn((
             SelfPlayer,
-            Transform::from_translation(swimmer_pos_wow(extra_x)),
+            Transform::from_translation(swimmer_pos_wow(extra_x, extra_y)),
             ObjectStore(ObjectFields::from_pairs(&[(
                 Field::UnitCombatreach.index(),
                 1.5f32.to_bits(),
@@ -388,17 +558,43 @@ fn hand_cursor_lights_for_key_item_spell_with_range_index_zero_on_large_crystal(
         *world.resource::<WorldCursor>()
     };
 
-    // Matching key item (Neutralizing Agent #22955) at crystal wall: hand cursor lights up!
+    let wall_x = CRYSTAL_GEO_MAX[0] * CRYSTAL_SCALE;
+    let wall_y = CRYSTAL_GEO_MAX[1] * CRYSTAL_SCALE;
+
+    // Matching key item (Neutralizing Agent #22955) with rangeIndex = 0 lights at wall and (4, 4) corner.
     assert_eq!(
-        run(10.0, AGENT_ENTRY, false),
+        run(10.0, 0.0, AGENT_ENTRY, 0, false),
         WorldCursor {
             kind: CursorKind::Cast,
             unable: false,
         }
     );
+    assert_eq!(
+        run(wall_x + 4.0, wall_y + 4.0, AGENT_ENTRY, 0, false),
+        WorldCursor {
+            kind: CursorKind::Cast,
+            unable: false,
+        }
+    );
+    // Matching key item with explicit 5 yd SpellRange row (2) also accepts the (4, 4) corner and
+    // rejects 5.1 yd past a face.
+    assert_eq!(
+        run(wall_x + 4.0, wall_y + 4.0, AGENT_ENTRY, 2, false),
+        WorldCursor {
+            kind: CursorKind::Cast,
+            unable: false,
+        }
+    );
+    assert_eq!(
+        run(wall_x + 5.1, 0.0, AGENT_ENTRY, 2, false),
+        WorldCursor {
+            kind: CursorKind::Cast,
+            unable: true,
+        }
+    );
     // SPELL_EFFECT_OPEN_LOCK_ITEM (59) key spell also lights up for matching key item.
     assert_eq!(
-        run(10.0, AGENT_ENTRY, true),
+        run(10.0, 0.0, AGENT_ENTRY, 0, true),
         WorldCursor {
             kind: CursorKind::Cast,
             unable: false,
@@ -406,7 +602,7 @@ fn hand_cursor_lights_for_key_item_spell_with_range_index_zero_on_large_crystal(
     );
     // Out of interact range (> 5 yd from crystal surface): hand cursor greys out.
     assert_eq!(
-        run(20.0, AGENT_ENTRY, false),
+        run(20.0, 0.0, AGENT_ENTRY, 0, false),
         WorldCursor {
             kind: CursorKind::Cast,
             unable: true,
@@ -414,7 +610,7 @@ fn hand_cursor_lights_for_key_item_spell_with_range_index_zero_on_large_crystal(
     );
     // Wrong key item at crystal wall: hand cursor stays grey.
     assert_eq!(
-        run(10.0, 99_999, false),
+        run(10.0, 0.0, 99_999, 0, false),
         WorldCursor {
             kind: CursorKind::Cast,
             unable: true,

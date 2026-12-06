@@ -52,9 +52,12 @@ pub(super) fn ground_point_in_range(call: Option<RangeCall>, self_pos: Vec3, poi
     super::super::cast_range::in_interval(bounds, dist_sq)
 }
 
-/// Range check for a GameObject targeting hover (`0x803a50`), measured to the nearest point on the
-/// object's scaled, oriented `GeoBox`. Spells with `rangeIndex = 0` (`row == None`, e.g. key-item
-/// quest spell 28700) fall back to the GameObject's interact range rather than `(0.0, 0.0)`.
+/// Range check for a GameObject targeting hover (`0x803a50`).
+///
+/// Uses expanded oriented-box containment (`GameObject::IsAtInteractDistance` / `IsInRange`) when
+/// the object has a `GeoBox` and falls back to origin distance otherwise. Spells with
+/// `rangeIndex = 0` (`row == None`, e.g. key-item quest spell 28700) use the GameObject's interact
+/// range rather than `range_limits`'s `(0.0, 0.0)`.
 pub(super) fn gameobject_in_range(
     call: Option<RangeCall>,
     self_pos: Vec3,
@@ -62,12 +65,32 @@ pub(super) fn gameobject_in_range(
     store: Option<&crate::app_core::session::ObjectStore>,
     bounds: Option<&crate::go_templates::GameObjectBounds>,
 ) -> bool {
-    let nearest = crate::target::go_reach::go_nearest_point(go_tf, store, bounds, self_pos);
-    if call.is_some_and(|r| r.row.is_none() && !r.spell.on_next_swing()) {
+    let Some(call) = call else {
+        return true;
+    };
+    if call.row.is_none() && !call.spell.on_next_swing() {
         let go_type = store.map_or(-1, |s| s.0.gameobject_type_id());
-        self_pos.distance_squared(nearest)
-            <= crate::target::cursor_mode::go_interact_range_sq(go_type)
-    } else {
-        ground_point_in_range(call, self_pos, nearest)
+        return crate::target::go_reach::go_in_interact_reach(
+            go_tf,
+            store,
+            bounds,
+            self_pos,
+            crate::target::cursor_mode::go_interact_range_sq(go_type),
+        );
     }
+    let inputs = super::super::cast_target::RangeInputs {
+        caster: call.caster,
+        attack_target: call.attack_target,
+        friendly: call.friendly,
+        ranged_mod: call.ranged_mod,
+        ..Default::default()
+    };
+    let limits = super::super::cast_range::limits(call.spell, call.row, &inputs, call.mods);
+    crate::target::go_reach::go_in_range_bounds(go_tf, store, bounds, self_pos, limits)
+        .unwrap_or_else(|| {
+            super::super::cast_range::in_interval(
+                limits,
+                self_pos.distance_squared(go_tf.translation),
+            )
+        })
 }
