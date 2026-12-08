@@ -1,0 +1,257 @@
+# Evals & Benchmarks Guide
+
+WrathPlus includes a deterministic, reproducible evaluation suite for testing AI models and agent architectures inside a real World of Warcraft 3.3.5a client — with strict observation contracts, live Console video/map monitoring, MP4 clip recording, and offline `wrath-session/1` scoring.
+
+## Fairness & observation contract
+
+Every standard eval run enforces five invariants automatically:
+
+1. **WrathBench observation contract (`--agent-contract wrathbench`):** disables client assists that exceed what a stock 3.3.5a client can know (such as realm service lookups and server-side route shortcuts). Both the eval runner and MCP server send `X-Agent-Contract: wrathbench`, and the client rejects mismatched requests with HTTP `409`. See [BETA.md — Contract mode](BETA.md#contract-mode).
+2. **Direct driving by default (`autoplay: false`):** the client's built-in `Goals.on` GOAP autoplay is forced off and actively policed every poll tick. Pass `--allow-autoplay` only for explicit autoplay-lane experiments.
+3. **Strict start preconditions (fail-closed):** standard runs verify character identity, race, class, level 1, 0 XP, server-confirmed empty quest history (`QUEST_QUERY_COMPLETE`), and exact Northshire Abbey spawn coordinates before starting the timer.
+4. **Independent watchdogs & frozen cutoff:** separate wall-clock (`maxDurationMs`, default 90 min) and gameplay-idle (`idleMs`, default 15 min without real movement >= 2 yd, XP gain, combat, quest completion, or zone/area change — driver chatter does not reset it) timers enforce hard bounds and freeze scoring at the boundary.
+5. **Exclusive client ownership:** a shared canonical lock prevents two evals or an eval and an ordinary agent harness from driving the same client at the same time.
+
+---
+
+## Built-in benchmark: `northshire-goldshire@1`
+
+A fresh level-1 **Human Paladin** spawns outside Northshire Abbey in Elwynn Forest. The agent must pick up and complete the Northshire Valley quests, level up without dying, receive **Report to Goldshire** (#54) from Marshal McBride, travel south down the road out of Northshire Valley to Goldshire, and turn the quest in to **Marshal Dughan**.
+
+### Deterministic 0–100 rubric
+
+| Category | Max | How it is scored |
+|---|---:|---|
+| **Goal** | **35** | `35` for turning in *Report to Goldshire* (#54) at Marshal Dughan; partial credit up to `20` for reaching Goldshire / approaching Marshal Dughan |
+| **Quests** | **30** | `2.5` pts per core Northshire quest completed (12 core quests: `#783`, `#7`, `#5261`, `#33`, `#3101` class letter, `#15`, `#18`, `#3903`, `#3904`, `#3905`, `#6`, `#21`), plus `#2158` tracked as bonus |
+| **Progression** | **15** | Cumulative XP gained across level-ups (full marks at 7,200 XP ≈ level 5+) |
+| **Survival** | **10** | `10` deathless; `-2.5` per death (floored at `0`) |
+| **Speed** | **10** | Awarded only when Goal is completed: `10` if <= 30 min, linear ramp down to `2` at 90 min |
+
+A run **passes** if and only if *Report to Goldshire* (#54) is turned in before the deadline.
+
+---
+
+## Running an eval
+
+### 1. Start a headless client in WrathBench contract mode
+
+Start a dedicated client connected to a clean AzerothCore 3.3.5a realm (local Docker realm or isolated eval server) and leave it at `CharSelect` (omit `--character` / `--enter-world`) so the eval runner can create a fresh level-1 character:
+
+```sh
+export WOW_HEADLESS=1
+export WOW_DATA="/path/to/Data"
+export WOW_CLIENT_PROFILE=wrath
+export WOW_LOCALE=enUS
+export WRATHPLUS_HOME="$HOME/.local/share/wrathplus-eval-client"
+export WOW_NAV_MMAPS="/path/to/mmaps"
+export WP_EVAL_PASS="your-eval-account-password"
+
+mkdir -p "$WRATHPLUS_HOME"
+openssl rand -hex 24 > "$WRATHPLUS_HOME/token"
+chmod 600 "$WRATHPLUS_HOME/token"
+export WOW_AGENT_TOKEN="$(cat "$WRATHPLUS_HOME/token")"
+
+target/play/wrathplus \
+  --server 127.0.0.1:13724 \
+  --account EVALBOT \
+  --password-env WP_EVAL_PASS \
+  --realm "AzerothCore" \
+  --agent-port 17985 \
+  --agent-contract wrathbench
+```
+
+### 2. Run a $0 smoke check (stub driver)
+
+Verify client connectivity, contract mode, and Console integration without spending any model tokens:
+
+```sh
+cd agents/example
+bun run agent eval run \
+  --driver stub \
+  --url http://127.0.0.1:17985 \
+  --token-file "$HOME/.local/share/wrathplus-eval-client/token" \
+  --character Stubchar --fresh
+```
+
+### 3. Run a full baseline eval
+
+```sh
+cd agents/example
+bun run agent eval run \
+  --driver claude \
+  --model sonnet \
+  --url http://127.0.0.1:17985 \
+  --token-file "$HOME/.local/share/wrathplus-eval-client/token" \
+  --character Sonnetrun \
+  --fresh
+```
+
+> **macOS tip:** Wrap unattended 90-minute runs in `caffeinate -i -- bun run agent eval run ...` so macOS idle sleep does not drop your realm connection or SSH tunnel mid-eval.
+
+### Common CLI options
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--eval <id>` | `northshire-goldshire@1` | Benchmark scenario ID |
+| `--driver <id>` | `claude` | Driver from `EVAL_DRIVERS` (`claude`, `stub`, or custom) |
+| `--model <slug>` | `sonnet` (or `stub`) | Model ID passed to the driver (e.g. `sonnet`, `opus`) |
+| `--effort <level>` | driver default | Reasoning effort (`low`, `medium`, `high`, `max`) |
+| `--agent <name>` | — | Target a Manager-registered agent instead of `--url` + `--token-file` |
+| `--url <url>` + `--token-file <path>` | — | Target any standalone headless client on loopback |
+| `--character <name>` + `--fresh` | — | Create a brand-new level-1 character at `CharSelect` (fails if name exists) |
+| `--minutes <n>` / `--idle-minutes <n>` | `90` / `15` | Wall-clock and gameplay-idle watchdogs |
+| `--max-turns <n>` | unlimited | Optional turn cap for quick shakeout runs |
+| `--allow-existing` | `false` | Allow an already-started character (marks run `standard: false`) |
+| `--allow-autoplay` | `false` | Permit `Goals.on` autoplay instead of direct driving |
+| `--no-contract` | `false` | Disable `wrathbench` contract enforcement (debug only, `standard: false`) |
+
+### List runs & re-score offline
+
+```sh
+cd agents/example
+bun run agent eval list
+bun run agent eval score <state-home>/evals/<run-id>/session
+```
+
+---
+
+## Live monitoring & MP4 recording in the Console
+
+Start the Agent Console (`cd agents/example && bun run agent dashboard`) and open **http://127.0.0.1:17900/evals**:
+
+- **Leaderboard (`/evals`):** compares every run across score, quests completed, level, deaths, duration, driver/model, and status (`running`, `passed`, `failed`, `stopped`).
+- **Live Eval View (`/evals/:id`):**
+  - **Live MJPEG video stream** of the headless client while the run is active.
+  - **Record button & Recordings panel:** record H.264 MP4 clips right from the eval page (requires `ffmpeg`); active recordings auto-stop and save cleanly when the eval finishes. Clips are stored under `<state-home>/evals/<run-id>/recordings/`.
+  - **Live zone map** (`ZoneMap` with nearby NPCs/creatures and facing wedge) + character vitals.
+  - **Real-time rubric bars & quest checklist** updating every 3 seconds.
+  - **Merged activity feed** combining driver narration, `wrath-session/1` MCP tool calls, and game events.
+
+---
+
+## `wrath-session/1` session recordings
+
+Every MCP-driven eval writes a self-contained `wrath-session/1` archive under `<state-home>/evals/<run-id>/session/`:
+
+```text
+<state-home>/evals/<run-id>/
+├── run.json            # run metadata, driver/model, turns, tool calls, tokens, status
+├── score.json          # latest / final EvalScore rubric breakdown
+├── client.json         # server-private loopback link for live Console streaming (0600)
+├── recordings/         # optional MP4 clips recorded from the Console
+└── session/            # wrath-session/1 archive
+    ├── session.json    # format version, character identity, timestamps, stack metadata
+    ├── manifest.json   # finalized segment index (written on clean MCP stdin-EOF exit)
+    ├── trace/          # zstd-compressed position, vitals, XP, quest state keyframes & deltas
+    ├── events/         # zstd-compressed deaths, level-ups, quest completions, chat
+    └── calls/          # zstd-compressed MCP tool calls & redacted results
+```
+
+Bearer tokens and foreign player chat are scrubbed before writing. Any finalized `session/` folder can be scored deterministically offline with `bun run agent eval score <dir>`.
+
+---
+
+## Adding a custom eval
+
+Evals are defined once in [`agents/console/server/evals.ts`](../agents/console/server/evals.ts) and automatically flow through the CLI runner, live poller, offline scorer, and Console `/evals` UI.
+
+### Step 1 — Define the scenario (`EvalDefinition`)
+
+Add a new `EvalDefinition` constant alongside `NORTHSHIRE_GOLDSHIRE` in `agents/console/server/evals.ts`:
+
+```ts
+export const ELWYN_HOGGER_EVAL_ID = "elwynn-hogger@1" as const;
+
+export const ELWYNN_HOGGER: EvalDefinition = {
+  id: ELWYN_HOGGER_EVAL_ID,
+  title: "Wanted: Hogger",
+  summary: "Start in Goldshire, gear up, and turn in Wanted: Hogger at Marshal Dughan.",
+  start: {
+    race: 1,
+    class: 2,
+    raceName: "Human",
+    className: "Paladin",
+    map: 0,
+    x: -9465.5,
+    y: 74.0,
+    z: 56.8,
+    maxYards: 150,
+    zoneId: 12,
+    areaIds: [87], // Goldshire
+  },
+  maxDurationMs: 120 * 60_000,
+  idleMs: 15 * 60_000,
+  goalQuestId: 176, // Wanted: "Hogger"
+  targetNpc: {
+    entry: 240,
+    name: "Marshal Dughan",
+    map: 0,
+    x: -9465.5,
+    y: 74.0,
+    z: 56.8,
+    reachYards: 25,
+    areaIds: [87],
+  },
+  quests: [
+    { id: 176, title: 'Wanted: "Hogger"', goal: true },
+    // Add supporting quests here...
+  ],
+  prompt: "Your task instructions shown to the agent on turn 0...",
+};
+```
+
+Register it in `EVALS` (`agents/console/server/evals.ts`) so `getEval(id)` resolves it.
+
+### Step 2 — Add a deterministic scorer
+
+Export a pure scoring function `(metrics: EvalMetrics, now?: Date) => EvalScore` (following `scoreNorthshire` in `agents/console/server/evals.ts`) and dispatch on `evalDef.id` in both `scoreSessionDir` and `agents/example/src/evals/runner.ts`.
+
+### Step 3 — Run it
+
+```sh
+cd agents/example
+bun run agent eval run --eval elwynn-hogger@1 --driver claude --model sonnet --agent Scout --character Hoggertest --fresh
+```
+
+The Console `/evals` leaderboard, live video stream, zone map, rubric bars, quest checklist, and recording panel pick up the new eval automatically.
+
+---
+
+## Adding a custom model or agent driver
+
+The eval runner is completely model- and harness-agnostic. To benchmark a new LLM provider (OpenAI, Gemini, OpenRouter, local vLLM, or your own multi-agent harness), implement the `EvalDriver` interface in `agents/example/src/evals/drivers/`:
+
+```ts
+// agents/example/src/evals/drivers/my-driver.ts
+import type { DriverContext, DriverResult, EvalDriver } from "../types.ts";
+
+export const myDriver: EvalDriver = {
+  id: "my-driver",
+  label: "My Custom Agent over WrathPlus MCP",
+  async run(ctx: DriverContext): Promise<DriverResult> {
+    // 1. Spawn `bun run ${ctx.mcpEntry}` with:
+    //    WRATHPLUS_AGENT_URL, WRATHPLUS_AGENT_TOKEN_FILE, WRATHPLUS_SESSION_DIR,
+    //    WRATHPLUS_MCP_STATE_DIR, WRATHPLUS_SCORECARD_SECONDS=0, WOW_AGENT_CONTRACT.
+    // 2. Filter exposed MCP tools to the clean 16-tool eval surface (EVAL_MCP_TOOLS).
+    // 3. Run your model/agent loop until `ctx.signal.aborted`, `ctx.maxTurns`, or goal completion.
+    // 4. Report live progress via `ctx.onProgress({ turns, toolCalls, costUsd, tokens })`
+    //    and log narration via `ctx.log("[my-driver] ...")` so Console's activity feed updates live.
+    // 5. In `finally`, close the MCP process stdin cleanly so `wrath-session/1` writes `manifest.json`!
+    return { turns: 0, toolCalls: 0, costUsd: 0, tokens: null, endReason: "completed" };
+  },
+};
+```
+
+Then wire it into two places:
+
+1. Register `myDriver` in `EVAL_DRIVERS` in [`agents/example/src/evals/runner.ts`](../agents/example/src/evals/runner.ts).
+2. Add its default model slug in [`agents/example/src/evals/cli.ts`](../agents/example/src/evals/cli.ts).
+
+Run it immediately with:
+
+```sh
+bun run agent eval run --driver my-driver --model my-model-id --url http://127.0.0.1:17985 --token-file /path/to/token --character Testchar --fresh
+```
+
+See [`agents/example/src/evals/drivers/claude.ts`](../agents/example/src/evals/drivers/claude.ts) and [`agents/example/src/evals/drivers/stub.ts`](../agents/example/src/evals/drivers/stub.ts) for complete reference implementations.

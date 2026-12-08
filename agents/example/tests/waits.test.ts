@@ -225,3 +225,28 @@ test("a client that is not there yet is checked again, and its first turn-on is 
   expect(await lock.check()).toBe("reasserted");
   expect(told).toEqual([]);
 });
+
+test("RunnerLock.run stops checking and awaits Goals.on = false shutdown before resolving", async () => {
+  const calls: string[] = [];
+  let offDone = false;
+  const lua = async (code: string): Promise<LuaResult> => {
+    calls.push(code);
+    if (code.includes("Goals.on = false")) {
+      await Bun.sleep(50);
+      offDone = true;
+      return { ok: true, values: [true] };
+    }
+    return { ok: true, values: ["reasserted"] };
+  };
+  const ac = new AbortController();
+  const lock = new RunnerLock(lua, () => {});
+  const running = lock.run(ac.signal, 25);
+  await Bun.sleep(40);
+  ac.abort();
+  await running;
+  expect(offDone).toBe(true);
+  const countAtExit = calls.length;
+  expect(calls[countAtExit - 1]).toContain("Goals.on = false");
+  await Bun.sleep(80);
+  expect(calls.length).toBe(countAtExit);
+});

@@ -3,6 +3,8 @@
 
 use bevy::prelude::*;
 use wrathplus_protocol::types::{mail_action, mail_error, mail_message_type, MailListEntry};
+use wrathplus_protocol::wrath_mail::Mail;
+use wrathplus_protocol::wrath_mail_mutations::Command;
 use wrathplus_protocol::{SessionEvent, SessionEventKind};
 
 use super::{mail_refusal, send_supported, MailOpen, MailPending, MailSendAck};
@@ -110,46 +112,89 @@ fn mail_list(mails: Vec<MailListEntry>, mail: &mut MailOpen) {
     mail.mails = mails.into_iter().filter(|e| e.expire_days > 0.0).collect();
 }
 
-/// `MAIL_CHECK_MASK_COD_PAYMENT` (`byte[rec+0x148] & 8`): the money a COD taker paid; taking it
-/// empties the mail (`0x4ad6b0`).
+/// `MAIL_CHECK_MASK_COD_PAYMENT` (`[rec+0x2064] & 8`): the money a COD taker paid; taking it
+/// empties the mail (`0x56f7c5`).
 pub(super) const CHECKED_COD_PAYMENT: u32 = 8;
 
-/// Whether a take leaves the mail empty, which the client then deletes itself: `CMSG_MAIL_DELETE`,
-/// then `CLOSE_INBOX_ITEM(index)`, then `MAIL_INBOX_UPDATE`. The money leg (`0x4ad6b0`) purges a
-/// COD payment or an auction notice with no item. The item leg (`0x4ad7b0`) purges once the money
-/// is gone and the mail is an auction notice or has neither a text id (`[rec+0x114]`) nor a mail
-/// template id (`[rec+0x25c]`); this reads the text id alone, so it also purges a template mail
-/// the reference keeps.
-fn take_empties(entry: &MailListEntry, action: u32) -> bool {
-    let auction = entry.message_type == mail_message_type::AUCTION;
-    match action {
-        mail_action::MONEY_TAKEN => {
-            entry.checked & CHECKED_COD_PAYMENT != 0 || (auction && entry.item.is_none())
+/// Whether a take leaves the row to purge (`0x56f7b9`, `0x56f959`): an auction notice, a COD
+/// payment or a mail with neither body nor template, once its money and attachments are gone.
+fn purges(row: &Mail) -> bool {
+    (row.kind == mail_message_type::AUCTION
+        || row.checked & CHECKED_COD_PAYMENT != 0
+        || (row.body.is_empty() && row.template_id == 0))
+        && row.money == 0
+        && row.attachments.is_empty()
+}
+
+/// 12340's local change for a result (`0x5717b0`'s arms): `None` when the row is not in the inbox
+/// (the helper fires nothing), else the 1-based row a take emptied and purged, if any.
+fn change_inbox(
+    mail: &mut MailOpen,
+    commands: &NetCommands,
+    mail_id: u32,
+    action: u32,
+    ok: bool,
+    item: Option<(u32, u32)>,
+) -> Option<Option<u32>> {
+    let mailbox = mail.mailbox?;
+    let inbox = mail.wrath_inbox.as_mut()?;
+    let pos = inbox.mails.iter().position(|m| m.id == mail_id)?;
+    let row = &mut inbox.mails[pos];
+    // The purge delete's last word: 2 on the money leg (`0x56f85c`), 3 on the item's (`0x56fa00`).
+    let leg = match (ok, action) {
+        (true, mail_action::MONEY_TAKEN) => {
+            row.money = 0;
+            2
         }
-        mail_action::ITEM_TAKEN => entry.money == 0 && (auction || entry.item_text_id == 0),
-        _ => false,
+        // `0x56f8d0`: the attachment by its low guid, and the COD with it (`0x56f95d`).
+        (_, mail_action::ITEM_TAKEN) => {
+            let guid = item?.0;
+            let slot = row.attachments.iter().position(|a| a.guid_low == guid)?;
+            row.attachments.remove(slot);
+            row.cod = 0;
+            3
+        }
+        // `0x56dc70`: the row leaves and the total with it.
+        (true, mail_action::RETURNED | mail_action::DELETED) => {
+            inbox.mails.remove(pos);
+            inbox.total_count = inbox.total_count.saturating_sub(1);
+            return Some(None);
+        }
+        (true, mail_action::MADE_PERMANENT) => {
+            row.checked |= super::CHECKED_COPIED; // `0x56dc54`
+            return Some(None);
+        }
+        _ => return None,
+    };
+    if !purges(row) {
+        return Some(None);
     }
+    // The row stays until the delete's own result removes it.
+    let delete = Command::Delete {
+        mailbox,
+        mail_id,
+        template: leg,
+    };
+    send_supported(commands, ClientCommand::NativeMailMutation(delete));
+    Some(Some(pos as u32 + 1))
 }
 
 /// `MAIL_ERR_ITEM_HAS_EXPIRED` (AzerothCore `Mail.h`): 12340 shows its line and drops the
 /// attachment as a take does (`0x57191a` → `0x56f8d0`).
 const ITEM_HAS_EXPIRED: u32 = 21;
 
-/// `SMSG_SEND_MAIL_RESULT` (`0x5717b0`): every result is queued for the feed's line and
-/// `MAIL_SUCCESS`/`MAIL_FAILED`; a successful take updates the row and purges it when empty, and
-/// every successful take, return or delete re-lists the inbox.
+/// `SMSG_SEND_MAIL_RESULT` (`0x5717b0`): every result is queued for the feed's line, the local
+/// inbox change's events and `MAIL_SUCCESS`/`MAIL_FAILED`; nothing re-lists.
 fn send_mail_result(
     mail_id: u32,
     action: u32,
     error: u32,
     equip_error: Option<u32>,
-    _item: Option<(u32, u32)>,
+    item: Option<(u32, u32)>,
     mail: &mut MailOpen,
     commands: &NetCommands,
     equip_errors: &mut EquipErrors,
 ) {
-    // ITEM_TAKEN's `(entry, count)` tail is unused; vmangos sends no `SMSG_ITEM_PUSH_RESULT` for a
-    // mail take (`MailHandler.cpp:675`).
     if error == mail_error::EQUIP_ERROR {
         equip_errors.0.push(EquipError {
             reason: equip_error.unwrap_or(0) as u8,
@@ -160,25 +205,9 @@ fn send_mail_result(
         });
     }
     let ok = error == mail_error::OK;
-    if action != mail_action::SEND && (ok || error == ITEM_HAS_EXPIRED) {
-        // The take clears the local row first (`[rec+0x140]` money, `[rec+0x120]` item), then
-        // an emptied mail is purged: `CMSG_MAIL_DELETE`, then the feed's `CLOSE_INBOX_ITEM`.
-        if let Some(pos) = mail.mails.iter().position(|e| e.message_id == mail_id) {
-            match action {
-                mail_action::MONEY_TAKEN => mail.mails[pos].money = 0,
-                mail_action::ITEM_TAKEN => mail.mails[pos].item = None,
-                _ => {}
-            }
-            if take_empties(&mail.mails[pos], action) {
-                mail.close_inbox.push(pos as u32 + 1);
-                mail.mails.remove(pos);
-            }
-        }
-        // Re-sync the inbox: the taken money/item or removed row is gone server-side.
-        if let Some(mailbox) = mail.mailbox {
-            send_supported(commands, ClientCommand::GetMailList { mailbox });
-        }
-    }
+    let change = (ok || error == ITEM_HAS_EXPIRED)
+        .then(|| change_inbox(mail, commands, mail_id, action, ok, item))
+        .flatten();
     let sent = ok && action == mail_action::SEND;
     mail.send_acks.push(MailSendAck {
         ok,
@@ -188,6 +217,8 @@ fn send_mail_result(
         } else {
             mail_refusal(error)
         },
+        inbox_update: change.is_some(),
+        close: change.flatten(),
     });
 }
 

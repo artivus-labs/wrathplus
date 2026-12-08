@@ -6,6 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { AgentClient } from "./client.ts";
 import { type Contract, contractFromEnv } from "./contract.ts";
 import { Monitor } from "./monitor.ts";
+import { SessionSampler, SessionWriter } from "./session/index.ts";
 import { createServer } from "./tools.ts";
 
 /**
@@ -68,20 +69,61 @@ if (import.meta.main) {
           log: (line) => console.error(`wrathplus-agent-mcp: ${line}`),
         })
       : undefined;
+  // WRATHPLUS_SESSION_DIR: when set, write a `wrath-session/1` record (issue #231) to that folder.
+  const sessionDir = process.env.WRATHPLUS_SESSION_DIR?.trim();
+  const sessionIntervalMs = Number(process.env.WRATHPLUS_SESSION_INTERVAL_MS ?? 2_000);
+  const session = sessionDir
+    ? new SessionWriter({
+        dir: sessionDir,
+        token: config.token,
+        secrets: [config.token],
+        world: process.env.WRATHPLUS_SESSION_WORLD?.trim() || undefined,
+        stack: { version: "wrathplus-0.1.0" },
+      })
+    : undefined;
+  const sessionSampler = session
+    ? new SessionSampler({
+        port: client,
+        writer: session,
+        intervalMs: Number.isFinite(sessionIntervalMs) && sessionIntervalMs >= 250 ? sessionIntervalMs : 2_000,
+        freshCharacter: process.env.WRATHPLUS_SESSION_FRESH === "1",
+        log: (line) => console.error(`wrathplus-agent-mcp: ${line}`),
+      })
+    : undefined;
   // WRATHPLUS_MCP_LONG_POLL=0: no read_events wait_ms (a host that wakes its agent itself).
   // WRATHPLUS_MCP_STATE_DIR: the scratchpad's folder (default <client home>/Agent/mcp).
   const server = createServer(client, {
     longPoll: process.env.WRATHPLUS_MCP_LONG_POLL !== "0",
     judging: monitor?.ready,
     stateDir: process.env.WRATHPLUS_MCP_STATE_DIR,
+    session,
   });
   monitor?.start();
-  // The host closing stdin ends the server: the monitor's timer would otherwise keep an orphan
-  // sampling and judging beside the host's next server, two judges on one folder.
-  process.stdin.once("end", () => process.exit(0));
-  process.stdin.once("close", () => process.exit(0));
+  sessionSampler?.start();
+  // The host closing stdin ends the server: finalize the session record (compress segments and
+  // write manifest.json) before exiting, and avoid leaving an orphan monitor behind.
+  let exiting = false;
+  const shutdown = async () => {
+    if (exiting) return;
+    exiting = true;
+    // Capture one final sample if the client responds quickly so late goal turn-ins between
+    // ticks are recorded, but abort any stalled control-port fetch after 1s so `session.close()`
+    // always finishes well inside the host's shutdown deadline.
+    await sessionSampler?.stop({
+      timeoutMs: 1_000,
+      finalSample: true,
+      onTimeout: () => client.cancelAll(),
+    });
+    client.cancelAll();
+    session?.close();
+    process.exit(0);
+  };
+  process.stdin.once("end", () => { void shutdown(); });
+  process.stdin.once("close", () => { void shutdown(); });
+  process.once("SIGINT", () => { void shutdown(); });
+  process.once("SIGTERM", () => { void shutdown(); });
   await server.connect(new StdioServerTransport());
   console.error(
-    `wrathplus-agent-mcp: serving ${config.url} on stdio${config.contract ? ` in contract mode (${config.contract})` : ""}`,
+    `wrathplus-agent-mcp: serving ${config.url} on stdio${config.contract ? ` in contract mode (${config.contract})` : ""}${session ? ` (recording wrath-session/1 to ${session.dir})` : ""}`,
   );
 }

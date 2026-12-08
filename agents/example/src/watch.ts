@@ -251,6 +251,7 @@ export async function watch(options: WatchOptions): Promise<void> {
     try {
       const wait = pending.length ? Math.max(0, flushAt - Date.now()) : 25_000;
       const batch = await read(url, token, since, wait, signal);
+      if (signal.aborted) return;
       since = batch.next;
       const party = options.party?.();
       const npc = options.npcReplies ?? true;
@@ -259,9 +260,11 @@ export async function watch(options: WatchOptions): Promise<void> {
       const notes: string[] = [];
       if (options.triage) {
         for (const e of batch.events) {
+          if (signal.aborted) return;
           const request = requestOf(e, options.self?.(), party);
           if (!request) continue;
           const t = await options.triage(request);
+          if (signal.aborted) return;
           if (t.handled) {
             handled.add(e.seq);
             options.onHandled?.(t.note);
@@ -283,7 +286,10 @@ export async function watch(options: WatchOptions): Promise<void> {
           if (item) items.push(item);
           return !item;
         });
-        if (items.length) chatter = await options.smallTalk(items);
+        if (items.length) {
+          chatter = await options.smallTalk(items);
+          if (signal.aborted) return;
+        }
       }
       const lines = [...describe(news, options.self?.(), PLANNER_EVENTS, party, npc), ...chatter, ...notes, ...errors.notice(batch.events)];
       const heard = overheard(batch.events, options.self?.(), party, npc);
@@ -297,7 +303,17 @@ export async function watch(options: WatchOptions): Promise<void> {
       }
     } catch (error) {
       if (signal.aborted) return;
-      await Bun.sleep(2000);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, 2000);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
     }
   }
 }

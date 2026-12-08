@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
 import type { FrameMeta } from "../../server/mjpeg";
 import { api } from "../lib/api";
-import { LiveFeed } from "../lib/live";
+import { type FeedUrls, LiveFeed } from "../lib/live";
 import type { AgentSummary, Recordings } from "../lib/types";
 import { Icon } from "./Icon";
 
@@ -13,7 +13,14 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.fl
  * rate shown is frames this page actually showed over the last 2 s, the size the frames' own;
  * both, and the image, start afresh for each agent. The Record chip records it (recordings.ts).
  */
-export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: number; onRecord: () => void; onStop: () => void }) {
+export function Frame(p: {
+  a: Pick<AgentSummary, "id" | "badge" | "status">;
+  urls?: FeedUrls;
+  rec?: Recordings | undefined;
+  now?: number;
+  onRecord?: () => void;
+  onStop?: () => void;
+}) {
   const [src, setSrc] = createSignal<string | null>(null);
   const [scale, setScale] = createSignal(1);
   const [fps, setFps] = createSignal(0);
@@ -31,7 +38,7 @@ export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: nu
     setFps(times.length / 2);
     if (meta?.width && meta.height) setSize(`${meta.width}×${meta.height}`);
   }
-  const feed = new LiveFeed(api, { live, frame: show, mode: (m) => setPolling(m === "polled") });
+  const feed = new LiveFeed(p.urls ?? api, { live, frame: show, mode: (m) => setPolling(m === "polled") });
   onCleanup(() => { feed.stop(); const s = src(); if (s) URL.revokeObjectURL(s); });
 
   // The agent is a new object every refresh: only a new id (or size) restarts the feed.
@@ -46,7 +53,7 @@ export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: nu
   createEffect(on([id, scale], () => feed.start(id(), scale())));
 
   const rec = () => p.rec?.active ?? null;
-  const elapsed = () => (rec() ? Math.max(0, (p.now - Date.parse(rec()!.started)) / 1000) : 0);
+  const elapsed = () => (rec() && p.now ? Math.max(0, (p.now - Date.parse(rec()!.started)) / 1000) : 0);
   return (
     <section class="frame" classList={{ stale: !live() }}>
       <Show when={src()} fallback={
@@ -59,7 +66,7 @@ export function Frame(p: { a: AgentSummary; rec: Recordings | undefined; now: nu
       </Show>
       <div class="frame-hud">
         <span class="live-chip" classList={{ off: !live() }}><i />{live() ? "Live" : p.a.badge === "stale" ? "Frozen" : "Offline"}</span>
-        <Show when={live() && p.rec?.ffmpeg}>
+        <Show when={live() && p.rec?.ffmpeg && p.onRecord && p.onStop}>
           <Show when={rec()} fallback={
             <button class="hud-chip" onClick={p.onRecord} title={`Record an MP4 of up to ${clock(p.rec!.maxSeconds)}`}><Icon name="rec" size={13} />Record</button>
           }>

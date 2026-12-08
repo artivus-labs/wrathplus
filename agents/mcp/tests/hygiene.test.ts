@@ -132,6 +132,29 @@ describe("module inventory", () => {
     writeFileSync(join(folder, "mage", "rotation.lua"), "return {}");
     expect(moduleInventory(folder)).toBeUndefined();
     writeFileSync(join(folder, "mage", "old.lua"), "return {}");
-    expect(moduleInventory(folder)).toContain("2 custom modules on disk; 1 not in autoexec.lua (mage.old)");
+    expect(moduleInventory(folder)).toContain("2 custom modules on disk; 1 not directly referenced in autoexec.lua (mage.old)");
+  });
+
+  test("flags all modules when autoexec.lua is empty or has only comments/non-require lines", () => {
+    const folder = scratch();
+    mkdirSync(join(folder, "mage"), { recursive: true });
+    writeFileSync(join(folder, "mage", "old.lua"), "return {}");
+    writeFileSync(join(folder, "autoexec.lua"), "");
+    expect(moduleInventory(folder)).toContain("1 custom module on disk; 1 not directly referenced in autoexec.lua (mage.old)");
+
+    // Commenting out the last require while keeping other statements (e.g. Goals.on = true).
+    writeFileSync(join(folder, "autoexec.lua"), 'Goals.on = true\n-- require("mage.old")\n');
+    expect(moduleInventory(folder)).toContain("1 custom module on disk; 1 not directly referenced in autoexec.lua (mage.old)");
+  });
+
+  test("distinguishes an absent autoexec.lua from an empty one", () => {
+    const folder = scratch();
+    mkdirSync(join(folder, "mage"), { recursive: true });
+    writeFileSync(join(folder, "mage", "one.lua"), "return {}");
+    expect(moduleInventory(folder, 2)).toBeUndefined();
+    writeFileSync(join(folder, "mage", "two.lua"), "return {}");
+    const warning = moduleInventory(folder, 2);
+    expect(warning).toContain("2 custom modules on disk; no autoexec.lua");
+    expect(warning).not.toContain("not directly referenced");
   });
 });

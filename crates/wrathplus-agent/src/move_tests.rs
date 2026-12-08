@@ -359,3 +359,42 @@ fn a_cinematic_holds_a_walk_to_someone_without_losing_them() {
     script.tick(0.3);
     assert_eq!(calls(&script), "move 27,0 | move 27,0");
 }
+
+#[test]
+fn long_point_walks_chain_segments_after_progress_and_stop_when_no_progress() {
+    let mut script = moving();
+    script
+        .run(
+            "walk_status = 'walking' \
+             AgentWalk = function() return { status = walk_status } end \
+             AgentMoveTo = function(x, y) calls[#calls + 1] = string.format('move %d,%d', x, y) walk_status = 'walking' return true end \
+             Move.to(2000, 0)",
+        )
+        .unwrap();
+    assert_eq!(calls(&script), "move 2000,0");
+    // Segment 1 reaches 1500 yd (gain = 1500 >= 20): Move automatically issues segment 2.
+    script.run("me.x = 1500 walk_status = 'arrived'").unwrap();
+    script.tick(0.3);
+    assert_eq!(calls(&script), "move 2000,0 | move 2000,0");
+    assert_eq!(
+        script.eval::<String>("return Move.mode or 'none'").unwrap(),
+        "to"
+    );
+    // Segment 2 stops short without gaining ground (e.g. coastline/cliff): finishes 'arrived'.
+    script.run("me.x = 1505 walk_status = 'arrived'").unwrap();
+    script.tick(0.3);
+    assert_eq!(calls(&script), "move 2000,0 | move 2000,0");
+    assert!(script
+        .eval::<bool>("return Move.mode == nil and Move.last.outcome == 'arrived'")
+        .unwrap());
+
+    // Unit-target close_in waits while realm routing is in flight ('routing').
+    script
+        .run("calls = {} me.x = 0 pally.x = 30 walk_status = 'routing' Move.to('party1')")
+        .unwrap();
+    script.tick(0.3);
+    script.run("walk_status = 'routing'").unwrap();
+    script.tick(0.3);
+    script.tick(0.3);
+    assert_eq!(calls(&script), "move 27,0");
+}

@@ -35,24 +35,47 @@ pub(crate) struct Zone {
     pub rect: (f32, f32, f32, f32),
 }
 
-/// The zone a point lies in, by the client's world map: the smallest zone map on `map` whose
-/// rect holds it. Zone maps overlap their neighbours at the edges, so near a border this is a
-/// good guess rather than the terrain's own answer.
+/// The zone a point lies in, by the client's world map. Capitals sit inside their surrounding
+/// zone's rect (Stormwind in Elwynn, Ironforge in Dun Morogh), so a matching city wins first
+/// (smallest area). Among non-city rects that overlap at a border (e.g. Duskwood's Darkshire
+/// inside Deadwind Pass's smaller bounding rect), the zone whose rect centre is closest in
+/// normalized rect coordinates wins.
 pub(crate) fn zone_at(zones: &[Zone], map: u32, x: f32, y: f32) -> Option<&Zone> {
-    zones
-        .iter()
-        .filter(|z| {
-            let (left, right, top, bottom) = z.rect;
-            z.map == map
-                && (bottom.min(top)..=bottom.max(top)).contains(&x)
-                && (right.min(left)..=right.max(left)).contains(&y)
-        })
-        .min_by(|a, b| area(a).total_cmp(&area(b)))
+    let matching = zones.iter().filter(|z| {
+        let (left, right, top, bottom) = z.rect;
+        z.map == map
+            && (bottom.min(top)..=bottom.max(top)).contains(&x)
+            && (right.min(left)..=right.max(left)).contains(&y)
+    });
+    let mut best_city: Option<&Zone> = None;
+    let mut best_zone: Option<(&Zone, f32)> = None;
+    for z in matching {
+        if z.city {
+            if best_city.is_none_or(|b| area(z) < area(b)) {
+                best_city = Some(z);
+            }
+        } else {
+            let score = normalized_center_dist_sq(z, x, y);
+            if best_zone.is_none_or(|(b, bs)| score < bs || (score == bs && area(z) < area(b))) {
+                best_zone = Some((z, score));
+            }
+        }
+    }
+    best_city.or_else(|| best_zone.map(|(z, _)| z))
 }
 
 fn area(z: &Zone) -> f32 {
     let (left, right, top, bottom) = z.rect;
     ((left - right) * (top - bottom)).abs()
+}
+
+fn normalized_center_dist_sq(z: &Zone, x: f32, y: f32) -> f32 {
+    let (left, right, top, bottom) = z.rect;
+    let hx = ((top - bottom).abs() / 2.0).max(1.0);
+    let hy = ((left - right).abs() / 2.0).max(1.0);
+    let dx = (x - z.x) / hx;
+    let dy = (y - z.y) / hy;
+    dx * dx + dy * dy
 }
 
 type Known = Arc<Mutex<Vec<Zone>>>;
@@ -267,6 +290,29 @@ mod tests {
         assert_eq!(
             zone_at(&wide, 0, -8900.0, 600.0).map(|z| z.name.as_str()),
             Some("Stormwind City")
+        );
+        // Overlapping border rects: Darkshire (-10561, -1154) lies inside both Duskwood and
+        // Deadwind Pass's smaller bounding rect, but is much closer to Duskwood's centre.
+        let mut border = zones.clone();
+        border.push(Zone {
+            id: 41,
+            name: "Deadwind Pass".into(),
+            map: 0,
+            faction: "contested",
+            city: false,
+            min: 50,
+            max: 57,
+            x: -10700.0,
+            y: -2083.0,
+            rect: (-833.0, -3333.0, -9867.0, -11533.0),
+        });
+        assert_eq!(
+            zone_at(&border, 0, -10561.0, -1154.0).map(|z| z.name.as_str()),
+            Some("Duskwood")
+        );
+        assert_eq!(
+            zone_at(&border, 0, -10700.0, -2083.0).map(|z| z.name.as_str()),
+            Some("Deadwind Pass")
         );
     }
 }

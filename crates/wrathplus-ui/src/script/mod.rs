@@ -81,7 +81,9 @@ pub use wrath_friends_frame::{
 pub use wrath_guild_bank::{WrathGuildBankItemLog, WrathGuildBankMoneyLog, WrathGuildBankSlot};
 pub use wrath_petition_vendor::{WrathPetitionItem, WrathPetitionVendorRequest};
 pub use wrath_player_names::PlayerNameInfo;
-pub use wrath_quest_poi::{blob::QuestBlobDraw, WrathQuestPoi, WrathQuestPoiBlob};
+pub use wrath_quest_poi::{
+    blob::QuestBlobDraw, SelectedQuestPoi, WrathQuestPoi, WrathQuestPoiBlob,
+};
 pub use wrath_static_popup::{WrathInstanceLock, WrathPopupRequest, WrathPopupState};
 pub use wrath_titles::WrathCharTitle;
 pub use wrath_unit_casts::WrathUnitCast;
@@ -99,6 +101,8 @@ mod cursor;
 mod death;
 pub mod diagnostics;
 mod editbox;
+mod experience_api;
+pub use experience_api::{ExperienceAction, ExperienceFeatureView, ExperienceSnapshot};
 pub mod instance;
 mod stat_unit;
 pub(crate) use editbox::{adopt_text_region, editbox_text_region_wrapper};
@@ -809,6 +813,7 @@ impl UiScript {
         worldmap::install(&lua)?;
         worldstate::install(&lua)?;
         net_stats::install(&lua)?;
+        experience_api::install(&lua)?;
         {
             // The build 12340 surfaces over the shared base above, and the trusted secure environment.
             wrath_surface::install(&lua)?;

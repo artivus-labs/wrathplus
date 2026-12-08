@@ -23,6 +23,7 @@ pub mod click;
 // `pub(crate)` for the hover inspector, which runs the cursor's `cursor_mode::go_highlightable`.
 pub mod cursor_mode;
 mod flash;
+pub(crate) mod go_reach;
 mod highlight;
 pub mod hover;
 mod hover_probe;

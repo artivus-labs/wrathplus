@@ -51,3 +51,47 @@ pub(super) fn ground_point_in_range(call: Option<RangeCall>, self_pos: Vec3, poi
     let dist_sq = self_pos.distance_squared(point);
     super::super::cast_range::in_interval(bounds, dist_sq)
 }
+
+/// Range check for a GameObject targeting hover (`0x803a50`).
+///
+/// When the object has a `GeoBox`, matches AzerothCore `Spell::CheckRange` →
+/// `GameObject::IsAtInteractDistance` (maximum expanded oriented-box reach, with no minimum-range
+/// `GeoBox` exclusion); when no `GeoBox` is present, falls back to the native origin-distance
+/// interval. Spells with `rangeIndex = 0` (`row == None`, e.g. key-item quest spell 28700) use the
+/// GameObject's interact range rather than `range_limits`'s `(0.0, 0.0)`.
+pub(super) fn gameobject_in_range(
+    call: Option<RangeCall>,
+    self_pos: Vec3,
+    go_tf: &Transform,
+    store: Option<&crate::app_core::session::ObjectStore>,
+    bounds: Option<&crate::go_templates::GameObjectBounds>,
+) -> bool {
+    let Some(call) = call else {
+        return true;
+    };
+    if call.row.is_none() && !call.spell.on_next_swing() {
+        let go_type = store.map_or(-1, |s| s.0.gameobject_type_id());
+        return crate::target::go_reach::go_in_interact_reach(
+            go_tf,
+            store,
+            bounds,
+            self_pos,
+            crate::target::cursor_mode::go_interact_range_sq(go_type),
+        );
+    }
+    let inputs = super::super::cast_target::RangeInputs {
+        caster: call.caster,
+        attack_target: call.attack_target,
+        friendly: call.friendly,
+        ranged_mod: call.ranged_mod,
+        ..Default::default()
+    };
+    let limits = super::super::cast_range::limits(call.spell, call.row, &inputs, call.mods);
+    crate::target::go_reach::go_in_range_bounds(go_tf, store, bounds, self_pos, limits)
+        .unwrap_or_else(|| {
+            super::super::cast_range::in_interval(
+                limits,
+                self_pos.distance_squared(go_tf.translation),
+            )
+        })
+}

@@ -345,3 +345,24 @@ fn an_outlevelled_zone_with_no_route_out_is_still_ground_in() {
     assert_eq!(text(&script, "return plan_of('progress')"), "grind");
     assert_eq!(text(&script, "return doing()"), "goal:grind");
 }
+
+#[test]
+fn inactive_holiday_event_hubs_are_skipped() {
+    let mut script = outlevelled();
+    script
+        .run(
+            "zone = 'Loch Modan' pos = { x = 1000, y = 0, z = 0, map = 0 } \
+             Goals.learn_places({ \
+               { kind = 'questgiver-hub', name = 'Fire Eater', x = 1050, y = 0, z = 0, map = 0, zone = 'Loch Modan', event = true, event_active = false }, \
+               { kind = 'questgiver-hub', name = 'Mountaineer Kadrell', x = 1200, y = 0, z = 0, map = 0, zone = 'Loch Modan', event = false }, \
+             }) \
+             Goals.on = true",
+        )
+        .unwrap();
+    ticks(&mut script, 0.75);
+    assert_eq!(text(&script, "return doing()"), "goal:visit_quest_hub");
+    assert_eq!(
+        text(&script, "return Goals.current.args.subject"),
+        "Mountaineer Kadrell"
+    );
+}

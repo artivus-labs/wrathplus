@@ -1,5 +1,5 @@
 import { type LogQuery, logQuery } from "./logfeed";
-import type { AgentInput, AgentSummary, AttachInput, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, MapsAnswer, NearbyAnswer, QuestLog, Recordings, RulesAnswer } from "./types";
+import type { AgentInput, AgentSummary, AttachInput, EvalLiveView, EvalRunView, Harness, HarnessNotes, HarnessSettings, LogEvent, LogPage, MapsAnswer, NearbyAnswer, QuestLog, Recordings, RulesAnswer } from "./types";
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -61,4 +61,16 @@ export const api = {
   exportMaps: () => send<MapsAnswer>("POST", "/api/maps/export", {}),
   /** The units and players around the agent, from its client's `/nearby`. */
   nearby: (id: string, yards: number) => get<NearbyAnswer>(`/api/agents/${at(id)}/nearby?yards=${yards}`),
+  /** Recorded eval runs and rubric scores (`<state home>/evals/`). */
+  evals: () => get<EvalRunView[]>("/api/evals"),
+  evalRun: (id: string) => get<EvalRunView>(`/api/evals/${at(id)}`),
+  evalLive: (id: string, limit = 80) => get<EvalLiveView>(`/api/evals/${at(id)}/live?limit=${limit}`),
+  evalFrame: (id: string, scale: number) => `/api/evals/${at(id)}/frame?scale=${scale}`,
+  evalStream: (id: string, scale: number) => `/api/evals/${at(id)}/stream?scale=${scale}&fps=30&quality=75`,
+  evalNearby: (id: string, yards: number) => get<NearbyAnswer>(`/api/evals/${at(id)}/nearby?yards=${yards}`),
+  evalRecordings: (id: string) => get<Recordings>(`/api/evals/${at(id)}/recordings`),
+  evalClip: (id: string, name: string, download = false) => `/api/evals/${at(id)}/recordings/${at(name)}${download ? "?download=1" : ""}`,
+  evalRecord: (id: string, seconds?: number) => send<{ recording: string; seconds: number }>("POST", `/api/evals/${at(id)}/record`, seconds ? { seconds } : {}),
+  evalStopRecording: (id: string) => send<{ clip: string | null; error: string | null }>("POST", `/api/evals/${at(id)}/record/stop`, {}),
+  evalDeleteClip: (id: string, name: string) => send<unknown>("DELETE", `/api/evals/${at(id)}/recordings/${at(name)}`, {}),
 };

@@ -78,9 +78,10 @@ fn sync_shadow_sun(
             },
             RenderLayers::layer(0),
             CascadeShadowConfigBuilder {
-                num_cascades: 2,
-                first_cascade_far_bound: 30.0,
-                maximum_distance: 120.0,
+                num_cascades: 4,
+                first_cascade_far_bound: 18.0,
+                maximum_distance: 220.0,
+                overlap_proportion: 0.25,
                 ..default()
             }
             .build(),
@@ -136,7 +137,9 @@ mod tests {
             &RenderLayers::layer(0)
         );
         let cascades = app.world().get::<CascadeShadowConfig>(sun[0]).unwrap();
-        assert_eq!(cascades.bounds, vec![30.0, 120.0]);
+        assert_eq!(cascades.bounds.len(), 4);
+        assert_eq!(cascades.bounds.first().copied(), Some(18.0));
+        assert_eq!(cascades.bounds.last().copied(), Some(220.0));
         app.update();
         assert_eq!(suns(&mut app), sun);
         *app.world_mut().resource_mut::<ModernLighting>() = ModernLighting::default();

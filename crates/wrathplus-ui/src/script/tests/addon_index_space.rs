@@ -234,6 +234,13 @@ fn a_plain_addon_loads_in_game_and_a_failed_dependency_unloads_it() {
         if path.ends_with("Raiser.lua") {
             return Some(b"\nerror('demand boom')".to_vec());
         }
+        if path.ends_with("Host.lua") {
+            let saw = "Saw = strjoin(',', tostringall(select(2, IsAddOnLoaded('Opt')), select(2, IsAddOnLoaded('Req'))))";
+            return Some(saw.as_bytes().to_vec());
+        }
+        if path.ends_with("Opt.lua") {
+            return Some(b"OptSawReq = tostring((IsAddOnLoaded('Req')))".to_vec());
+        }
         path.ends_with(".lua")
             .then(|| b"Ran = strjoin(',', tostringall(IsAddOnLoaded('Plain')))".to_vec())
     }));
@@ -248,12 +255,24 @@ fn a_plain_addon_loads_in_game_and_a_failed_dependency_unloads_it() {
     };
     let mut lost = chain("Lost", &[]);
     lost.chain = false; // no AddOns folder registered: its files cannot be read
+    let mut host = chain("Host", &["Req"]);
+    host.optional_dependencies = vec!["Ghost".into(), "Stale".into(), "Opt".into()];
+    let mut stale = chain("Stale", &[]);
+    stale.interface = 0; // refused by the gate: `INCOMPATIBLE` (`0x5f7f1a`)
+    let demand = |mut a: AddOnInfo| {
+        a.load_on_demand = true;
+        a
+    };
     s.register_addons(
         vec![
             chain("Plain", &[]),
             chain("Needy", &["Lost"]),
             lost,
             chain("Raiser", &[]),
+            demand(host),
+            demand(chain("Opt", &[])),
+            demand(chain("Req", &[])),
+            demand(stale),
         ],
         None,
         None,
@@ -300,5 +319,19 @@ fn a_plain_addon_loads_in_game_and_a_failed_dependency_unloads_it() {
         s.eval::<String>("return table.concat(caught, '|')")
             .unwrap(),
         "Interface\\AddOns\\Raiser\\Raiser.lua:2: demand boom"
+    );
+    // `AddOn_Load` loads each optional dependency, ignoring the result (`0x5f8115`..`0x5f8130`), then
+    // the required ones: a missing name (`0x5f80ce`) or a refused one does not fail the load.
+    assert_eq!(
+        s.eval::<(Option<i64>, Option<String>)>("return LoadAddOn('Host')")
+            .unwrap(),
+        (Some(1), None)
+    );
+    assert_eq!(s.eval::<String>("return Saw").unwrap(), "1,1");
+    assert_eq!(s.eval::<String>("return OptSawReq").unwrap(), "nil");
+    assert_eq!(
+        s.eval::<Option<i64>>("return (IsAddOnLoaded('Stale'))")
+            .unwrap(),
+        None
     );
 }

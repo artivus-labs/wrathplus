@@ -176,3 +176,39 @@ fn a_caster_chasing_out_of_range_turns_on_an_attacker_in_range() {
     script.tick(0.25);
     assert_eq!(text(&script, "return Combat.active"), "0xW");
 }
+
+#[test]
+fn chasing_waits_for_realm_routing_and_gives_up_when_wedged_out_of_reach() {
+    let mut script = mage();
+    script
+        .run(
+            "moves = 0 \
+             walk_status = 'routing' \
+             AgentMoveTo = function() moves = moves + 1 return { pending = true } end \
+             AgentWalk = function() return { status = walk_status } end \
+             Combat.auto_reach = false Combat.reach = 3 Combat.chase_stall = 3 \
+             wolf.x, wolf.y, wolf.distance = 10, 0, 10 \
+             shown = { wolf } \
+             Combat.engage('0xW')",
+        )
+        .unwrap();
+    // While the realm route is in flight ('routing'), Combat must not cancel and re-issue AgentMoveTo.
+    for _ in 0..4 {
+        script.tick(0.25);
+    }
+    assert_eq!(script.eval::<i64>("return moves").unwrap(), 1);
+    assert_eq!(text(&script, "return Combat.active"), "0xW");
+    // Wedged against terrain for chase_stall seconds with zero closing progress: gives up and marks
+    // the unit so Goals moves on to another target instead of running into the obstacle forever.
+    script.run("walk_status = 'walking'").unwrap();
+    for _ in 0..16 {
+        script.tick(0.25);
+    }
+    assert_eq!(text(&script, "return Combat.active or ''"), "");
+    assert!(script.eval::<bool>("return Combat.gave_up('0xW')").unwrap());
+    assert!(
+        text(&script, "return Combat.last and Combat.last.why or ''").contains("could not reach"),
+        "{}",
+        text(&script, "return Combat.last and Combat.last.why or ''")
+    );
+}

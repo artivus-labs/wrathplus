@@ -12,7 +12,8 @@
 //   <state home>/agents/<ACCOUNT>/running.json  while this example agent drives it
 //   <state home>/agents/<ACCOUNT>/agent.json    its harness settings (`agent-config.ts`)
 
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Subprocess } from "bun";
 
@@ -131,11 +132,13 @@ export function mmaps(home: string, env = process.env): string | undefined {
 }
 
 /** Is something answering on the agent's control port? */
-export async function answering(agent: ManagedAgent, token: string): Promise<Record<string, unknown> | null> {
+export async function answering(agent: ManagedAgent, token: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+  if (signal?.aborted) return null;
   try {
+    const timeout = AbortSignal.timeout(1500);
     const response = await fetch(`${urlOf(agent)}/status`, {
       headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(1500),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     return response.ok ? ((await response.json()) as Record<string, unknown>) : null;
   } catch {
@@ -205,20 +208,43 @@ export function stuckReason(status: Record<string, unknown> | null): string {
 }
 
 /** Wait until the client is past loading: in the world, or at character select with its UI up. */
-export async function waitReady(agent: ManagedAgent, token: string, client: Subprocess, logPath: string, timeoutMs = 120_000): Promise<Record<string, unknown>> {
+export async function waitReady(
+  agent: ManagedAgent,
+  token: string,
+  client: Subprocess,
+  logPath: string,
+  timeoutMs = 120_000,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
   const until = Date.now() + timeoutMs;
   let last: Record<string, unknown> | null = null;
   while (Date.now() < until) {
+    if (signal?.aborted) throw new Error("Aborted before the client became ready.");
     if (client.exitCode !== null || client.signalCode !== null) {
       const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
       throw new Error(`The client exited (${client.signalCode ?? `code ${client.exitCode}`})${exitReason(log)}\n(log: ${logPath})`);
     }
-    const status = await answering(agent, token);
+    const status = await answering(agent, token, signal);
+    if (signal?.aborted) throw new Error("Aborted before the client became ready.");
     last = status ?? last;
     const player = status?.player as { level?: number } | undefined;
     if (status?.in_world && (player?.level ?? 0) > 0) return status;
     if (status?.ui_ready && status.state === "CharSelect") return status;
-    await Bun.sleep(1000);
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 1000);
+      const onAbort = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
   throw new Error(`The client did not reach the world or character select in ${timeoutMs / 1000}s.${stuckReason(last)}`);
 }
@@ -242,6 +268,187 @@ export function runningOf(home: string, agent: ManagedAgent): Running | null {
   } catch {
     return null;
   }
+}
+
+export interface ClientLock {
+  pid: number;
+  token: string;
+  url: string;
+  owner: string;
+  agentId?: string | null;
+  startedAt: string;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
+/** Minimum age before an unreadable/corrupt lock file may be treated as stale. */
+const CORRUPT_LOCK_GRACE_MS = 2_000;
+/** Minimum age before a stuck reclaim mutex directory may be cleared. */
+const RECLAIM_DIR_STALE_MS = 5_000;
+
+/** Normalize a client control-port URL so loopback aliases (`localhost`, `127.0.0.1`, `[::1]`)
+ *  resolve to one canonical client identity (`http://127.0.0.1:<port>`). */
+export function canonicalClientUrl(raw: string): string {
+  const parsed = new URL(raw);
+  const proto = parsed.protocol.toLowerCase();
+  const host = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) ? "127.0.0.1" : parsed.hostname.toLowerCase();
+  const port = parsed.port || (proto === "https:" ? "443" : "80");
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${proto}//${host}:${port}${path}`;
+}
+
+function clientLockPath(home: string, canonicalUrl: string): string {
+  const key = createHash("sha256").update(canonicalUrl).digest("hex").slice(0, 16);
+  return join(home, "locks", `${key}.lock`);
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+type ReadLockResult =
+  | { state: "missing" }
+  | { state: "valid"; lock: ClientLock }
+  | { state: "unreadable"; ageMs: number };
+
+function readLockFile(path: string): ReadLockResult {
+  try {
+    const st = statSync(path);
+    const raw = readFileSync(path, "utf8");
+    const parsed = JSON.parse(raw) as Partial<ClientLock>;
+    if (typeof parsed.pid === "number" && typeof parsed.token === "string" && parsed.token.length > 0) {
+      return { state: "valid", lock: parsed as ClientLock };
+    }
+    return { state: "unreadable", ageMs: Math.max(0, Date.now() - st.mtimeMs) };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { state: "missing" };
+    try {
+      const st = statSync(path);
+      return { state: "unreadable", ageMs: Math.max(0, Date.now() - st.mtimeMs) };
+    } catch {
+      return { state: "missing" };
+    }
+  }
+}
+
+/** Active owner of a client control-port URL (ordinary harness or eval), if its PID is alive. */
+export function clientLockOf(home: string, url: string): ClientLock | null {
+  const path = clientLockPath(home, canonicalClientUrl(url));
+  const read = readLockFile(path);
+  if (read.state === "valid" && pidAlive(read.lock.pid)) return read.lock;
+  return null;
+}
+
+/** Reclaim a confirmed-dead (or long-corrupt) lock file under an atomic per-lock `mkdir` mutex,
+ *  verifying the exact observed token/state before unlinking so a replacement owner is never removed. */
+function tryReclaimStaleLock(lockPath: string, expectedToken: string | null): boolean {
+  const reclaimDir = `${lockPath}.reclaim`;
+  try {
+    mkdirSync(reclaimDir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      try {
+        const st = statSync(reclaimDir);
+        if (Date.now() - st.mtimeMs > RECLAIM_DIR_STALE_MS) {
+          rmSync(reclaimDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Another process finished reclaiming.
+      }
+    }
+    return false;
+  }
+  try {
+    const current = readLockFile(lockPath);
+    if (current.state === "missing") return true;
+    if (current.state === "valid") {
+      if (pidAlive(current.lock.pid)) return false;
+      if (expectedToken !== null && current.lock.token !== expectedToken) return false;
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    if (current.ageMs >= CORRUPT_LOCK_GRACE_MS) {
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    return false;
+  } finally {
+    try {
+      rmdirSync(reclaimDir);
+    } catch {
+      // Ignore if already removed.
+    }
+  }
+}
+
+/** Acquire exclusive ownership for a client control-port URL across ordinary and eval harnesses,
+ *  using atomic `linkSync` from a fully written temp file + token-verified release so multiprocess
+ *  contention can never publish a partial lock or delete a replacement owner's lock. */
+export function acquireClientLock(
+  home: string,
+  url: string,
+  info: { owner: string; agentId?: string | null },
+): () => void {
+  const canonical = canonicalClientUrl(url);
+  const path = clientLockPath(home, canonical);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+
+  const myToken = randomBytes(12).toString("hex");
+  const payload: ClientLock = {
+    pid: process.pid,
+    token: myToken,
+    url: canonical,
+    owner: info.owner,
+    ...(info.agentId ? { agentId: info.agentId } : {}),
+    startedAt: new Date().toISOString(),
+  };
+  const tmpPath = `${path}.${process.pid}.${myToken}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+
+  let acquired = false;
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        linkSync(tmpPath, path);
+        acquired = true;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+        const current = readLockFile(path);
+        if (current.state === "missing") continue;
+        if (current.state === "valid") {
+          if (pidAlive(current.lock.pid)) {
+            throw new Error(`client ${canonical} is already owned by ${current.lock.owner} (pid ${current.lock.pid})`);
+          }
+          if (tryReclaimStaleLock(path, current.lock.token)) continue;
+          throw new Error(`client ${canonical} is already owned (stale lock reclamation in progress)`);
+        }
+        // Unreadable/partially initialized lock is NEVER treated as immediately stale.
+        if (current.ageMs >= CORRUPT_LOCK_GRACE_MS && tryReclaimStaleLock(path, null)) continue;
+        throw new Error(`client ${canonical} is already owned (lock busy)`);
+      }
+    }
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+
+  if (!acquired) {
+    throw new Error(`client ${canonical} is already owned`);
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = readLockFile(path);
+    if (current.state === "valid" && current.lock.token === myToken) {
+      rmSync(path, { force: true });
+    }
+  };
 }
 
 /** The launcher's binary, which owns accounts and the registry (`wrathplus-manager agents`):

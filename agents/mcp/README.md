@@ -21,7 +21,7 @@ wrath-mcp's tools, in served order:
 | `read_file(path, offset?, limit?)` | `GET /files/<module>` | the file's text, or lines `offset`.. under a header line |
 | `write_file(path, content)` | `PUT /files/<module>`, then `AgentReload` if loaded | `created`/`wrote <path> (N chars)` and whether the module was reloaded |
 | `edit_file(path, old, new, replaceAll?)` | `GET`, then as `write_file` | `edited <path> (N replacement(s)) (N chars)`, or a refusal |
-| `delete_file(path)` | `DELETE /files/<module>` | `deleted <path>`; a loaded module stays loaded |
+| `delete_file(path)` | `DELETE /files/<module>`, then `AgentUnload` if loaded | `deleted <path>` and whether a loaded module was stopped and unloaded (or any stop/unload error) |
 
 Ours:
 
@@ -139,8 +139,11 @@ age.
 candidate as a version in the judge's folder and queues a trial. The champion is the module as
 the judge last kept it, or as the client holds it at the first trial (no file: the champion is the
 module's absence). With the character in the world the judge runs the two in alternating windows,
-pairs in ABBA order so drift cancels, loading one or the other between windows (`stop()` on a
-loaded module that has one, then the file and `AgentReload`). The first seconds of a window
+pairs in ABBA order so drift cancels, loading one or the other between windows (writing the file
+and calling `AgentReload`, or deleting the file and calling `AgentUnload` when the arm is the
+module's absence; both stop the previously loaded instance once, and a `stop()` error aborts the
+trial and pauses further trials until a UI reload or client restart restores VM isolation). The
+first seconds of a window
 settle and are not scored. Each window is scored on these objectives:
 
 | Objective | Better | Tolerance (larger of) |
@@ -206,6 +209,10 @@ proposal, window and verdict is a line in `<judge dir>/ledger.jsonl`, read with 
 | `WRATHPLUS_JUDGE_DIR` | the judge's folder (default `judge` beside the client's modules folder: `<client home>/Agent/judge`) |
 | `WRATHPLUS_MCP_STATE_DIR` | the server's state folder, which holds the scratchpad (default `mcp` beside the client's modules folder: `<client home>/Agent/mcp`) |
 | `WOW_AGENT_CONTRACT` | `wrathbench`: [contract mode](#contract-mode), the same setting as the client's (unset: every assist on) |
+| `WRATHPLUS_SESSION_DIR` | optional: record a `wrath-session/1` trace (`session.json`, `trace/`, `events/`, `calls/`, finalized to `manifest.json` on clean stdin-EOF exit) into this directory |
+| `WRATHPLUS_SESSION_INTERVAL_MS` | optional: `wrath-session/1` state sampler cadence in ms (default `2000`, minimum `250`) |
+| `WRATHPLUS_SESSION_FRESH` | optional: set `1` when starting from a brand-new level-1 character so initial baseline quests stay empty |
+| `WRATHPLUS_SESSION_WORLD` | optional: world label recorded in `session.json` |
 
 The server exits at startup if the URL or the token is missing, or the contract is unknown. It
 never prints the token.

@@ -152,6 +152,8 @@ pub use learn_effect::*;
 
 /// `SPELL_EFFECT_OPEN_LOCK`, which the GameObject interact-cast matches (`0x5f84a1`).
 const SPELL_EFFECT_OPEN_LOCK: u32 = 0x21;
+/// `SPELL_EFFECT_OPEN_LOCK_ITEM`: key-item opener effect, matched against `LOCK_KEY_ITEM` slots.
+pub const SPELL_EFFECT_OPEN_LOCK_ITEM: u32 = 59;
 /// `baseLevel` (`+0x70`, not `spellLevel`), read by the effect-value walk at `0x6e3854`.
 const COL_BASE_LEVEL: usize = 28;
 /// `maxLevel` (`+0x6c`): 0 is uncapped, as on the profession openers, not a cap of 0.

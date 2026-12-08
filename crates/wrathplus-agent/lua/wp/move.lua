@@ -57,8 +57,9 @@ local M = {
 local who, guid, anchor, aimed, seen, seen_at, started, point
 -- A Move.travel's flight under way (wp.taxi's journey), until it lands or falls through.
 local journey
--- Where the walk last gained ground and when, and whether it was sent again after stalling.
-local progress, resent
+-- Where the walk last gained ground and when, whether it was sent again after stalling, and where
+-- the current AgentMoveTo leg started (so a long partial route chains the next leg automatically).
+local progress, resent, leg_from
 
 local function far(a, b)
   return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2)
@@ -119,7 +120,7 @@ local function close_in(u, within)
   local d = math.max(far(me, u), 0.1)
   local stop = math.min(within * 0.6, d)
   local target = { x = u.x + (me.x - u.x) / d * stop, y = u.y + (me.y - u.y) / d * stop }
-  if not aimed or far(aimed, target) > M.drift or AgentWalk().status ~= "walking" then
+  if not aimed or far(aimed, target) > M.drift or not going() then
     AgentMoveTo(target.x, target.y, u.z)
     aimed = target
   end
@@ -141,7 +142,7 @@ end
 local function finish(outcome)
   local name = who
   drop_journey()
-  M.mode, M.state, who, guid, aimed, point = nil, nil, nil, nil, nil, nil
+  M.mode, M.state, who, guid, aimed, point, leg_from = nil, nil, nil, nil, nil, nil, nil
   M.last = { unit = name, outcome = outcome }
   halt()
   signal("MOVE_DONE", name, outcome)
@@ -151,7 +152,7 @@ local function set(mode, unit)
   if Combat and Combat.active then Combat.stop() end
   drop_journey()
   who, guid, aimed, seen, seen_at, started = unit, resolve(unit), nil, nil, GetTime(), GetTime()
-  progress, resent = nil, false
+  progress, resent, leg_from = nil, false, nil
   M.mode, M.last = mode, nil
 end
 
@@ -161,6 +162,8 @@ function M.to(unit, within, z)
     local p = type(unit) == "table" and unit or { x = unit, y = within, z = z }
     set("to", string.format("(%d, %d)", p.x, p.y))
     point, M.to_within = p, 3
+    local me = AgentPosition()
+    leg_from = me and { x = me.x, y = me.y } or nil
     local route, why = AgentMoveTo(p.x, p.y, p.z)
     if not route then
       finish("failed")
@@ -312,7 +315,7 @@ local function tick(now)
     if fight(nil) then return end
     local me = AgentPosition()
     if anchor and me and far(me, anchor) > 4 then
-      if AgentWalk().status ~= "walking" then AgentMoveTo(anchor.x, anchor.y, anchor.z) end
+      if not going() then AgentMoveTo(anchor.x, anchor.y, anchor.z) end
       M.state = "walking back to my spot"
     else
       M.state = "holding this spot"
@@ -328,6 +331,8 @@ local function tick(now)
     if outcome ~= "walk" then return finish(outcome) end
     journey = nil
     progress, resent = nil, false
+    local me = AgentPosition()
+    leg_from = me and { x = me.x, y = me.y } or nil
     if not AgentMoveTo(point.x, point.y, point.z) then return finish("failed") end
     return
   end
@@ -335,7 +340,17 @@ local function tick(now)
     local walk = AgentWalk()
     local me = AgentPosition()
     if me and far(me, point) <= M.to_within then return finish("arrived") end
-    if walk.status == "arrived" then return finish("arrived") end
+    if walk.status == "arrived" then
+      -- A route longer than the realm's single-request horizon stops short with status "arrived":
+      -- if we are still far from the target and this leg made real progress, chain the next segment.
+      if me and leg_from and far(me, point) > 25 and far(leg_from, point) - far(me, point) >= 20 then
+        leg_from = { x = me.x, y = me.y }
+        progress, resent = nil, false
+        if not AgentMoveTo(point.x, point.y, point.z) then return finish("failed") end
+        return
+      end
+      return finish("arrived")
+    end
     if walk.status == "stuck" or walk.status == "failed" then return finish("failed") end
     -- Stopped short by someone else (AgentStop): over, but no failure of the walk's.
     if walk.status == "stopped" or walk.status == "idle" then return finish("interrupted") end
@@ -353,7 +368,7 @@ local function tick(now)
       close_in(u, M.to_within)
       M.state = string.format("going to %s (%d yd)", u.name or who, u.distance)
     elseif seen and now - seen_at < M.lose_after then
-      if AgentWalk().status ~= "walking" then AgentMoveTo(seen.x, seen.y, seen.z) end
+      if not going() then AgentMoveTo(seen.x, seen.y, seen.z) end
       M.state = "going to where " .. tostring(who) .. " was last seen"
     else
       return finish(seen and "lost" or "failed")
@@ -390,7 +405,7 @@ local function tick(now)
       M.state = "with " .. (u.name or who)
     end
   elseif seen then
-    if AgentWalk().status ~= "walking" then AgentMoveTo(seen.x, seen.y, seen.z) end
+    if not going() then AgentMoveTo(seen.x, seen.y, seen.z) end
     M.state = tostring(who) .. " is out of sight: going to where they were"
   else
     M.state = "looking for " .. tostring(who)

@@ -32,8 +32,10 @@ import {
   writeConfig,
 } from "./agent-config.ts";
 import { checkLogSource } from "../../console/server/log-source.ts";
-import { addAgent, loadAgents, removeAgent } from "./manager.ts";
-import { deleteClip, type Recorder } from "../../console/server/recordings.ts";
+import { readEvalRun } from "../../console/server/evals.ts";
+import { evalRecordingsDir } from "../../console/server/eval-live.ts";
+import { addAgent, canonicalClientUrl, loadAgents, removeAgent } from "./manager.ts";
+import { deleteClip, deleteClipInDir, type Recorder } from "../../console/server/recordings.ts";
 import type { SourceOf } from "../../console/server/video.ts";
 
 export interface ApiContext {
@@ -52,6 +54,8 @@ export interface ApiContext {
    *  recording routes. */
   recorder?: Recorder;
   sourceOf?: SourceOf;
+  /** Active eval run control port + token resolver (only returns a source while the eval is running). */
+  evalSourceOf?: SourceOf;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -225,20 +229,61 @@ async function videoRoute(request: Request, id: string, rest: string, ctx: ApiCo
   return fail(405, "Method not allowed.");
 }
 
+/** Eval recording: start while running (auto-stopped when eval ends), stop, or delete a saved clip. */
+async function evalVideoRoute(request: Request, id: string, rest: string, ctx: ApiContext): Promise<Response> {
+  if (!ctx.recorder || !readEvalRun(ctx.home, id)) return fail(404, "No such eval run.");
+  const input = await body(request);
+  const key = `eval:${id}`;
+  if (request.method === "POST" && rest === "record") {
+    const source = ctx.evalSourceOf?.(id);
+    if (!source) return fail(409, "This eval run is not currently live.");
+    const seconds = input.seconds == null ? undefined : Number(input.seconds);
+    if (seconds !== undefined && !(Number.isFinite(seconds) && seconds >= 1)) throw new Invalid("Seconds: a number of at least 1.");
+    const scale = input.scale == null ? undefined : Number(input.scale);
+    if (scale !== undefined && !(scale >= 0.1 && scale <= 1)) throw new Invalid("Scale: from 0.1 to 1.");
+    const pinnedCanonical = canonicalClientUrl(source.url);
+    const started = ctx.recorder.start(key, source, {
+      seconds,
+      scale,
+      dir: evalRecordingsDir(ctx.home, id),
+      keepAlive: () => {
+        const current = ctx.evalSourceOf?.(id);
+        return current !== null && current !== undefined && canonicalClientUrl(current.url) === pinnedCanonical;
+      },
+    });
+    if (typeof started === "string") return fail(409, started);
+    return Response.json({ recording: started.file.split("/").pop(), seconds: started.seconds }, { status: 201 });
+  }
+  if (request.method === "POST" && rest === "record/stop") {
+    const result = await ctx.recorder.stop(key);
+    if (!result) return fail(409, "Nothing is being recorded.");
+    return Response.json({ clip: result.file?.split("/").pop() ?? null, frames: result.frames, seconds: result.seconds, stalled: result.stalled ?? null, error: result.error ?? null });
+  }
+  const clip = rest.match(/^recordings\/([^/]+)$/);
+  if (request.method === "DELETE" && clip) {
+    return deleteClipInDir(evalRecordingsDir(ctx.home, id), decodeURIComponent(clip[1]!))
+      ? Response.json({ deleted: clip[1] })
+      : fail(404, "No such clip.");
+  }
+  return fail(405, "Method not allowed.");
+}
+
 /** A mutating `/api/...` request: its response, or null when no route here matches. */
 export async function mutate(request: Request, path: string, ctx: ApiContext): Promise<Response | null> {
   const launcher = path.match(/^\/api\/agents(?:\/([^/]+))?$/);
   const attached = path.match(/^\/api\/attached(?:\/([^/]+))?$/);
   const maps = path === "/api/maps/export" && ctx.exportMaps;
   const video = path.match(/^\/api\/agents\/([^/]+)\/(record|record\/stop|recordings\/[^/]+)$/);
-  if (!launcher && !attached && !maps && !video) return null;
+  const evalVideo = path.match(/^\/api\/evals\/([^/]+)\/(record|record\/stop|recordings\/[^/]+)$/);
+  if (!launcher && !attached && !maps && !video && !evalVideo) return null;
   const refused = refusal(request, ctx.port, ctx.consoleToken);
   if (refused) return refused;
   if (maps) return request.method === "POST" ? maps() : fail(405, "Method not allowed.");
-  const key = (launcher ?? attached ?? video)![1];
+  const key = (launcher ?? attached ?? video ?? evalVideo)![1];
   try {
     const id = key === undefined ? null : decodeURIComponent(key);
     if (video) return await videoRoute(request, id!, video[2]!, ctx);
+    if (evalVideo) return await evalVideoRoute(request, id!, evalVideo[2]!, ctx);
     if (launcher) return await launcherRoute(request, id, ctx);
     return attachedRoute(request, id, await body(request), ctx);
   } catch (error) {

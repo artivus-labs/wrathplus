@@ -45,7 +45,7 @@ fn the_goal_runner_plays_on_without_services_and_asks_once_a_zone() {
         .run(
             "asks = 0 local real = AgentServices \
              AgentServices = function(...) asks = asks + 1 return real(...) end \
-             units = { wolf } Goals.on = true",
+             wolf.x, wolf.distance = 2, 2 units = { wolf } Goals.on = true",
         )
         .unwrap();
     ticks(&mut script, 30.0);

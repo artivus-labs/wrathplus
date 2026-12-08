@@ -144,6 +144,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if (wow_light.fog_color.w > 0.5 && wow_params.fog.x > 0.5) {
         let denom = max(wow_light.fog_params.y - wow_light.fog_params.x, 0.001);
         var factor = clamp((wow_light.fog_params.y - in.view_z) / denom, 0.0, 1.0);
+        // Plus only: same bounded height-density and horizon-convergent law as world surfaces.
         if (wow_light.fog_params.z > 0.5) {
             let uv = (in.clip_position.xy - view.viewport.xy) / view.viewport.zw;
             let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, in.clip_position.z, 1.0);
@@ -151,8 +152,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             let position = homogeneous.xyz / homogeneous.w;
             let distance = length(position - view.world_position.xyz);
             let midpoint_y = 0.5 * (position.y + view.world_position.y);
-            let density = exp(clamp(-wow_light.wmo_fog_params.w * (midpoint_y - wow_light.wmo_fog_params.z), -4.0, 4.0));
-            factor = exp(-max(distance - wow_light.fog_params.x, 0.0) * 3.0 / denom * density);
+            let density = exp(clamp(-wow_light.wmo_fog_params.w * (midpoint_y - wow_light.wmo_fog_params.z), -0.45, 0.45));
+            let t = clamp((distance - wow_light.fog_params.x) / denom, 0.0, 1.0);
+            let horizon_fade = 1.0 - smoothstep(0.70, 1.0, t);
+            factor = clamp(exp(-t * 1.65 * density) * horizon_fade, 0.0, 1.0);
         }
         var fog_rgb = wow_light.fog_color.xyz;
         if (wow_params.fog.x > 1.5 && wow_params.fog.x < 2.5) { fog_rgb = vec3<f32>(0.0); }

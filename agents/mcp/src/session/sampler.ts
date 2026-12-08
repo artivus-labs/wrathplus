@@ -1,0 +1,406 @@
+// Periodic client sampler feeding `SessionWriter` over the WrathPlus control port: reads
+// `/status` (world coords, zone/area ids, player state), one stock-API Lua chunk (guid, XP,
+// money, quest log, server-confirmed completed quests) and `/events` (deaths, own chat).
+
+import type { SamplePort } from "../scorecard.ts";
+import type { TraceChatKind, TraceTarget } from "./format.ts";
+import { PLAYER_CHAT_EVENTS } from "./gate.ts";
+import type { SessionSample, SessionWriter } from "./writer.ts";
+
+/** Stock-API Lua read: character identity, unit state, quest log and server-confirmed completed
+ *  quests (`GetQuestsCompleted`). Triggers `QueryQuestsCompleted` when asked. */
+export function buildSampleLua(queryQuests: boolean): string {
+  return `
+local ok_q = GetQuestsCompleted ~= nil
+if ${queryQuests ? "true" : "false"} and QueryQuestsCompleted then QueryQuestsCompleted() end
+local completed = nil
+if ok_q then
+  local raw = GetQuestsCompleted()
+  if type(raw) == "table" then
+    completed = {}
+    for k, v in pairs(raw) do if v and type(k) == "number" then completed[#completed + 1] = k end end
+    table.sort(completed)
+  end
+end
+local quests = {}
+for i = 1, 100 do
+  local title, _, _, _, header, _, complete, _, id = GetQuestLogTitle(i)
+  if title == nil then break end
+  if not header and type(id) == "number" then
+    local st = complete == 1 and 1 or (complete == -1 and -1 or 0)
+    quests[#quests + 1] = { i, id, st }
+  end
+end
+local target = nil
+if UnitExists and UnitExists("target") then
+  if UnitIsPlayer and UnitIsPlayer("target") then
+    target = { kind = "player" }
+  else
+    local tmax = UnitHealthMax("target") or 0
+    local hpPct = tmax > 0 and math.floor(((UnitHealth("target") or 0) * 100) / tmax) or nil
+    target = { kind = "creature", hpPct = hpPct }
+  end
+end
+local nearbyPlayers = {}
+if AgentNearby then
+  for _, u in ipairs(AgentNearby(100) or {}) do
+    if u.kind == "player" and u.guid and u.name then
+      nearbyPlayers[#nearbyPlayers + 1] = { guid = u.guid, name = u.name }
+    end
+  end
+end
+local _, raceToken = UnitRace("player")
+local _, classToken = UnitClass("player")
+return {
+  guid = UnitGUID and UnitGUID("player") or nil,
+  name = UnitName("player"),
+  race = raceToken,
+  class = classToken,
+  hp = UnitHealth("player"),
+  hpMax = UnitHealthMax("player"),
+  pw = UnitPower("player"),
+  pwMax = UnitPowerMax("player"),
+  pwType = UnitPowerType("player"),
+  level = UnitLevel("player"),
+  xp = UnitXP("player"),
+  xpMax = UnitXPMax("player"),
+  money = GetMoney and GetMoney() or nil,
+  combat = UnitAffectingCombat("player") and true or false,
+  mounted = IsMounted and (IsMounted() and true or false) or false,
+  taxi = UnitOnTaxi and (UnitOnTaxi("player") and true or false) or false,
+  dead = UnitIsDead and (UnitIsDead("player") and true or false) or (UnitIsDeadOrGhost("player") and true or false),
+  ghost = UnitIsGhost and (UnitIsGhost("player") and true or false) or false,
+  resting = IsResting and (IsResting() and true or false) or false,
+  quests = quests,
+  completed = completed,
+  target = target,
+  nearbyPlayers = nearbyPlayers,
+}`;
+}
+
+interface ClientStatus {
+  in_world?: boolean;
+  player?: {
+    name?: string;
+    race?: string;
+    class?: string;
+    level?: number;
+    health?: number;
+    health_max?: number;
+    power?: number;
+    power_max?: number;
+    dead?: boolean;
+    combat?: boolean;
+  } | null;
+  world?: {
+    map?: number;
+    x?: number;
+    y?: number;
+    z?: number;
+    facing?: number;
+    area_id?: number | null;
+    zone_id?: number | null;
+  } | null;
+}
+
+interface LuaSnapshot {
+  guid?: string | null;
+  name?: string | null;
+  race?: string | null;
+  class?: string | null;
+  hp?: number | null;
+  hpMax?: number | null;
+  pw?: number | null;
+  pwMax?: number | null;
+  pwType?: number | null;
+  level?: number | null;
+  xp?: number | null;
+  xpMax?: number | null;
+  money?: number | null;
+  combat?: boolean;
+  mounted?: boolean;
+  taxi?: boolean;
+  dead?: boolean;
+  ghost?: boolean;
+  resting?: boolean;
+  quests?: number[][];
+  completed?: number[] | null;
+  target?: TraceTarget | null;
+  nearbyPlayers?: { guid?: string | null; name?: string | null }[];
+}
+
+interface EventEntry {
+  seq?: number;
+  event?: string;
+  args?: unknown[];
+}
+
+const CHAT_EVENTS: Record<string, TraceChatKind> = {
+  CHAT_MSG_SAY: "say",
+  CHAT_MSG_PARTY: "party",
+  CHAT_MSG_PARTY_LEADER: "party",
+  CHAT_MSG_RAID: "raid",
+  CHAT_MSG_RAID_LEADER: "raid",
+  CHAT_MSG_YELL: "yell",
+  CHAT_MSG_EMOTE: "emote",
+};
+
+export interface SessionSamplerOptions {
+  port: SamplePort;
+  writer: SessionWriter;
+  /** Sampling cadence in ms (default 2000). */
+  intervalMs?: number;
+  /** Query `QueryQuestsCompleted()` every N ticks (default 5 = ~10 s) plus on quest events. */
+  questQueryEvery?: number;
+  /** On a brand-new character (like an eval start), treat even first-tick completed quests as gains. */
+  freshCharacter?: boolean;
+  now?: () => number;
+  log?: (msg: string) => void;
+}
+
+export class SessionSampler {
+  readonly #port: SamplePort;
+  readonly #writer: SessionWriter;
+  readonly #intervalMs: number;
+  readonly #questQueryEvery: number;
+  readonly #freshCharacter: boolean;
+  readonly #now: () => number;
+  readonly #log: (msg: string) => void;
+
+  #timer: ReturnType<typeof setInterval> | undefined;
+  #inFlight: Promise<boolean> | undefined;
+  #stopped = false;
+  #cursor: number | undefined;
+  #eventsCount = 0;
+  #tickCount = 0;
+  #needQuestQuery = true;
+  #questQueryReplied = false;
+  #knownCompleted: Set<number> | null = null;
+
+  constructor(options: SessionSamplerOptions) {
+    this.#port = options.port;
+    this.#writer = options.writer;
+    this.#intervalMs = options.intervalMs ?? 2_000;
+    this.#questQueryEvery = Math.max(1, options.questQueryEvery ?? 5);
+    this.#freshCharacter = options.freshCharacter ?? false;
+    this.#now = options.now ?? Date.now;
+    this.#log = options.log ?? (() => {});
+  }
+
+  start(): void {
+    if (this.#timer || this.#stopped) return;
+    void this.tick();
+    this.#timer = setInterval(() => {
+      void this.tick();
+    }, this.#intervalMs);
+    this.#timer.unref?.();
+  }
+
+  async stop(options?: number | { timeoutMs?: number; finalSample?: boolean; onTimeout?: () => void }): Promise<void> {
+    const opts = typeof options === "number" ? { timeoutMs: options } : (options ?? {});
+    const timeoutMs = opts.timeoutMs ?? 1_500;
+    if (this.#timer) {
+      clearInterval(this.#timer);
+      this.#timer = undefined;
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    const awaitBounded = async (p: Promise<unknown>): Promise<boolean> => {
+      const remaining = Math.max(1, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          p.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              opts.onTimeout?.();
+              resolve();
+            }, remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      return !timedOut;
+    };
+
+    if (this.#inFlight) {
+      const finished = await awaitBounded(this.#inFlight);
+      if (!finished) {
+        this.#stopped = true;
+        return;
+      }
+    }
+
+    if (opts.finalSample && !this.#stopped && !this.#writer.closed) {
+      await awaitBounded(this.tick());
+    }
+    this.#stopped = true;
+  }
+
+  /** Take one sample; overlapping calls return the in-flight tick. */
+  tick(): Promise<boolean> {
+    if (this.#stopped) return Promise.resolve(false);
+    if (this.#inFlight) return this.#inFlight;
+    this.#inFlight = this.#runTick().finally(() => {
+      this.#inFlight = undefined;
+    });
+    return this.#inFlight;
+  }
+
+  async #runTick(): Promise<boolean> {
+    if (this.#stopped || this.#writer.closed) return false;
+    try {
+      const status = (await this.#port.status()) as ClientStatus | null;
+      if (!status || !status.in_world || !status.player) return false;
+
+      // Poll UI events for quest completion triggers, QUEST_QUERY_COMPLETE and chat.
+      const evResp = (await this.#port.events({
+        ...(this.#cursor !== undefined ? { since: this.#cursor } : {}),
+        names: ["QUEST_", "PLAYER_DEAD", "CHAT_MSG_"],
+        limit: 200,
+      })) as { events?: EventEntry[]; next?: number } | null;
+      const evs = Array.isArray(evResp?.events) ? evResp.events : [];
+      if (typeof evResp?.next === "number") this.#cursor = evResp.next;
+      this.#eventsCount += evs.length;
+
+      let sawQuestEvent = false;
+      let sawQueryComplete = false;
+      const chat: [TraceChatKind, string][] = [];
+      const foreignPlayers: { guid?: string | null; name?: string | null }[] = [];
+      const selfName = status.player.name ?? null;
+      for (const e of evs) {
+        if (e.event === "QUEST_FINISHED" || e.event === "QUEST_LOG_UPDATE") sawQuestEvent = true;
+        if (e.event === "QUEST_QUERY_COMPLETE") sawQueryComplete = true;
+        const kind = e.event ? CHAT_EVENTS[e.event] : undefined;
+        const isPlayerChat = Boolean(e.event && PLAYER_CHAT_EVENTS.has(e.event));
+        if (isPlayerChat && Array.isArray(e.args) && typeof e.args[0] === "string") {
+          const sender = typeof e.args[1] === "string" ? e.args[1] : null;
+          if (kind && selfName && sender === selfName) {
+            chat.push([kind, e.args[0]]);
+          } else if (sender && (!selfName || sender !== selfName)) {
+            // Optional guid arg in 3.3.5a CHAT_MSG_* (arg12 in 1-based Lua = index 11).
+            const guid = typeof e.args[11] === "string" ? e.args[11] : undefined;
+            foreignPlayers.push({ name: sender, ...(guid ? { guid } : {}) });
+          }
+        }
+      }
+      if (sawQueryComplete) this.#questQueryReplied = true;
+
+      this.#tickCount++;
+      const doQuery = this.#needQuestQuery || sawQuestEvent || this.#tickCount % this.#questQueryEvery === 0;
+      this.#needQuestQuery = false;
+
+      const luaResp = (await this.#port.lua(buildSampleLua(doQuery))) as { ok?: boolean; values?: unknown[] } | null;
+      const snap = (luaResp?.ok && Array.isArray(luaResp.values) ? luaResp.values[0] : null) as LuaSnapshot | null;
+
+      // Never fold character-dependent /status fallbacks when /lua failed or returned no GUID.
+      if (!luaResp?.ok || !snap || typeof snap.guid !== "string" || snap.guid.length === 0) {
+        this.#log("session sample skipped: Lua snapshot unavailable or missing character GUID");
+        return false;
+      }
+
+      // Guard against a character switch between /status and /lua: never fold mixed data.
+      if (snap.name && status.player.name && snap.name !== status.player.name) {
+        this.#log(`session sample skipped: character changed mid-tick (${status.player.name} -> ${snap.name})`);
+        return false;
+      }
+
+      if (Array.isArray(snap?.nearbyPlayers)) {
+        for (const p of snap.nearbyPlayers) foreignPlayers.push(p);
+      }
+      if (foreignPlayers.length > 0) this.#writer.notePlayers(foreignPlayers);
+
+      // Compute newly server-confirmed completed quests.
+      // QueryQuestsCompleted() is async: for non-fresh sessions, never establish an empty
+      // baseline before the initial QUEST_QUERY_COMPLETE response has arrived, or historical
+      // completions would be misclassified as earned during this session.
+      const qdone: number[] = [];
+      if (snap?.completed && Array.isArray(snap.completed)) {
+        if (this.#freshCharacter) {
+          if (this.#knownCompleted === null) this.#knownCompleted = new Set();
+          for (const id of snap.completed) {
+            if (!this.#knownCompleted.has(id)) {
+              this.#knownCompleted.add(id);
+              qdone.push(id);
+            }
+          }
+        } else if (this.#questQueryReplied) {
+          if (this.#knownCompleted === null) {
+            this.#knownCompleted = new Set(snap.completed);
+          } else {
+            for (const id of snap.completed) {
+              if (!this.#knownCompleted.has(id)) {
+                this.#knownCompleted.add(id);
+                qdone.push(id);
+              }
+            }
+          }
+        }
+      }
+
+      const w = status.world;
+      const pos =
+        w &&
+        typeof w.map === "number" &&
+        typeof w.x === "number" &&
+        typeof w.y === "number" &&
+        typeof w.z === "number"
+          ? { map: w.map, x: w.x, y: w.y, z: w.z, o: typeof w.facing === "number" ? w.facing : 0 }
+          : null;
+
+      const sample: SessionSample = {
+        ts: Math.trunc(this.#now()),
+        character: snap?.guid
+          ? {
+              guid: snap.guid,
+              name: snap.name ?? status.player.name ?? null,
+              race: snap.race ?? status.player.race ?? null,
+              class: snap.class ?? status.player.class ?? null,
+            }
+          : null,
+        pos,
+        state: {
+          hp: snap?.hp ?? status.player.health ?? null,
+          hpMax: snap?.hpMax ?? status.player.health_max ?? null,
+          pw: snap?.pw ?? status.player.power ?? null,
+          pwMax: snap?.pwMax ?? status.player.power_max ?? null,
+          pwType: snap?.pwType ?? null,
+          level: snap?.level ?? status.player.level ?? null,
+          xp: snap?.xp ?? null,
+          xpMax: snap?.xpMax ?? null,
+          combat: snap?.combat ?? status.player.combat ?? false,
+          mounted: snap?.mounted ?? false,
+          taxi: snap?.taxi ?? false,
+          dead: snap?.dead ?? status.player.dead ?? false,
+          ghost: snap?.ghost ?? false,
+          resting: snap?.resting ?? false,
+          zone: w?.zone_id ?? null,
+          area: w?.area_id ?? null,
+          target: snap?.target ?? null,
+        },
+        sheet: {
+          money: snap?.money ?? null,
+          quests: Array.isArray(snap?.quests) ? snap.quests : null,
+        },
+        ...(qdone.length > 0 ? { qdone } : {}),
+        ...(chat.length > 0 ? { chat } : {}),
+        stream: { connected: true, events: this.#eventsCount, seq: this.#cursor ?? 0 },
+      };
+
+      if (this.#stopped || this.#writer.closed) return false;
+      this.#writer.observeSample(sample);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#log(`session sample skipped: ${msg}`);
+      if (msg.includes("character switch refused") && this.#timer) {
+        clearInterval(this.#timer);
+        this.#timer = undefined;
+      }
+      return false;
+    }
+  }
+}

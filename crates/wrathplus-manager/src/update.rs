@@ -5,6 +5,11 @@ impl Manager {
         match message {
             Message::Server(input) => return self.server_update(input),
             Message::Agents(input) => return self.agents_update(input),
+            Message::Experience(input) => {
+                if let Some(msg) = self.experience.apply(input, &self.config) {
+                    self.record(msg);
+                }
+            }
             Message::Modules(input) => return self.module_update(input),
             Message::ModuleConfig(input) => return self.config_update(input),
             Message::ToggleBuildLog => self.build_feedback.expanded = !self.build_feedback.expanded,
@@ -176,6 +181,9 @@ impl Manager {
             }
             Message::Navigate(page) => {
                 self.page = page;
+                if page == Page::Client {
+                    self.experience.refresh(&self.config);
+                }
                 if page == Page::Server {
                     self.load_server();
                 }
@@ -202,6 +210,7 @@ impl Manager {
                 self.addon_settings = addons::Settings::default();
                 self.addon_entries.clear();
                 self.refresh_addons();
+                self.experience.refresh(&self.config);
                 self.preflight = None;
                 self.validated = false;
             }

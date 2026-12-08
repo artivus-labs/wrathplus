@@ -151,3 +151,36 @@ fn hand_in_cost_prices_the_first_eligible_quest_that_execution_visits() {
         "hand_in_quests"
     );
 }
+
+#[test]
+fn zero_objective_talk_quest_with_hand_in_poi_is_ready_and_planned() {
+    let script = goals();
+    // Build 12340's GetQuestLogTitle returns complete = nil for bare talk/class-intro quests
+    // (like Warrior level-10 "Elanaria"), while AgentQuestPOI returns the objective = -1 hand-in.
+    script
+        .run(
+            "LOG = { \
+               { id = 1684, title = 'Elanaria', level = 12, complete = false, objectives = {} }, \
+               { id = 9999, title = 'Explore Something', level = 12, complete = false, objectives = {} } \
+             } \
+             AgentQuestPOI = function(id) \
+               if id == 1684 then return { { objective = -1, map = 0, x = 200, y = 100 } } end \
+               return {} \
+             end",
+        )
+        .unwrap();
+    assert_eq!(
+        text(
+            &script,
+            "local l = Quests.list() return tostring(l[1].complete) .. ' ' .. tostring(l[2].complete)"
+        ),
+        "true false"
+    );
+    assert!(script
+        .eval::<bool>("return Goals.facts().quest_ready")
+        .unwrap());
+    assert_eq!(
+        text(&script, "return plan_of('progress')"),
+        "hand_in_quests"
+    );
+}

@@ -12,14 +12,21 @@ function when(name: string): string {
   return at.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-/** The agent's clips (state home, recordings/<agent>/): play one here, download or delete it. */
-export function Recordings(p: { id: string; rec: RecordingsAnswer | undefined; onChange: () => void }) {
+/** The agent's (or eval run's) clips: play one here, download or delete it. */
+export function Recordings(p: {
+  id: string;
+  rec: RecordingsAnswer | undefined;
+  onChange: () => void;
+  clipUrl?: (id: string, name: string, download?: boolean) => string;
+  deleteClip?: (id: string, name: string) => Promise<unknown>;
+}) {
   const [playing, setPlaying] = createSignal<string | null>(null);
   const [error, setError] = createSignal<string | null>(null);
+  const clipUrl = (name: string, download = false) => (p.clipUrl ?? api.clip)(p.id, name, download);
   async function remove(name: string) {
     if (!confirm(`Delete the clip of ${when(name)}?`)) return;
     try {
-      await api.deleteClip(p.id, name);
+      await (p.deleteClip ?? api.deleteClip)(p.id, name);
       if (playing() === name) setPlaying(null);
       setError(null);
     } catch (e) {
@@ -51,11 +58,11 @@ export function Recordings(p: { id: string; rec: RecordingsAnswer | undefined; o
                 </button>
                 <span class="clip-name">{when(clip.name)}</span>
                 <span class="dim small num">{size(clip.bytes)}</span>
-                <a class="icon-btn" href={api.clip(p.id, clip.name, true)} download={clip.name} title="Download"><Icon name="download" size={14} /></a>
+                <a class="icon-btn" href={clipUrl(clip.name, true)} download={clip.name} title="Download"><Icon name="download" size={14} /></a>
                 <button class="icon-btn" onClick={() => void remove(clip.name)} title="Delete"><Icon name="trash" size={14} /></button>
               </div>
               <Show when={playing() === clip.name}>
-                <video class="clip-video" src={api.clip(p.id, clip.name)} controls autoplay playsinline />
+                <video class="clip-video" src={clipUrl(clip.name)} controls autoplay playsinline />
               </Show>
             </li>
           )}</For>

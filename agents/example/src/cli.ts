@@ -20,13 +20,16 @@ import { parseArgs } from "node:util";
 import { clipName, ffmpegBinary, maxSeconds, recordingsDir, startRecording } from "../../console/server/recordings.ts";
 import { effectiveSettings } from "./agent-config.ts";
 import { ensureBuilt, serveDashboard, targets, tokenFor } from "./dashboard.ts";
+import { evalCommand } from "./evals/cli.ts";
 import { claudeAuth, envFile, loadEnv } from "./env.ts";
 import { runAgent, type Config } from "./index.ts";
 import { sendNote } from "./outside.ts";
 import {
+  acquireClientLock,
   agentDir,
   answering,
   clearRunning,
+  clientLockOf,
   addAgent,
   clientBinary,
   findAgent,
@@ -50,6 +53,7 @@ const usage = () => `Usage:
   bun run agent note <name> <text...>
   bun run agent dashboard [--port 17900]
   bun run agent record <name> [--seconds 30] [--out clip.mp4] [--scale 1]
+  bun run agent eval <run|list|score> [options]
 
 Agents are shared with the Manager's Agents page. Keys: ${envFile()}`;
 
@@ -87,78 +91,123 @@ async function run(argv: string[]): Promise<void> {
   const agent = findAgent(loadAgents(home), name);
   if (!agent) throw new Error(`No agent "${name}": bun run agent add <name> (bun run agent list).`);
   if (runningOf(home, agent)) throw new Error(`${agent.name} is already being driven by another example agent.`);
+  const existingLock = clientLockOf(home, urlOf(agent));
+  if (existingLock) throw new Error(`${agent.name} is already owned by ${existingLock.owner} (pid ${existingLock.pid}).`);
   const token = tokenOf(home, agent);
   // What the console shows for this agent is what runs: its run's template, its agent.json, then
   // these flags (`effectiveSettings`).
   const settings = effectiveSettings(home, agent.account, { harness: "example", model: values.model, goal: goalWords.join(" ") });
   const model = settings.model!;
 
-  // Its client: the one already running (started from the Manager), or a new one that stops with us.
-  let client = (await answering(agent, token)) ? undefined : startClient(home, agent, values.character);
+  const releaseLock = acquireClientLock(home, urlOf(agent), { owner: `example:${model}`, agentId: agent.account });
+  let client: ReturnType<typeof startClient> | undefined;
+  let keepClientTask: Promise<void> | undefined;
   const abortController = new AbortController();
-  const stop = () => {
-    abortController.abort();
+  let signaled: NodeJS.Signals | undefined;
+  let released = false;
+  const releaseOwnership = () => {
+    if (released) return;
+    released = true;
     client?.kill();
+    client = undefined;
     clearRunning(home, agent);
+    releaseLock();
   };
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.on(signal, () => {
-      stop();
-      process.exit(130);
-    });
-  }
-  process.on("exit", () => client?.kill());
-
-  // A client we started is kept up: dropped back to the login screen (a disconnect) or exited, it
-  // is restarted into the same character, so the planner carries on instead of waiting on a dead
-  // session it has no credentials to revive.
-  async function keepClient(): Promise<void> {
-    let character = values.character;
-    let wasInWorld = false;
-    while (!abortController.signal.aborted && client) {
-      await Bun.sleep(15_000);
-      if (abortController.signal.aborted || !client) return;
-      const status = await answering(agent!, token);
-      if (status?.in_world) {
-        wasInWorld = true;
-        character = (status.player as { name?: string } | undefined)?.name ?? character;
+  const onExit = () => client?.kill();
+  const signalHandlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((sig) => {
+    const handler = () => {
+      if (signaled) {
+        releaseOwnership();
+        process.exit(130);
       }
-      const exited = client.exitCode !== null || client.signalCode !== null;
-      if (!needsRestart(status, wasInWorld, exited)) continue;
-      console.log(`${agent!.name}'s client ${exited ? "exited" : "was disconnected"}; restarting it...`);
-      client.kill();
-      await client.exited;
-      client = startClient(home, agent!, character);
-      try {
-        await waitReady(agent!, token, client, log);
-      } catch (error) {
-        console.log(`Restart did not reach the world: ${(error as Error).message}`);
+      signaled = sig;
+      abortController.abort();
+    };
+    process.on(sig, handler);
+    return [sig, handler] as const;
+  });
+  process.on("exit", onExit);
+  const sleepAbortable = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (abortController.signal.aborted) return resolve();
+      const timer = setTimeout(() => {
+        abortController.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      abortController.signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+  try {
+    // Its client: the one already running (started from the Manager), or a new one that stops with us.
+    const alreadyUp = await answering(agent, token, abortController.signal);
+    if (abortController.signal.aborted) return;
+    client = alreadyUp ? undefined : startClient(home, agent, values.character);
+
+    // A client we started is kept up: dropped back to the login screen (a disconnect) or exited, it
+    // is restarted into the same character, so the planner carries on instead of waiting on a dead
+    // session it has no credentials to revive.
+    async function keepClient(): Promise<void> {
+      let character = values.character;
+      let wasInWorld = false;
+      while (!abortController.signal.aborted && client) {
+        await sleepAbortable(15_000);
+        if (abortController.signal.aborted || !client) return;
+        const status = await answering(agent!, token, abortController.signal);
+        if (abortController.signal.aborted || !client) return;
+        if (status?.in_world) {
+          wasInWorld = true;
+          character = (status.player as { name?: string } | undefined)?.name ?? character;
+        }
+        const exited = client.exitCode !== null || client.signalCode !== null;
+        if (!needsRestart(status, wasInWorld, exited)) continue;
+        console.log(`${agent!.name}'s client ${exited ? "exited" : "was disconnected"}; restarting it...`);
+        client.kill();
+        await client.exited;
+        if (abortController.signal.aborted) return;
+        client = startClient(home, agent!, character);
+        try {
+          await waitReady(agent!, token, client, log, 120_000, abortController.signal);
+        } catch (error) {
+          if (!abortController.signal.aborted) {
+            console.log(`Restart did not reach the world: ${(error as Error).message}`);
+          }
+        }
       }
     }
-  }
-  const log = join(agentDir(home, agent.account), "client.log");
-  if (client) {
-    console.log(`Starting ${agent.name}'s client (${clientBinary(home)})...`);
-    await waitReady(agent, token, client, log);
-    void keepClient();
-  } else {
-    console.log(`${agent.name}'s client is already running; driving it.`);
-  }
+    const log = join(agentDir(home, agent.account), "client.log");
+    if (client) {
+      console.log(`Starting ${agent.name}'s client (${clientBinary(home)})...`);
+      await waitReady(agent, token, client, log, 120_000, abortController.signal);
+      if (abortController.signal.aborted) return;
+      keepClientTask = keepClient().catch(() => undefined);
+    } else {
+      console.log(`${agent.name}'s client is already running; driving it.`);
+    }
 
-  const config: Config = {
-    url: urlOf(agent),
-    token,
-    goal: settings.goal!,
-    model,
-    checkInSeconds: Number(process.env.WRATHPLUS_AGENT_CHECKIN_SECONDS ?? 0),
-  };
-  markRunning(home, agent, { pid: process.pid, port: agent.port, model, goal: config.goal, started: new Date().toISOString() });
-  console.log(`Watch: ${viewOf(home, agent)}`);
-  console.log(`Planner: ${model} via ${claudeAuth()}; fast tier: ${process.env.TYPESAFE_API_KEY ? "Jev" : "off (no TYPESAFE_API_KEY)"}\n`);
-  try {
-    await runAgent(config, { abortController, notesHome: join(agentDir(home, agent.account), "notes") });
+    const config: Config = {
+      url: urlOf(agent),
+      token,
+      goal: settings.goal!,
+      model,
+      checkInSeconds: Number(process.env.WRATHPLUS_AGENT_CHECKIN_SECONDS ?? 0),
+    };
+    markRunning(home, agent, { pid: process.pid, port: agent.port, model, goal: config.goal, started: new Date().toISOString() });
+    console.log(`Watch: ${viewOf(home, agent)}`);
+    console.log(`Planner: ${model} via ${claudeAuth()}; fast tier: ${process.env.TYPESAFE_API_KEY ? "Jev" : "off (no TYPESAFE_API_KEY)"}\n`);
+    await runAgent(config, { abortController, notesHome: join(agentDir(home, agent.account), "notes"), stateHome: home, ownsLock: true });
+  } catch (error) {
+    if (!signaled) throw error;
   } finally {
-    stop();
+    abortController.abort();
+    if (keepClientTask) await keepClientTask;
+    releaseOwnership();
+    for (const [sig, handler] of signalHandlers) process.off(sig, handler);
+    process.off("exit", onExit);
+    if (signaled) process.exitCode = 130;
   }
 }
 
@@ -226,6 +275,8 @@ async function main(): Promise<void> {
     case "record":
       console.log(await record(rest));
       return;
+    case "eval":
+      return evalCommand(rest);
     case "dashboard": {
       const { values } = parseArgs({ args: rest, options: { port: { type: "string" } } });
       ensureBuilt();
@@ -239,8 +290,12 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  main().catch((error) => {
-    console.error(error instanceof Error ? error.message : error);
-    process.exit(1);
-  });
+  main()
+    .then(() => {
+      if (process.exitCode !== undefined) process.exit(process.exitCode);
+    })
+    .catch((error) => {
+      console.error(error instanceof Error ? error.message : error);
+      process.exit(1);
+    });
 }

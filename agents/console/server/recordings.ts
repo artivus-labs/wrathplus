@@ -45,9 +45,8 @@ export function clipName(dir: string, at = new Date()): string {
 
 export interface Clip { name: string; bytes: number; created: string }
 
-/** An agent's finished clips, newest first. */
-export function listClips(home: string, agent: string): Clip[] {
-  const dir = recordingsDir(home, agent);
+/** Finished clips inside an explicit directory, newest first. */
+export function listClipsInDir(dir: string): Clip[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((f) => CLIP.test(f))
@@ -58,11 +57,29 @@ export function listClips(home: string, agent: string): Clip[] {
     .sort((a, b) => b.name.localeCompare(a.name));
 }
 
+/** An agent's finished clips, newest first. */
+export function listClips(home: string, agent: string): Clip[] {
+  return listClipsInDir(recordingsDir(home, agent));
+}
+
+/** A finished clip's path inside `dir`, or null for a name that is not a clip filename. */
+export function clipFileInDir(dir: string, name: string): string | null {
+  if (!CLIP.test(name)) return null;
+  const file = join(dir, name);
+  return existsSync(file) ? file : null;
+}
+
 /** A finished clip's path, or null for a name that is not one (nothing outside the folder). */
 export function clipFile(home: string, agent: string, name: string): string | null {
-  if (!CLIP.test(name) || !AGENT.test(agent)) return null;
-  const file = join(recordingsDir(home, agent), name);
-  return existsSync(file) ? file : null;
+  if (!AGENT.test(agent)) return null;
+  return clipFileInDir(recordingsDir(home, agent), name);
+}
+
+export function deleteClipInDir(dir: string, name: string): boolean {
+  const file = clipFileInDir(dir, name);
+  if (!file) return false;
+  unlinkSync(file);
+  return true;
 }
 
 export function deleteClip(home: string, agent: string, name: string): boolean {
@@ -72,21 +89,29 @@ export function deleteClip(home: string, agent: string, name: string): boolean {
   return true;
 }
 
+function sweepDirPartials(dir: string, olderThanMs: number): number {
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) return 0;
+  let swept = 0;
+  for (const f of readdirSync(dir).filter((f) => f.endsWith(".mp4.part"))) {
+    const file = join(dir, f);
+    if (Date.now() - statSync(file).mtimeMs > olderThanMs) {
+      unlinkSync(file);
+      swept++;
+    }
+  }
+  return swept;
+}
+
 /** Remove `.part` files nobody has written to for a minute: a recorder that died. */
 export function sweepPartials(home: string, olderThanMs = 60_000): number {
-  const root = join(home, "recordings");
-  if (!existsSync(root)) return 0;
   let swept = 0;
-  for (const agent of readdirSync(root)) {
-    const dir = join(root, agent);
-    if (!statSync(dir).isDirectory()) continue;
-    for (const f of readdirSync(dir).filter((f) => f.endsWith(".mp4.part"))) {
-      const file = join(dir, f);
-      if (Date.now() - statSync(file).mtimeMs > olderThanMs) {
-        unlinkSync(file);
-        swept++;
-      }
-    }
+  const root = join(home, "recordings");
+  if (existsSync(root)) {
+    for (const agent of readdirSync(root)) swept += sweepDirPartials(join(root, agent), olderThanMs);
+  }
+  const evalsRoot = join(home, "evals");
+  if (existsSync(evalsRoot)) {
+    for (const runId of readdirSync(evalsRoot)) swept += sweepDirPartials(join(evalsRoot, runId, "recordings"), olderThanMs);
   }
   return swept;
 }
@@ -339,14 +364,19 @@ export class Recorder {
     sweepPartials(home);
   }
 
-  /** Start recording `agent`; why not as a string. */
-  start(agent: string, source: Source, asked: { seconds?: number; scale?: number }): Recording | string {
-    if (this.active.has(agent)) return "This agent is already being recorded.";
+  /** Start recording `agent` (or a scoped key with explicit `dir`); why not as a string. */
+  start(
+    agent: string,
+    source: Source,
+    asked: { seconds?: number; scale?: number; dir?: string; keepAlive?: () => boolean; checkMs?: number },
+  ): Recording | string {
+    if (this.active.has(agent)) return "This stream is already being recorded.";
+    if (asked.keepAlive && !asked.keepAlive()) return "The stream is no longer active.";
     const ffmpeg = ffmpegBinary(this.env);
     if (!ffmpeg) return "ffmpeg was not found: install it (brew install ffmpeg) or set WRATHPLUS_FFMPEG.";
     const limit = maxSeconds(this.env);
     const seconds = Math.min(limit, Math.max(1, Math.round(asked.seconds ?? limit)));
-    const dir = recordingsDir(this.home, agent);
+    const dir = asked.dir ?? recordingsDir(this.home, agent);
     mkdirSync(dir, { recursive: true });
     try {
       const free = statfsSync(dir);
@@ -357,7 +387,23 @@ export class Recorder {
     const recording = startRecording(source, join(dir, clipName(dir)), { seconds, scale: asked.scale, ffmpeg });
     this.active.set(agent, recording);
     this.ended.delete(agent);
+    let keepTimer: ReturnType<typeof setInterval> | undefined;
+    if (asked.keepAlive) {
+      keepTimer = setInterval(() => {
+        if (!asked.keepAlive!()) {
+          if (keepTimer) {
+            clearInterval(keepTimer);
+            keepTimer = undefined;
+          }
+          recording.stop();
+        }
+      }, asked.checkMs ?? 250);
+    }
     void recording.done.then((result) => {
+      if (keepTimer) {
+        clearInterval(keepTimer);
+        keepTimer = undefined;
+      }
       this.active.delete(agent);
       this.ended.set(agent, result);
     });

@@ -158,9 +158,14 @@ local function about(corpse)
   return #out > 0 and table.concat(out, ", ") or "none in sight"
 end
 
+local function moving()
+  local s = AgentWalk().status
+  return s == "walking" or s == "routing"
+end
+
 -- Walk to `p` (once, and again when that walk ended short of it).
 local function walk_to(now, p)
-  if not to_healer or (AgentWalk().status ~= "walking" and now - to_healer >= 3) then
+  if not to_healer or (not moving() and now - to_healer >= 3) then
     to_healer = now
     p.walks = (p.walks or 0) + 1
     AgentMoveTo(p.x, p.y, p.z)
@@ -190,7 +195,7 @@ local function use_healer(now, corpse)
     end
     local g = graves[1]
     -- Arrived with no healer in sight, or the last walk there ended short of it: the next one.
-    local stopped = AgentWalk().status ~= "walking"
+    local stopped = not moving()
     local gave_up = stopped and (not to_healer or now - to_healer >= 3)
     while g and ((stopped and me and far(me, g) <= AT_GRAVE) or (gave_up and (g.walks or 0) >= WALKS)) do
       table.remove(graves, 1)
@@ -225,8 +230,7 @@ local function ghost(now)
   if not spot or far(spot, corpse) > reach then spot = choose_spot(corpse, foes, reach, clear) end
   local to_corpse = far(me, corpse)
   if to_corpse > reach or far(me, spot) > 6 then
-    local walk = AgentWalk()
-    if walk.status ~= "walking" then AgentMoveTo(spot.x, spot.y, spot.z) end
+    if not moving() then AgentMoveTo(spot.x, spot.y, spot.z) end
     -- The time spent near the corpse without reaching the spot (the run there is not counted).
     if to_corpse <= reach then spot.started = spot.started or now end
     if spot.started and now - spot.started > 60 then
