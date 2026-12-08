@@ -54,6 +54,8 @@ pub(super) struct FedParty {
     saved_receipts: usize,
     native_ready_forwarded: usize,
     raid_targets: [u64; 8],
+    /// `PLAYER_ROLES_ASSIGNED`'s immediate and deferred signals answered.
+    roles: (u32, u32),
     /// Native packet-time list receipts already forwarded to this VM.
     native_lists_seen: usize,
 }
@@ -381,7 +383,7 @@ pub(super) fn feed_party(
                 members.push(wrathplus_ui::script::WrathGroupMember {
                     guid,
                     flags: r.flags,
-                    roles: r.roles,
+                    roles: group.own_roles(),
                 });
             }
             wrathplus_ui::script::WrathGroup {
@@ -632,6 +634,14 @@ pub(super) fn feed_party(
         gate.audit("feed_party", "the raid-target board edge");
         fed.raid_targets = group.raid_targets;
         script.fire_event("RAID_TARGET_UPDATE", vec![]);
+    }
+    // After the roster events, as `0x575616` and `0x573062` follow theirs; the deferred one last.
+    let roles = &group.wrath_roles;
+    let owed = roster_updates_owed(roles.signalled, fed.roles.0, vm_reset)
+        + u32::from(!vm_reset && roles.deferred != fed.roles.1);
+    fed.roles = (roles.signalled, roles.deferred);
+    for _ in 0..owed {
+        script.fire_event("PLAYER_ROLES_ASSIGNED", vec![]);
     }
 
     forward_native_ready(

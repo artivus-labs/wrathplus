@@ -25,6 +25,7 @@ pub mod form_cancel;
 pub mod group_relation;
 pub mod inflight;
 mod mods;
+pub mod multi_cast;
 mod native_control;
 pub mod native_failure;
 pub(crate) mod net;

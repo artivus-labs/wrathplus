@@ -12,7 +12,8 @@ pub(super) struct NativeRosterFeed {
 pub(super) fn feed(
     script: Option<NonSendMut<UiScript>>,
     channels: Res<super::edit::ChannelState>,
-    ledger: Res<NativeMembership>,
+    mut ledger: ResMut<NativeMembership>,
+    self_guid: Res<crate::app_core::session::SelfGuid>,
     mut receipts: ResMut<NativeChannelRosters>,
     mut state: ResMut<NativeRosterFeed>,
     names: Res<crate::names::NameCache>,
@@ -48,6 +49,17 @@ pub(super) fn feed(
             .collect(),
     );
     while let Some(receipt) = receipts.0.pop_front() {
+        // `0x503990`: the byte's compare, then our own row's signal whatever it holds (`0x503bbb`).
+        if receipt.channel_type != 0 {
+            flags_moved(&mut script, &mut ledger, &receipt.channel, receipt.flags);
+            if receipt
+                .members
+                .iter()
+                .any(|&(guid, _)| Some(guid) == self_guid.0)
+            {
+                script.wrath_channel_flags_updated(&receipt.channel);
+            }
+        }
         let members: Vec<_> = receipt
             .members
             .into_iter()
@@ -91,6 +103,7 @@ pub(super) fn feed(
         else {
             continue;
         };
+        flags_moved(&mut script, &mut ledger, &channel, channel_flags);
         let (delta, added) = match delta {
             Delta::Add { guid, flags } => (D::Add { guid, flags }, Some(guid)),
             Delta::Update { guid, flags } => (D::Update { guid, flags }, None),
@@ -112,6 +125,16 @@ pub(super) fn feed(
             true
         }
     });
+}
+
+/// The selected display channel's flags byte moved (`0x503a72`, and `0x50421c`, `0x5043a9`, `0x50043c` for
+/// `SMSG_USERLIST_ADD`/`_REMOVE`/`_UPDATE`); the byte is written only where the event fires.
+fn flags_moved(script: &mut UiScript, ledger: &mut NativeMembership, channel: &str, flags: u8) {
+    if ledger.flags(channel).is_some_and(|old| old != flags)
+        && script.wrath_channel_flags_updated(channel)
+    {
+        ledger.set_flags(channel, flags);
+    }
 }
 
 /// UI selection emits Watch before DisplayList; preserve that queue order exactly.
@@ -181,6 +204,7 @@ mod tests {
         );
         world.insert_resource(NativeRosterFeed::default());
         world.insert_resource(crate::names::NameCache::default());
+        world.insert_resource(crate::app_core::session::SelfGuid(Some(0x11)));
         let (tx, _) = crossbeam_channel::unbounded();
         world.insert_resource(crate::net::NetCommands(tx));
         world.insert_non_send_resource(script);
@@ -208,14 +232,51 @@ mod tests {
     #[test]
     fn ordinary_receipt_cannot_replace_display_revision_or_query_names() {
         let mut world = world();
+        world
+            .non_send_resource::<UiScript>()
+            .run("ROWS = '' local f = CreateFrame('Frame') f:RegisterEvent('CHANNEL_FLAGS_UPDATED') \
+                  f:SetScript('OnEvent', function(_, _, row) ROWS = ROWS .. row .. ' ' end)")
+            .unwrap();
+        // The display row's events this far, as `0x503990` and the user-list handlers fire them.
+        let rows = |world: &mut World| {
+            let mut script = world.non_send_resource_mut::<UiScript>();
+            script.tick(0.0);
+            let rows: String = script.eval("local r = ROWS ROWS = '' return r").unwrap();
+            rows
+        };
         receipt(&mut world, 1);
+        assert_eq!(
+            rows(&mut world),
+            "4 4 ",
+            "the byte moved from 0, and our own row"
+        );
         let pending = world.resource::<NativeRosterFeed>().pending.clone();
         assert_eq!(pending.len(), 1);
         receipt(&mut world, 0);
+        assert_eq!(
+            rows(&mut world),
+            "",
+            "an ordinary list never reaches `0x503990`"
+        );
         assert_eq!(world.resource::<NativeRosterFeed>().pending, pending);
         receipt(&mut world, 2);
+        assert_eq!(rows(&mut world), "4 ", "the byte held: our own row only");
         assert_ne!(world.resource::<NativeRosterFeed>().pending, pending);
         assert!(world.resource::<NativeChannelRosters>().0.is_empty());
+        use wrathplus_protocol::wrath_channel_members::{Delta, Packet};
+        for channel_flags in [0x91, 0x99, 0x99] {
+            let delta = Packet::Roster {
+                channel: "World".into(),
+                delta: Delta::Remove { guid: 0x22 },
+                channel_flags,
+                count: 1,
+            };
+            let mut deltas = world
+                .resource_mut::<crate::net::wrath_social_lists_capture::NativeChannelMembers>();
+            deltas.0.push_back(delta);
+            world.run_system_once(feed).unwrap();
+        }
+        assert_eq!(rows(&mut world), "4 ", "one user-list delta moved the byte");
     }
 
     #[test]
