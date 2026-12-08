@@ -928,7 +928,7 @@ fn a_reagent_moving_requeues_the_views_that_list_it() {
     }
     assert!(moved >= 100, "only {moved} views showed a reagent name");
 
-    // A stack of each entry moves in, sixteen at a time: only the spells listing one are due.
+    // Sixteen stacks move in at a time: only spells listing one, or free slots (-2), are due.
     let plain: Vec<_> = listing
         .iter()
         .map(|&id| build(t, &objects, spells, id, &empty).expect("built"))
@@ -949,7 +949,10 @@ fn a_reagent_moving_requeues_the_views_that_list_it() {
         assert!(!changes.is_empty());
         for (&id, (view, deps)) in listing.iter().zip(&plain) {
             let (now, _) = build(t, &objects, spells, id, &carrying).expect("built");
-            let lists = deps.reagents().iter().any(|e| entries.contains(e));
+            let lists = deps
+                .reagents()
+                .iter()
+                .any(|e| entries.contains(e) || *e == u32::MAX - 1);
             assert_eq!(deps.hits(&changes), lists, "spell {id}: {deps:?}");
             if now != *view {
                 moved += 1;
