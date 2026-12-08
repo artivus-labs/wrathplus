@@ -543,11 +543,10 @@ fn drain_quest(
                     }
                 }
             }
+            // Each refuses while the acted latch is set (`0x58cd59`, `0x58cf49`, `0x58cfd5`).
+            QuestAction::Accept | QuestAction::Continue | QuestAction::Reward(_) if giver.acted => {
+            }
             QuestAction::Accept => {
-                // `0x501380` refuses while the already-acted latch is set (`0x5013a8`).
-                if giver.acted {
-                    continue;
-                }
                 if let Some(quest) = view_quest {
                     giver.acted = true;
                     let _ = commands
@@ -566,6 +565,7 @@ fn drain_quest(
             }
             QuestAction::Continue => {
                 if let Some(quest) = view_quest {
+                    giver.acted = true;
                     let _ = commands
                         .0
                         .send(ClientCommand::QuestgiverRequestReward { npc, quest });
@@ -579,6 +579,7 @@ fn drain_quest(
                             giver.chosen_reward = it.item_id;
                         }
                     }
+                    giver.acted = true;
                     let _ = commands.0.send(ClientCommand::QuestgiverChooseReward {
                         npc,
                         quest,
@@ -1059,10 +1060,7 @@ mod tests {
                     sent.is_empty(),
                     "CloseQuest on an NPC (flags {flags:#x}, latch {latch}) sends nothing: {sent:?}"
                 );
-                assert!(
-                    !app.world().resource::<QuestGiver>().is_open(),
-                    "…and tears the window down"
-                );
+                assert!(!app.world().resource::<QuestGiver>().is_open());
             }
         }
     }
@@ -1078,14 +1076,14 @@ mod tests {
         );
     }
 
-    /// The acted latch `0xbe0844` refuses the second `DeclineQuest` and the `AcceptQuest`.
+    /// The acted latch refuses the second `DeclineQuest` and the accept, continue and reward.
     #[test]
     fn a_reopening_decline_keeps_the_window_and_latches_acted() {
         let (app, sent) = drain_world(
             NPC,
             Some(0),
             0,
-            "DeclineQuest() DeclineQuest() AcceptQuest()",
+            "DeclineQuest() DeclineQuest() AcceptQuest() CompleteQuest() GetQuestReward(1)",
         );
         assert!(
             matches!(
@@ -1107,5 +1105,7 @@ mod tests {
         let (app, sent) = drain_world(NPC, Some(0), 1, "DeclineQuest()");
         assert!(sent.is_empty(), "{sent:?}");
         assert!(!app.world().resource::<QuestGiver>().is_open());
+        let sent = drain_world(NPC, Some(0), 0, "CompleteQuest() GetQuestReward(1)").1;
+        assert_eq!(sent.len(), 1, "a continue latches too: {sent:?}");
     }
 }
