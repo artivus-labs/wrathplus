@@ -271,13 +271,9 @@ fn on_item_push_result(
     }
 }
 
-fn on_wrath_inventory_failure(
-    In(ev): In<SessionEvent>,
-    mut loot: ResMut<LootState>,
-    mut errors: ResMut<UiErrorKeys>,
-) {
-    if let SessionEvent::WrathInventoryFailure(failure) = ev {
-        super::wrath::inventory_failure(failure, &mut loot, &mut errors);
+fn on_wrath_inventory_failure(In(ev): In<SessionEvent>, mut loot: ResMut<LootState>) {
+    if matches!(ev, SessionEvent::WrathInventoryFailure(_)) {
+        super::wrath::inventory_failure(&mut loot);
     }
 }
 

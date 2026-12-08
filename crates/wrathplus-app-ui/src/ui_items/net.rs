@@ -14,6 +14,10 @@ use crate::pending_item_ops::{LockTransitions, PendingItemOps};
 
 pub(super) fn register(app: &mut App) {
     app.net_handler(SessionEventKind::InventoryFailure, on_inventory_failure)
+        .net_handler(
+            SessionEventKind::WrathInventoryFailure,
+            on_inventory_failure,
+        )
         .net_handler(SessionEventKind::OpenContainer, on_open_container)
         .net_handler(SessionEventKind::Disconnected, on_session_end);
 }
@@ -90,6 +94,20 @@ fn on_inventory_failure(
             required_level,
             item_guid,
             bag_slot,
+            &mut equip_errors,
+            &mut pending,
+            &mut lock_cleared,
+            &mut latch,
+        );
+    }
+    // Build 12340's packet: its trailing byte is a bag subclass, not a bag slot, so reason 16
+    // takes the plain line (255 names no bag).
+    if let SessionEvent::WrathInventoryFailure(f) = ev {
+        inventory_failure(
+            f.reason,
+            f.required_level(),
+            f.item_guid,
+            255,
             &mut equip_errors,
             &mut pending,
             &mut lock_cleared,
@@ -195,6 +213,42 @@ mod tests {
         assert!(
             app.world().resource::<LockTransitions>().0.is_empty(),
             "no ITEM_LOCK_CHANGED for the old session's slots"
+        );
+    }
+
+    /// Build 12340's refusal reaches the error line and frees the refused item's lock.
+    #[test]
+    fn a_wrath_refusal_queues_its_line_and_clears_the_lock() {
+        const ITEM: u64 = 0x4000_0000_0000_0007;
+        let mut app = App::new();
+        app.init_resource::<EquipErrors>()
+            .init_resource::<PendingItemOps>()
+            .init_resource::<LockTransitions>()
+            .init_resource::<BagOpens>()
+            .init_resource::<LootLatch>()
+            .init_resource::<SelfGuid>();
+        register(&mut app);
+        app.world_mut()
+            .resource_mut::<PendingItemOps>()
+            .add([(0, 3, ITEM, 1)]);
+        let failure = wrathplus_protocol::wrath_loot::InventoryChangeFailure {
+            reason: 13,
+            item_guid: ITEM,
+            item2_guid: 0,
+            bag_subclass: 0,
+            extra: None,
+        };
+        crate::net::handlers::dispatch(
+            app.world_mut(),
+            vec![SessionEvent::WrathInventoryFailure(failure)],
+        );
+        assert!(!app.world().resource::<PendingItemOps>().contains(0, 3));
+        assert_eq!(app.world().resource::<LockTransitions>().0, vec![(0, 3)]);
+        let errors = &app.world().resource::<EquipErrors>().0;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            super::super::equip_error::equip_error_key(errors[0].reason),
+            "ERR_2HANDED_EQUIPPED"
         );
     }
 }
