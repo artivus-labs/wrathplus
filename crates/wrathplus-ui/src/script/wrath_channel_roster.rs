@@ -206,14 +206,15 @@ fn notify_ready(model: &mut super::Model) {
 }
 
 impl super::UiScript {
-    /// `CHANNEL_FLAGS_UPDATED` with the watched channel's 1-based display row as a number (`"%d"`,
-    /// `0x9e289c`): the user-list handlers ignore another channel (`0xb743e0`), and a channel
+    /// `CHANNEL_FLAGS_UPDATED` with the selected display channel's 1-based row as a number (`"%d"`,
+    /// `0x9e289c`): the user-list handlers ignore another channel (`0xb743e0`, written by the
+    /// selection alone, `0x504490`; `SetChannelWatch` only sends, `0x4ffc30`), and a channel
     /// with no row in the list (`0x4ff4f0`) signals nothing. Whether it fired.
     pub fn wrath_channel_flags_updated(&mut self, channel: &str) -> bool {
         let mut model = self.model_mut();
-        let watched = matches!(&model.wrath_channel_roster.selected,
+        let selected = matches!(&model.wrath_channel_roster.selected,
             Some(Identity::Server(name)) if name.eq_ignore_ascii_case(channel));
-        let Some(row) = watched
+        let Some(row) = selected
             .then(|| super::wrath_channel_display::selected_index(&model))
             .flatten()
         else {

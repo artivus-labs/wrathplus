@@ -127,7 +127,7 @@ pub(super) fn feed(
     });
 }
 
-/// A watched channel's flags byte moved (`0x503a72`, and `0x50421c`, `0x5043a9`, `0x50043c` for
+/// The selected display channel's flags byte moved (`0x503a72`, and `0x50421c`, `0x5043a9`, `0x50043c` for
 /// `SMSG_USERLIST_ADD`/`_REMOVE`/`_UPDATE`); the byte is written only where the event fires.
 fn flags_moved(script: &mut UiScript, ledger: &mut NativeMembership, channel: &str, flags: u8) {
     if ledger.flags(channel).is_some_and(|old| old != flags)
