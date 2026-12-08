@@ -6,7 +6,10 @@ fn w(v: u32) -> Vec<u8> {
 
 fn fixtures() -> Vec<(u16, Vec<u8>, SessionEvent)> {
     let c = |packet| SessionEvent::WrathSessionMeta { packet };
-    let level_up: Vec<u8> = (1..=14u32).flat_map(u32::to_le_bytes).collect();
+    // The mana gain rides negative: the wire word is signed.
+    let level_up: Vec<u8> = (1..=14i32)
+        .flat_map(|v| if v == 3 { -3 } else { v }.to_le_bytes())
+        .collect();
     vec![
         (
             0x0fd,
@@ -32,7 +35,7 @@ fn fixtures() -> Vec<(u16, Vec<u8>, SessionEvent)> {
             SessionEvent::LevelUp(LevelUpInfo {
                 level: 1,
                 health: 2,
-                powers: [3, 4, 5, 6, 7],
+                powers: [-3, 4, 5, 6, 7],
                 stats: [10, 11, 12, 13, 14],
             }),
         ),
