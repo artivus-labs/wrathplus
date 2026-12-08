@@ -383,7 +383,7 @@ pub(super) fn feed_party(
                 members.push(wrathplus_ui::script::WrathGroupMember {
                     guid,
                     flags: r.flags,
-                    roles: r.roles,
+                    roles: group.own_roles(),
                 });
             }
             wrathplus_ui::script::WrathGroup {

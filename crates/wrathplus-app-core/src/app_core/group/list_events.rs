@@ -39,6 +39,16 @@ impl GroupState {
         self.wrath_roles.own = 0;
         self.wrath_roles.deferred = self.wrath_roles.deferred.wrapping_add(1);
     }
+
+    /// Our roles as `UnitGroupRolesAssigned('player')` reads them (`0x60c810`): our raid record's
+    /// (`+0x32c`, the list's byte at `0x6d9031`) while a raid roster is held, which none of the
+    /// three slot-emptying packets drops, else our roles byte (`0x52c880`).
+    pub fn own_roles(&self) -> u8 {
+        match &self.wrath_roster {
+            Some(r) if self.group_type == super::GROUPTYPE_RAID => r.roles,
+            _ => self.wrath_roles.own,
+        }
+    }
 }
 
 /// `PLAYER_ROLES_ASSIGNED`'s signals, counted for the feed to answer one for one, and our roles
