@@ -952,7 +952,7 @@ fn a_reagent_moving_requeues_the_views_that_list_it() {
             let lists = deps
                 .reagents()
                 .iter()
-                .any(|e| entries.contains(e) || *e == u32::MAX - 1);
+                .any(|e| *e == !1 || entries.contains(e));
             assert_eq!(deps.hits(&changes), lists, "spell {id}: {deps:?}");
             if now != *view {
                 moved += 1;
