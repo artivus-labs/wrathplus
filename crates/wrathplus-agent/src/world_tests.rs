@@ -273,3 +273,10 @@ fn a_units_creature_type_is_in_its_table() {
         .unwrap();
     assert_eq!((critter.as_str(), unknown), ("Critter", true));
 }
+
+#[test]
+fn a_hated_unit_reads_hostile_not_unknown() {
+    let names = [0, 1, 3, 4].map(super::reaction_name);
+    let want = ["hostile", "hostile", "neutral", "friendly"].map(Some);
+    assert_eq!(names, want);
+}
