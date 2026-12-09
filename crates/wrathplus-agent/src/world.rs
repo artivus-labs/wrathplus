@@ -168,10 +168,11 @@ pub(crate) fn quest_marker(status: u32) -> Option<&'static str> {
     }
 }
 
+/// `UnitReaction`'s `0..=7`: 0 is hated, a reputation faction far below zero (the other side's
+/// guards and townsfolk), never "unknown".
 fn reaction_name(ring: u8) -> Option<&'static str> {
     match ring {
-        0 => None,
-        1 | 2 => Some("hostile"),
+        0..=2 => Some("hostile"),
         3 => Some("neutral"),
         _ => Some("friendly"),
     }
