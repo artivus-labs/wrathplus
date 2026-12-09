@@ -428,14 +428,14 @@ mod tests {
         };
         let potion_spell = spell(4, 0, 60_000, (133, 1500), 0);
         cds.start_item(118, &use_spell, Some(&potion_spell), t0);
-
         let mid = t0 + Duration::from_secs(15);
         // Spell 439 as cast from item 118 reads the category remainder.
         let info = cds.info(439, 118, Some(&potion_spell), mid);
         assert_eq!((info.remaining_ms, info.duration_ms), (45_000, 60_000));
-        // So does any other category-4 potion.
+        // So does another category-4 potion; a spell naming none reads the item's (`0x807a16`).
         let other = cds.info(440, 929, Some(&potion_spell), mid);
-        assert_eq!(other.remaining_ms, 45_000);
+        let bare = cds.item_info(437, 2455, 4, Some(&spell(0, 0, 0, (133, 1500), 0)), mid);
+        assert_eq!((other.remaining_ms, bare.remaining_ms), (45_000, 45_000));
     }
 
     #[test]
