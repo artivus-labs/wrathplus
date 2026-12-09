@@ -356,7 +356,7 @@ pub(super) fn feed_action_state(
                 }
                 if let Some(u) = use_spell {
                     let d = spells.as_ref().and_then(|s| s.catalog.get(u.spell_id));
-                    let info = cooldowns.info(u.spell_id, button.action, d, now);
+                    let info = cooldowns.item_info(u.spell_id, button.action, u.category, d, now);
                     st.cooldown = info.ui_triple(anchor, ui_now);
                 }
             }
