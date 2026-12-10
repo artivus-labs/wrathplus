@@ -307,9 +307,16 @@ pub struct SpellCatalog {
     rune_costs: HashMap<u32, RuneCost>,
     /// `PowerDisplay.dbc` by id: the `GlobalStrings.lua` key naming the power.
     power_displays: HashMap<u32, String>,
+    /// Categories whose `SpellCategory.dbc` flags carry `0x4` (only potions' 4).
+    event_categories: std::collections::HashSet<u32>,
 }
 
 impl SpellCatalog {
+    /// An item cast in this category holds its cooldown until `SMSG_COOLDOWN_EVENT` (`0x801220`).
+    pub fn category_cooldown_on_event(&self, category: u32) -> bool {
+        self.event_categories.contains(&category)
+    }
+
     /// A catalog from explicit displays, for tests: no learn-spell map and no dispel table, so
     /// [`Self::dispel_name`] is always `None`.
     pub fn from_displays(spells: HashMap<u32, SpellDisplay>) -> Self {
@@ -338,6 +345,7 @@ impl SpellCatalog {
             dispel_types: SpellDispelTypes::default(),
             rune_costs: HashMap::new(),
             power_displays: HashMap::new(),
+            event_categories: Default::default(),
         }
     }
 
@@ -474,7 +482,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
     // Categories whose `SpellCategory.dbc` flags carry `0x2` match every cooldown query
     // (`GetCooldownInfo` `0x807980`); only wand Shoot's 351 does. Flag `0x1` scales the category
     // recovery by the main-hand weapon's delay (`007fef60`).
-    let (wildcard_categories, weapon_speed_categories) = {
+    let (wildcard_categories, weapon_speed_categories, event_categories) = {
         let bytes = chain
             .read_file("DBFilesClient\\SpellCategory.dbc")
             .context("reading SpellCategory.dbc")?;
@@ -489,7 +497,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 .filter_map(|r| u32_at(r, 0))
                 .collect()
         };
-        (with(0x2), with(0x1))
+        (with(0x2), with(0x1), with(0x4))
     };
 
     let spell_bytes = chain.read_file(SPELL).context("reading Spell.dbc")?;
@@ -736,6 +744,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
         dispel_types,
         rune_costs: load_rune_costs(chain)?,
         power_displays: load_power_displays(chain)?,
+        event_categories,
     })
 }
 

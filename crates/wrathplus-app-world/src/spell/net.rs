@@ -1003,7 +1003,11 @@ fn spell_go(
                     .and_then(|t| t.use_spell)
                     .filter(|u| u.spell_id == spell_id);
                 match use_spell {
-                    Some(u) => cooldowns.start_item(entry, &u, display, now),
+                    Some(u) => {
+                        let held = spells
+                            .is_some_and(|s| s.catalog.category_cooldown_on_event(u.category));
+                        cooldowns.start_item(entry, &u, display, held, now)
+                    }
                     // Template not streamed, or naming another spell: the spell-keyed record,
                     // unmodified, as the item leg never applies op 11 (`0x6e8566`, `0x6e8830`).
                     None => {
