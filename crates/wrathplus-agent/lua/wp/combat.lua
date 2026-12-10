@@ -44,7 +44,8 @@
 -- The end of a fight is signalled as AGENT_COMBAT_DONE (guid, "killed" | "lost" | "stopped" |
 -- "died" | "fled" | "no_progress" [, why]). "no_progress": in reach for `no_progress` seconds, the
 -- target's health never dropped, the game refused our actions on it (its red error lines, the
--- rotation's failed casts) and we lost health meanwhile. Combat does not judge what that means
+-- rotation's failed casts) and we lost health meanwhile, or it stood out of our line of sight
+-- (three refusals; nothing lands there, hurt or not). Combat does not judge what that means
 -- (a target we cannot hurt, a client fault): it stops, says what it saw in `why` (and in
 -- Combat.last.why, with the others attacking us in Combat.last.attackers), and leaves that unit
 -- to the planner. For `no_progress_hold` seconds neither `defend` nor Goals' own pulls turn back
@@ -396,16 +397,19 @@ local function cast_failures()
 end
 
 -- A fight going nowhere: why, once the target's health has not dropped for `no_progress` seconds
--- in reach while the game refused our actions on it and we lost health; else nil.
+-- in reach while the game refused our actions on it and we lost health, or refused them for want
+-- of a line of sight; else nil.
 local function no_progress(u, now)
   local hp, mine = u.health or 0, UnitHealth("player") or 0
   if not still or hp < still.hp then
-    still = { at = now, hp = hp, mine = mine, failed = cast_failures(), refused = {}, n = 0 }
+    still = { at = now, hp = hp, mine = mine, failed = cast_failures(), refused = {}, n = 0, blind = 0 }
     return nil
   end
   if not C.no_progress or now - still.at < C.no_progress then return nil end
   local lost, failed = still.mine - mine, math.max(0, cast_failures() - still.failed)
-  if lost <= 0 or (still.n == 0 and failed == 0) then return nil end
+  -- Out of its sight nothing will ever land, hurt or not (a caster standing behind a wall).
+  local blind = still.blind >= 3
+  if not blind and (lost <= 0 or (still.n == 0 and failed == 0)) then return nil end
   local parts = {}
   for message, n in pairs(still.refused) do parts[#parts + 1] = string.format('"%s" x%d', message, n) end
   table.sort(parts)
@@ -565,6 +569,7 @@ frame:SetScript("OnEvent", function(_, event, message)
     local lower = message:lower()
     if not (lower:find("not ready") or lower:find("another action")) then
       still.refused[message], still.n = (still.refused[message] or 0) + 1, still.n + 1
+      if lower:find("line of sight") then still.blind = still.blind + 1 end
     end
   end
   -- The server says too far or facing away: take it as a cue to close in and face again.
