@@ -399,7 +399,7 @@ mod tests {
             category_cooldown_ms: 0,
         };
         let on_event = spell(0, 30_000, 0, (0, 0), 0x0200_0000);
-        cds.start_item(1487, &use_spell, Some(&on_event), t0);
+        cds.start_item(1487, &use_spell, Some(&on_event), false, t0);
 
         assert!(
             cds.has_on_hold_record(5384, 1487, 0),
@@ -409,10 +409,7 @@ mod tests {
             !cds.has_on_hold_record(5384, 0, 0),
             "the spell-slot form must not reach an item's record: itemId is part of the match"
         );
-        assert!(
-            !cds.has_on_hold_record(5384, 999, 0),
-            "and not another item's entry either"
-        );
+        assert!(!cds.has_on_hold_record(5384, 999, 0), "nor another item's");
     }
 
     #[test]
@@ -427,8 +424,10 @@ mod tests {
             category_cooldown_ms: 60_000,
         };
         let potion_spell = spell(4, 0, 60_000, (133, 1500), 0);
-        cds.start_item(118, &use_spell, Some(&potion_spell), t0);
-
+        // Category 4 holds until the cooldown event (`0x801220`), which starts the timers.
+        cds.start_item(118, &use_spell, Some(&potion_spell), true, t0);
+        assert!(!cds.info(439, 118, Some(&potion_spell), t0).enabled);
+        cds.cooldown_event(439, t0);
         let mid = t0 + Duration::from_secs(15);
         // Spell 439 as cast from item 118 reads the category remainder.
         let info = cds.info(439, 118, Some(&potion_spell), mid);
