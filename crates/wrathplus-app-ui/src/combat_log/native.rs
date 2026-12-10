@@ -15,9 +15,9 @@
 //! `+0x148`; `SPELL_CAST_FAILED` is our own result with its unfilled `SPELL_FAILED_*` text. The
 //! execute log maps by AzerothCore effect (its dispatcher is not a defined function); a durability
 //! or enchant entry's item name is nil. `UNIT_DIED` (or a totem's `UNIT_DESTROYED`, a gas cloud's
-//! `UNIT_DISSIPATES`) is a unit's health reaching 0. A spell-log miss and an immune target are the
-//! damage-shield misses `0x751b80` builds, miss type only. Not built: the aura-broken pair (opcode
-//! `0x14F`, which AzerothCore never sends), building damage, the cast's own miss list.
+//! `UNIT_DISSIPATES`) is a unit's health reaching 0. The misses `0x751b80` builds ([`miss`]) carry
+//! the miss type only. Not built: the aura-broken pair (opcode `0x14F`, which AzerothCore never
+//! sends), building damage.
 use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,10 @@ use wrathplus_protocol::types::{
 use wrathplus_protocol::wrath_auras::NativeAura;
 use wrathplus_protocol::SessionEvent;
 use wrathplus_ui::script::ScriptValue as V;
+
+#[path = "native_miss.rs"]
+mod miss;
+use miss::MISS_IMMUNE;
 
 /// Indices into the native event table (`0xadb758`).
 pub(crate) mod event {
@@ -101,6 +105,8 @@ pub(crate) enum AuraGate {
     Removed,
     /// `0x752860`: the spell stacks (`StackAmount > 1`).
     Dose,
+    /// A cast's own miss ([`miss::cast_miss_logged`]).
+    CastMiss,
 }
 
 /// One entry before its units are flagged and named.
@@ -203,13 +209,6 @@ fn heal(amount: u32, overheal: u32, absorbed: u32, critical: bool) -> Vec<V> {
     vec![int(amount), int(overheal), int(absorbed), flag(critical)]
 }
 
-/// AzerothCore `SpellMissInfo`, which is the miss-type table `0xadbfac` index for index.
-const MISS_TYPES: [&str; 12] = [
-    "NONE", "MISS", "RESIST", "DODGE", "PARRY", "BLOCK", "EVADE", "IMMUNE", "IMMUNE", "DEFLECT",
-    "ABSORB", "REFLECT",
-];
-/// `SPELL_MISS_IMMUNE`, the type `0x6ce3d0` passes.
-const MISS_IMMUNE: u8 = 7;
 /// The environmental types (`0xad671c`), by AzerothCore `EnviromentalDamage`.
 const ENVIRONMENTAL: [&str; 6] = ["FATIGUE", "DROWNING", "FALLING", "LAVA", "SLIME", "FIRE"];
 
@@ -261,14 +260,13 @@ impl NativeCombatLog {
                 caster,
                 spell_id,
                 target,
+                misses,
                 ..
-            } => self.push(
-                SPELL_CAST_SUCCESS,
-                *caster,
-                target.unwrap_or(0),
-                Some(*spell_id),
-                vec![],
-            ),
+            } => {
+                let dest = target.unwrap_or(0);
+                self.push(SPELL_CAST_SUCCESS, *caster, dest, Some(*spell_id), vec![]);
+                self.cast_misses(*caster, *spell_id, misses);
+            }
             // `0x751ad0`: our own refused cast, with the reason's text.
             SessionEvent::WrathSpellFailure(f) => {
                 if let Some(key) = crate::spell::cast_fail_keys::wrath_key(f.reason) {
@@ -551,16 +549,6 @@ impl NativeCombatLog {
             }
             _ => {}
         }
-    }
-
-    /// `0x751b80`'s miss through the template `0x750500`: the miss type only (labelled: the
-    /// template's `0x74d980` amount groups are not traced), and nothing for a zero type.
-    fn shield_miss(&mut self, event: u8, source: u64, dest: u64, spell: u32, code: u8) {
-        if code == 0 {
-            return;
-        }
-        let miss = MISS_TYPES.get(usize::from(code)).copied().unwrap_or("MISS");
-        self.push(event, source, dest, Some(spell), vec![V::Str(miss.into())]);
     }
 
     /// `0x752930`: each removed aura as the extra spell, its byte the aura type (a zero `BUFF`).
@@ -990,6 +978,7 @@ pub(super) fn feed(
         match p.aura {
             None => true,
             Some(AuraGate::Dose) => d.stack_amount > 1,
+            Some(AuraGate::CastMiss) => miss::cast_miss_logged(d),
             Some(AuraGate::Shown) => d.attributes & 0x40 == 0,
             Some(AuraGate::Removed) => {
                 d.attributes & 0x40 == 0
