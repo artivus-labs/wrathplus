@@ -109,7 +109,14 @@ fn on_spell_book(In(ev): In<SessionEvent>, mut l: Lifecycle) {
         cooldowns,
     } = ev
     {
-        spell_book(spell_ids, cooldowns, &mut l.actions, &mut l.cooldowns);
+        let in_world = l.self_guid.0.is_some_and(|g| l.index.0.contains_key(&g));
+        spell_book(
+            spell_ids,
+            cooldowns,
+            in_world,
+            &mut l.actions,
+            &mut l.cooldowns,
+        );
     }
 }
 
@@ -529,11 +536,15 @@ fn addressed_store<'a>(
     }
 }
 
-/// `SMSG_INITIAL_SPELLS`: the book into the action store, and the active cooldowns, whose wire
-/// value is remaining ms, into the cooldown store ([`Cooldowns::seed_initial`]).
+/// `SMSG_INITIAL_SPELLS` (`0x6df050`): the book into the action store, and the active cooldowns,
+/// whose wire value is remaining ms, into the cooldown store ([`Cooldowns::seed_initial`]). The
+/// reference writes the list to a staging array read only while no player object exists
+/// (`0x6e7863`), so `in_world` the packet leaves the book alone: AzerothCore sends one with no
+/// spells to start a shared cooldown.
 fn spell_book(
     spell_ids: Vec<u32>,
     initial_cooldowns: Vec<SpellCooldown>,
+    in_world: bool,
     actions: &mut PlayerActions,
     cooldowns: &mut Cooldowns,
 ) {
@@ -542,8 +553,10 @@ fn spell_book(
         spell_ids.len(),
         initial_cooldowns.len()
     );
-    actions.spells = spell_ids.into_iter().collect();
-    actions.dirty = true;
+    if !in_world {
+        actions.spells = spell_ids.into_iter().collect();
+        actions.dirty = true;
+    }
     let now = Instant::now();
     for cd in &initial_cooldowns {
         cooldowns.seed_initial(cd, now);
@@ -1380,6 +1393,24 @@ mod tests {
         spells.catalog =
             wrathplus_formats::SpellCatalog::from_displays([(id, display)].into_iter().collect());
         spells
+    }
+
+    /// `0x6df050`: at login the packet is the book; in the world one with no spells (AzerothCore's
+    /// shared-cooldown notice) starts its cooldown and leaves the book alone.
+    #[test]
+    fn an_initial_spells_packet_in_the_world_keeps_the_book() {
+        let (mut actions, mut cds) = (PlayerActions::default(), Cooldowns::default());
+        spell_book(vec![172, 7744], vec![], false, &mut actions, &mut cds);
+        let shared = SpellCooldown {
+            spell_id: 42292,
+            item_id: 0,
+            category: 1182,
+            spell_cd_ms: 0,
+            category_cd_ms: 45_000,
+        };
+        spell_book(vec![], vec![shared], true, &mut actions, &mut cds);
+        assert!(actions.spells.contains(&172) && actions.spells.contains(&7744));
+        assert_eq!(cds.record_count(), 1);
     }
 
     /// Heroic Strike carries `SPELL_ATTR_ABILITY`, so `0x4b29b3 add eax,0x37` lands on `0x38`, the
