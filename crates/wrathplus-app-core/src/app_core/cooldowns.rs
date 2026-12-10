@@ -150,12 +150,15 @@ impl Cooldowns {
     }
 
     /// An item use's cooldown (`StartCooldown 0x6e2c60`): the item's values, a negative one
-    /// falling back to the spell's `Spell.dbc` value.
+    /// falling back to the spell's `Spell.dbc` value. `held` is the item's category carrying
+    /// `SpellCategory.dbc` flag `0x4`: on hold until the cooldown event, as the spell attribute
+    /// (`0x801220`).
     pub fn start_item(
         &mut self,
         item_entry: u32,
         use_spell: &ItemUseSpell,
         spell: Option<&SpellDisplay>,
+        held: bool,
         now: Instant,
     ) {
         let recovery_ms = if use_spell.cooldown_ms >= 0 {
@@ -183,7 +186,7 @@ impl Cooldowns {
                 start: now,
                 duration: Duration::from_millis(u64::from(category_ms)),
             },
-            spell.is_some_and(|s| s.cooldown_on_event()),
+            held || spell.is_some_and(|s| s.cooldown_on_event()),
             0,
             Timer::none(now),
         );

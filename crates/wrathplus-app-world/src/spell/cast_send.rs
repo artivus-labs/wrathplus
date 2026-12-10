@@ -1473,7 +1473,7 @@ mod tests {
         };
         world
             .resource_mut::<crate::app_core::cooldowns::Cooldowns>()
-            .start_item(6948, &use_spell, None, Instant::now());
+            .start_item(6948, &use_spell, None, false, Instant::now());
 
         send(&mut world, HEARTHSTONE, HEARTH_COMMIT);
         assert!(rx.try_recv().is_err(), "an item on cooldown never sends");
@@ -1627,7 +1627,7 @@ mod tests {
         };
         world
             .resource_mut::<crate::app_core::cooldowns::Cooldowns>()
-            .start_item(0, &use_spell, None, Instant::now());
+            .start_item(0, &use_spell, None, false, Instant::now());
         // ...and a different cast in flight.
         send(&mut world, HEARTHSTONE, CastCommit::Spell);
         assert!(matches!(rx.try_recv(), Ok(ClientCommand::CastSpell { .. })));
