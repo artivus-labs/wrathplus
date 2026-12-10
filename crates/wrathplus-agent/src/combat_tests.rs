@@ -211,6 +211,17 @@ fn a_walk_a_defensive_fight_broke_off_is_walked_on_after_it() {
         script.tick(0.25);
     }
     assert_eq!(calls(&script), "stop | move -8880");
+    // A walk someone else starts during the next fight stands: the latest AgentMoveTo wins.
+    script.run("wolf.dead = false").unwrap();
+    script.tick(0.25);
+    script.tick(0.25);
+    script
+        .run("calls = {} wolf.dead = true walking = true AgentWalk = function() return { status = walking and 'walking' or 'arrived', goal = { 10, 20, 0 } } end")
+        .unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    assert_eq!(calls(&script), "");
 }
 
 #[test]

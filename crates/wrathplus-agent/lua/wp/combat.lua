@@ -113,6 +113,13 @@ local function moving()
   return s == "walking" or s == "routing"
 end
 
+-- Where Combat last sent the walker itself: any other goal is someone else's walk.
+local asked
+local function walk_to(x, y, z)
+  asked = { x, y }
+  AgentMoveTo(x, y, z)
+end
+
 local function find(guid)
   for _, u in ipairs(AgentNearby(C.sight)) do
     if u.guid == guid then return u end
@@ -192,11 +199,14 @@ local function done(outcome, why, attackers)
     C.fights = C.fights + 1
   end
   if outcome == "killed" and Survive then Survive.fight_won(target_health, seconds, name_of) end
-  if AgentStop then AgentStop() end
-  if resume and (outcome == "killed" or outcome == "lost") then
+  -- A walk someone else started during the fight stands: the latest AgentMoveTo wins.
+  local goal = moving() and AgentWalk().goal
+  local theirs = goal and not (asked and math.abs(goal[1] - asked[1]) + math.abs(goal[2] - asked[2]) < 1)
+  if AgentStop and not theirs then AgentStop() end
+  if resume and not theirs and (outcome == "killed" or outcome == "lost") then
     AgentMoveTo(resume[1], resume[2], resume[3])
   end
-  resume = nil
+  resume, asked = nil, nil
   if Agent and Agent.signal then
     if why then Agent.signal("COMBAT_DONE", guid, outcome, why) else Agent.signal("COMBAT_DONE", guid, outcome) end
     if outcome == "died" then
@@ -288,17 +298,28 @@ end
 -- Running away
 
 local function run_leg(now)
+  local f = C.fleeing
+  -- A leg with no route (a realm route answers after the pick) is not tried again; after three,
+  -- or with nowhere left, there is no running: fight it out.
+  if f.to and AgentWalk().status == "failed" then
+    f.shut[f.to.heading], f.failed = true, f.failed + 1
+  end
   local foes = Survive and Survive.attackers(nil) or {}
-  local p = Survive and Survive.escape_point(foes)
-  if p then AgentMoveTo(p.x, p.y, p.z) end
-  C.fleeing.leg = now
+  local p = f.failed < 3 and Survive and Survive.escape_point(foes, nil, f.shut)
+  if p then
+    walk_to(p.x, p.y, p.z)
+  elseif f.failed > 0 then
+    C.fleeing, C.state = nil, nil
+    return Survive.cornered()
+  end
+  f.to, f.leg = p, now
 end
 
 function C.flee(why)
   local now = GetTime()
   local from = C.active and name_of or "a fight"
   if C.active then done("fled") end
-  C.fleeing = { since = now, why = why or "fleeing" }
+  C.fleeing = { since = now, why = why or "fleeing", shut = {}, failed = 0 }
   if Survive then Survive.scare("fled " .. tostring(from)) end
   -- No more swings at what we turn our back on (each one is a red error line).
   if StopAttack then StopAttack() end
@@ -349,7 +370,7 @@ local function loot_kill(u, now)
   end
   if u.distance > C.reach then
     if C.loot_stall and now - died_at >= C.loot_stall then return done("killed") end
-    if not moving() then AgentMoveTo(u.x, u.y, u.z) end
+    if not moving() then walk_to(u.x, u.y, u.z) end
     C.state = "walking to loot " .. (u.name or "the kill")
     return
   end
@@ -472,7 +493,7 @@ local function tick(now)
     -- Chase: aim at where it stands, and again whenever it has moved on (without canceling an
     -- in-flight realm route request).
     if not aimed or far(aimed, u) > C.drift or not moving() then
-      AgentMoveTo(u.x, u.y, u.z)
+      walk_to(u.x, u.y, u.z)
       aimed = { x = u.x, y = u.y }
     end
     swung, hurt_hp, still = nil, nil, nil
