@@ -41,6 +41,21 @@ pub(crate) struct HeldUnits<'a> {
     pub(crate) relations: crate::target::RelationContext<'a>,
 }
 
+/// `UnitReaction("player", unit)`: our reaction toward the unit (`0x6061e0` with the player as
+/// `this`) plus one; 0 until our own descriptor streams.
+pub(crate) fn reaction_from_player(
+    factions: Option<&Factions>,
+    reputations: &Reputations,
+    store: &ObjectStore,
+    me: Option<&ObjectStore>,
+    ctx: crate::target::RelationContext,
+) -> u8 {
+    let between = crate::target::ring::reaction_between;
+    me.map_or(0, |_| {
+        between(factions, reputations, me, Some(store), me, ctx) + 1
+    })
+}
+
 impl HeldUnits<'_> {
     /// The snapshot of the held unit `guid`, whose descriptor is `store`, as a token naming a unit
     /// other than the player carries it. It has no guild leg, so `GetGuildInfo` on a chain answers
@@ -58,6 +73,13 @@ impl HeldUnits<'_> {
             self.relations,
         );
         let mut s = snapshot(store, guid, name, reaction, self.classes, self.types);
+        s.reaction_from_player = reaction_from_player(
+            self.factions,
+            self.reputations,
+            store,
+            self.self_store,
+            self.relations,
+        );
         s.raid_target = self.group.raid_target_index(guid);
         s.faction_group = faction_group(store, self.factions);
         s.faction_group_localized = faction_group_localized(store, self.factions);

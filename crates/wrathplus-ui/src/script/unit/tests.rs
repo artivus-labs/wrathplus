@@ -94,18 +94,20 @@ fn unit_reaction_reports_the_scale_value_or_nil() {
             .unwrap(),
         4
     );
-    // 0 is unresolved, which answers nil.
-    s.set_unit(
-        "player",
-        Some(UnitState {
-            exists: true,
-            reaction: 0,
-            ..Default::default()
-        }),
-    );
-    assert!(s
-        .eval::<bool>(r#"return UnitReaction("player", "target") == nil"#)
-        .unwrap());
+    // The player toward a unit reads the other direction; unfed (0) answers nil, itself 5.
+    let unit = |guid, reaction_from_player| UnitState {
+        exists: true,
+        guid,
+        reaction: 4,
+        reaction_from_player,
+        ..Default::default()
+    };
+    s.set_unit("player", Some(unit(1, 0)));
+    s.set_unit("target", Some(unit(2, 0)));
+    let read = r#"return UnitReaction("player", "target"), UnitReaction("player", "player")"#;
+    assert_eq!(s.eval::<(Option<i64>, i64)>(read).unwrap(), (None, 5));
+    s.set_unit("target", Some(unit(2, 2)));
+    assert_eq!(s.eval::<(Option<i64>, i64)>(read).unwrap(), (Some(2), 5));
 }
 
 /// A player target branches on `UnitIsEnemy` and an NPC on `UnitReaction` (2 hostile, 5

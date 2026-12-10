@@ -105,6 +105,9 @@ pub struct UnitState {
     /// Exalted reads too (`0x606439` caps the rank), 0 unknown (nil). Fed for the tokens naming
     /// another unit; `"player"` and `"pet"` stay 0.
     pub reaction: u8,
+    /// The player's reaction toward this unit on the same scale, the other direction of
+    /// `0x6061e0`: `UnitReaction("player", unit)`. 0 unfed.
+    pub reaction_from_player: u8,
     /// `UnitRace`'s localized first return, from `UNIT_FIELD_BYTES_0` byte 0; `None` answers
     /// `nil, nil`.
     pub race: Option<String>,
