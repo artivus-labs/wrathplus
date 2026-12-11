@@ -871,6 +871,8 @@ pub enum SessionEvent {
         auras: Vec<crate::wrath_auras::NativeAura>,
         /// Slots refreshed by this packet, so unchanged durations keep their arrival stamp.
         updated_slots: Vec<u8>,
+        /// `SMSG_AURA_UPDATE_ALL`, the whole list (which the combat log passes in silence).
+        full: bool,
     },
     /// Time left on one of our auras by `UNIT_FIELD_AURA` slot (`SMSG_UPDATE_AURA_DURATION`),
     /// never for a permanent one. It arrives before the delta naming the slot's spell.
