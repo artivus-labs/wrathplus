@@ -97,6 +97,7 @@ fn stalled(walk: &mut Walk, at: [f32; 3], now: f64) -> bool {
 /// stand-in under test.
 pub(crate) trait Mover {
     fn walking(&self) -> bool;
+    fn rooted(&self) -> bool;
     fn position(&self) -> Vec3;
     fn walk_to_ground(&mut self, to: Vec3) -> bool;
     /// Run a key verb chunk ([`PUSH`], [`PUSH_END`]); false when there is no VM to run it in.
@@ -111,6 +112,9 @@ struct Click<'a, 'w, 's> {
 impl Mover for Click<'_, '_, '_> {
     fn walking(&self) -> bool {
         self.auto.walking()
+    }
+    fn rooted(&self) -> bool {
+        self.auto.rooted()
     }
     fn position(&self) -> Vec3 {
         self.auto.position()
@@ -211,7 +215,10 @@ pub(crate) fn step(nav: &Handles, mover: &mut impl Mover, held: bool) {
         }
         return;
     }
-    if held || walk.status != "walking" {
+    // Held by a cinematic or a root the walk waits (click-to-move lets forward go while rooted
+    // and carries on after), and the stall count starts over.
+    if held || walk.status != "walking" || (mover.walking() && mover.rooted()) {
+        walk.gained = None;
         return;
     }
     let at = mover.position();

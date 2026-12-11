@@ -433,4 +433,9 @@ impl AutoMove<'_, '_> {
     pub fn position(&self) -> Vec3 {
         self.player.pos
     }
+
+    /// Rooted: click-to-move lets forward go and waits, so the walker does not count a stall.
+    pub fn rooted(&self) -> bool {
+        self.player.modes.rooted
+    }
 }

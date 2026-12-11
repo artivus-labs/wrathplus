@@ -22,11 +22,15 @@ pub(super) struct Feet {
     pub(super) keys: Vec<&'static str>,
     /// Click-to-move never ends by itself: still running wherever the last click left us.
     pub(super) busy: bool,
+    pub(super) rooted: bool,
 }
 
 impl Mover for Feet {
     fn walking(&self) -> bool {
         self.busy
+    }
+    fn rooted(&self) -> bool {
+        self.rooted
     }
     fn position(&self) -> Vec3 {
         to_bevy(self.at)

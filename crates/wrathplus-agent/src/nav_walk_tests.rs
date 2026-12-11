@@ -417,6 +417,15 @@ fn a_realm_route_gets_the_push_and_the_first_step_grace() {
     }
     assert_eq!(rig.feet.clicks.len(), clicks + 2, "clicked once more");
     assert!(rig.feet.keys.is_empty(), "still within its three seconds");
+    // Rooted it waits however long, and its three seconds start over after.
+    rig.feet.rooted = true;
+    rig.later(5.0);
+    rig.walk();
+    rig.feet.rooted = false;
+    rig.walk();
+    rig.later(2.0);
+    rig.walk();
+    assert!(rig.feet.keys.is_empty(), "the root is not a stall");
     rig.later(1.5);
     rig.walk();
     assert_eq!(rig.feet.keys, ["push"]);
