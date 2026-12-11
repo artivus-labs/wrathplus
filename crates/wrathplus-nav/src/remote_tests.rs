@@ -151,6 +151,14 @@ fn circles_go_ahead_of_the_request_in_as_many_lines_as_they_need() {
     assert_eq!(held(64, 7), "64");
     assert_eq!(held(64, 8), "0");
     assert_eq!(held(63, 7), "!circles: at most 63");
+    // A radius the module would refuse the request for: capped at its limit, or left out.
+    let lines = encode(&Request {
+        avoid: vec![[1.0, 2.0, 140.0], [3.0, 4.0, 0.0]],
+        ..request()
+    });
+    assert_eq!(lines[0], "A 7 1.0 2.0 100.0");
+    assert_eq!(parsed(&lines[0]), "avoid 7 1.000 2.000 100.000");
+    assert!(lines[1].starts_with("P 7 "));
 }
 
 #[test]

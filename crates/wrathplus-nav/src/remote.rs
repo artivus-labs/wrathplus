@@ -82,8 +82,11 @@ pub fn encode(request: &Request) -> Vec<String> {
     let mut lines = Vec::new();
     let head = format!("A {}", request.id);
     let mut line = head.clone();
-    for c in &request.avoid {
-        let circle = format!(" {} {} {}", number(c[0]), number(c[1]), number(c[2]));
+    // `AgentNavProtocol.h` reads a radius in (0, `kMaxRadius` = 100] and refuses the whole request
+    // for one outside it.
+    for c in request.avoid.iter().filter(|c| c[2] >= 0.05) {
+        let radius = number(c[2].min(100.0));
+        let circle = format!(" {} {} {radius}", number(c[0]), number(c[1]));
         if line.len() + circle.len() > MAX_PAYLOAD {
             lines.push(std::mem::replace(&mut line, head.clone()));
         }

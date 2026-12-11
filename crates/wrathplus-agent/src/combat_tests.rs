@@ -150,13 +150,25 @@ fn loot_off_leaves_the_corpse() {
 fn a_target_out_of_sight_is_lost() {
     let mut script = combat();
     script
-        .run("Combat.lose_after = 0.5 Combat.engage('0xW') wolf = nil")
+        .run(
+            "AgentMoveTo = function(x, y) calls[#calls + 1] = 'move ' .. x walking, went = true, { x, y } end \
+             AgentWalk = function() return { status = walking and 'walking' or 'arrived', asked = went, goal = went and { went[1] + 3, went[2] } } end \
+             Combat.lose_after = 0.5 Combat.engage('0xW')",
+        )
         .unwrap();
+    script.tick(0.25);
+    script.run("wolf = nil").unwrap();
     for _ in 0..4 {
         script.tick(0.25);
     }
     let outcome: String = script.eval("return Combat.last.outcome").unwrap();
     assert_eq!(outcome, "lost");
+    // Its own chase is stopped, though the route ended yards from the point asked for.
+    assert!(
+        calls(&script).ends_with("move 20 | stop"),
+        "{}",
+        calls(&script)
+    );
     assert!(script.eval::<bool>("return Combat.active == nil").unwrap());
 }
 
@@ -211,6 +223,17 @@ fn a_walk_a_defensive_fight_broke_off_is_walked_on_after_it() {
         script.tick(0.25);
     }
     assert_eq!(calls(&script), "stop | move -8880");
+    // A walk someone else starts during the next fight stands: the latest AgentMoveTo wins.
+    script.run("wolf.dead = false").unwrap();
+    script.tick(0.25);
+    script.tick(0.25);
+    script
+        .run("calls = {} wolf.dead = true walking = true AgentWalk = function() return { status = walking and 'walking' or 'arrived', asked = { 10, 20, 0 } } end")
+        .unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    assert_eq!(calls(&script), "");
 }
 
 #[test]
