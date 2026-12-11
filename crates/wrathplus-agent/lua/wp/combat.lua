@@ -200,7 +200,7 @@ local function done(outcome, why, attackers)
   end
   if outcome == "killed" and Survive then Survive.fight_won(target_health, seconds, name_of) end
   -- A walk someone else started during the fight stands: the latest AgentMoveTo wins.
-  local goal = moving() and AgentWalk().goal
+  local goal = moving() and AgentWalk().asked
   local theirs = goal and not (asked and math.abs(goal[1] - asked[1]) + math.abs(goal[2] - asked[2]) < 1)
   if AgentStop and not theirs then AgentStop() end
   if resume and not theirs and (outcome == "killed" or outcome == "lost") then
@@ -299,9 +299,10 @@ end
 
 local function run_leg(now)
   local f = C.fleeing
-  -- A leg with no route (a realm route answers after the pick) is not tried again; after three,
+  -- A leg with no route (a realm route answers after the pick) or stuck is not tried again; after three,
   -- or with nowhere left, there is no running: fight it out.
-  if f.to and AgentWalk().status == "failed" then
+  local ended = f.to and AgentWalk().status
+  if ended == "failed" or ended == "stuck" then
     f.shut[f.to.heading], f.failed = true, f.failed + 1
   end
   local foes = Survive and Survive.attackers(nil) or {}
