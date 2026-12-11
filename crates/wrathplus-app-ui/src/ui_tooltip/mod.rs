@@ -199,6 +199,13 @@ fn drive_mouseover_tooltip(
         // The hovered guid, which the token resolver (`0x60abf0`) reads for `"mouseover"`, so
         // `UnitIsUnit` can match it.
         let mut s = snapshot(store, guid, name, reaction, chr, types);
+        s.reaction_from_player = crate::ui_unit::held::reaction_from_player(
+            rx.factions.as_deref(),
+            &rx.reputations,
+            store,
+            self_store,
+            relations.context(),
+        );
         enrich_unit(
             &mut s,
             guid,
