@@ -971,9 +971,10 @@ pub fn feed_containers(
             Some(d) => text.replace("%d", &d.to_string()),
             None => text,
         };
-        let text = match subclass_fill {
-            Some(family) => text.replace("%s", &family),
-            None => text,
+        let text = match (subclass_fill, &e.limit) {
+            (Some(family), _) => text.replace("%s", &family),
+            (None, Some((n, name))) => text.replace("%d", &n.to_string()).replace("%s", name),
+            (None, None) => text,
         };
         refusals.push(crate::ui_action::Shown::keyed(key, text));
     }

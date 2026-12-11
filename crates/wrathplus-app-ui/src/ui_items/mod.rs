@@ -171,7 +171,7 @@ pub(crate) fn backpack_with_slot_1() -> wrathplus_ui::script::ContainerState {
 }
 
 /// One inventory refusal off the wire, with the fills of the only two reasons that format one.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EquipError {
     /// The wire `InventoryResult`.
     pub reason: u8,
@@ -180,6 +180,8 @@ pub struct EquipError {
     /// Reason 16's `%s` source: the destination bag's player slot (255 names no bag), which the
     /// drain resolves to the bag's `BagFamily` name.
     pub bag_slot: u8,
+    /// Reasons 84, 85 and 89's `%d %s`: the ItemLimitCategory row's quantity and name (`0x6e31b3`).
+    pub limit: Option<(u32, String)>,
 }
 
 /// Inventory refusals (`SMSG_INVENTORY_CHANGE_FAILURE`) queued for the UI error line.

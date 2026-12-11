@@ -326,6 +326,9 @@ fn walk_inventory<T>(
 /// objective counts banked copies ([`InventoryScope::QUEST_ITEMS`]); an action-button or reagent
 /// count does not.
 pub fn count_of(store: &ObjectFields, objects: &Objects, entry: u32, scope: InventoryScope) -> u32 {
+    if entry == FREE_SLOT_ENTRY {
+        return free_slots(store, objects);
+    }
     let mut total = 0u32;
     walk_inventory::<()>(store, objects, scope, |_, _, guid| {
         if let Some(fields) = objects.object(guid) {
@@ -353,7 +356,34 @@ pub fn carried_counts(
         }
         None
     });
+    counts.insert(FREE_SLOT_ENTRY, free_slots(store, objects));
     counts
+}
+
+/// The entry the reference's item count `0x754d00` answers with the free-slot count instead
+/// (`0x754d09`): -2, the second reagent of a spell that conjures an item (Create Healthstone).
+pub const FREE_SLOT_ENTRY: u32 = -2i32 as u32;
+
+/// The empty backpack and bag slots (`0x754470`). The reference recurses only into a bag whose
+/// `Item.dbc` class is 1 (`0x75451a`); a quiver's empty slots count here too.
+pub fn free_slots(store: &ObjectFields, objects: &Objects) -> u32 {
+    let empty = |guid: Option<u64>| u32::from(guid.unwrap_or(0) == 0);
+    let pack: u32 = (0..PACK_SLOTS)
+        .map(|i| empty(store.player_pack_slot(i)))
+        .sum();
+    let bags = (0..BAGS).filter_map(|bag| {
+        let bag_guid = store
+            .player_inv_slot(BAG_SLOT_FIRST + bag)
+            .filter(|g| *g != 0)?;
+        let fields = objects.object(bag_guid)?;
+        let slots = fields.container_num_slots().unwrap_or(0).min(36) as u8;
+        Some(
+            (0..slots)
+                .map(|j| empty(fields.container_slot(j)))
+                .sum::<u32>(),
+        )
+    });
+    pack + bags.sum::<u32>()
 }
 
 /// How far [`find_item`] looks and which copies count: the two mode bits the reference's callers

@@ -12,7 +12,7 @@ use wrathplus_formats::{SpellDisplay, SpellFocusCatalog, TotemCategoryCatalog};
 
 use super::SpellFocus;
 use crate::app_core::session::ObjectStore;
-use crate::inventory::{carried_counts, count_of, InventoryScope};
+use crate::inventory::{carried_counts, count_of, InventoryScope, FREE_SLOT_ENTRY};
 use crate::items::Items;
 use crate::net::{NetCommands, Objects};
 
@@ -54,7 +54,9 @@ fn carries_category(
     items: &Items,
     commands: &NetCommands,
 ) -> bool {
-    carried_counts(&store.0, objects).into_keys().any(|entry| {
+    // The free-slot pseudo-entry is no item: never asked of the server.
+    let carried = carried_counts(&store.0, objects).into_keys();
+    carried.filter(|e| *e != FREE_SLOT_ENTRY).any(|entry| {
         items
             .template(entry, 0, commands)
             .is_some_and(|t| t.totem_category != 0 && categories.serves(t.totem_category, need))
