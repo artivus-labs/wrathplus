@@ -97,6 +97,8 @@ pub(crate) struct Walk {
     /// When the push before a second try ends ([`walker::PUSH`]), on [`Handles::now`]'s clock;
     /// forward is held until then.
     pushing: Option<f64>,
+    /// Where click-to-move last gained ground and when, for [`walker::stalled`].
+    gained: Option<([f32; 3], f64)>,
 }
 
 /// One of `AgentPath`'s answers from the realm, kept for the calls that read it.
@@ -496,6 +498,7 @@ fn renew(lua: &mlua::Lua, walk: &mut Walk, then_interact: Option<u64>, ticket: u
     walk.replans = 0;
     walk.bumps.clear();
     walk.settle = SETTLE;
+    walk.gained = None;
     walk.then_interact = then_interact;
     walk.ticket = ticket;
     (walk.leg, walk.leg_from, walk.rerouting) = (false, None, false);

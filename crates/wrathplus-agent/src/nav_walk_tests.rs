@@ -406,6 +406,29 @@ fn a_realm_route_gets_the_push_and_the_first_step_grace() {
     let sent = rig.realm(&[]);
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(sent[0].starts_with("A 2 ") && sent[1].starts_with("P 2 - "));
+    // Click-to-move still running on the spot (turning at a post) falls short the same way, once
+    // it has gained no ground for three seconds.
+    rig.feet.busy = true;
+    rig.feet.keys.clear();
+    rig.realm(&["r 2 1 1 c 1100,2100,300 400,500,10"]);
+    for wait in [0.0, 3.5, 2.0] {
+        rig.later(wait);
+        rig.walk();
+    }
+    assert_eq!(rig.feet.clicks.len(), clicks + 2, "clicked once more");
+    assert!(rig.feet.keys.is_empty(), "still within its three seconds");
+    // Rooted it waits however long, and its three seconds start over after.
+    rig.feet.rooted = true;
+    rig.later(5.0);
+    rig.walk();
+    rig.feet.rooted = false;
+    rig.walk();
+    rig.later(2.0);
+    rig.walk();
+    assert!(rig.feet.keys.is_empty(), "the root is not a stall");
+    rig.later(1.5);
+    rig.walk();
+    assert_eq!(rig.feet.keys, ["push"]);
 }
 
 /// A cinematic starts while the realm works out a route: the answer is kept, but the walker takes

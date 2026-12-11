@@ -76,10 +76,28 @@ pub(super) fn push_secs(short: f32) -> f32 {
 /// walk failed, though the same call a moment later walked.
 pub(super) const SETTLE: u8 = 30;
 
+/// A click-to-move walk that gains under [`STALL_YARDS`] in [`STALL_SECS`] has fallen short of its
+/// corner as surely as one that stopped: pressed on a post a yard from the corner it keeps
+/// turning and never lines up, so its own stuck test never runs; on a slope it slides back.
+const STALL_SECS: f64 = 3.0;
+const STALL_YARDS: f32 = 1.5;
+
+/// Whether the walk in flight has stalled at `at`; marks the ground gained so far.
+fn stalled(walk: &mut Walk, at: [f32; 3], now: f64) -> bool {
+    match walk.gained {
+        Some((from, since)) if level(from, at) < STALL_YARDS => now - since >= STALL_SECS,
+        _ => {
+            walk.gained = Some((at, now));
+            false
+        }
+    }
+}
+
 /// What the walker drives: click-to-move (`AutoMove`) and the UI's Lua for the push, or a
 /// stand-in under test.
 pub(crate) trait Mover {
     fn walking(&self) -> bool;
+    fn rooted(&self) -> bool;
     fn position(&self) -> Vec3;
     fn walk_to_ground(&mut self, to: Vec3) -> bool;
     /// Run a key verb chunk ([`PUSH`], [`PUSH_END`]); false when there is no VM to run it in.
@@ -94,6 +112,9 @@ struct Click<'a, 'w, 's> {
 impl Mover for Click<'_, '_, '_> {
     fn walking(&self) -> bool {
         self.auto.walking()
+    }
+    fn rooted(&self) -> bool {
+        self.auto.rooted()
     }
     fn position(&self) -> Vec3 {
         self.auto.position()
@@ -159,7 +180,8 @@ fn me_at(walk: &Walk, at: Vec3) -> world::Me {
 /// Feed the route to click-to-move: when one walk ends, check it reached its corner, then start
 /// the next. Click-to-move gives up when it stops closing (a slope too steep, a wall), so a corner
 /// it fell short of is tried once more after a push ([`PUSH`]), then routed round
-/// ([`route_round`]), then the walk ends as `stuck`.
+/// ([`route_round`]), then the walk ends as `stuck`. One still running but gaining no ground
+/// ([`stalled`]) is taken the same way.
 /// `held`: a cinematic holds the client. Refusals are still announced and a stop still applies,
 /// but the walk takes no step (a route that arrives meanwhile included) until it ends.
 pub(crate) fn step(nav: &Handles, mover: &mut impl Mover, held: bool) {
@@ -193,10 +215,17 @@ pub(crate) fn step(nav: &Handles, mover: &mut impl Mover, held: bool) {
         }
         return;
     }
-    if held || walk.status != "walking" || mover.walking() {
+    // Held by a cinematic or a root the walk waits (click-to-move lets forward go while rooted
+    // and carries on after), and the stall count starts over.
+    if held || walk.status != "walking" || (mover.walking() && mover.rooted()) {
+        walk.gained = None;
         return;
     }
     let at = mover.position();
+    if mover.walking() && !stalled(walk, to_wow(at), nav.now()) {
+        return;
+    }
+    walk.gained = None;
     if let Some(corner) = walk.corner {
         let short = to_bevy(corner).xz().distance(at.xz());
         if short > REACHED {
