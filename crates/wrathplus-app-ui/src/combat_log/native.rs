@@ -287,7 +287,8 @@ impl NativeCombatLog {
                 guid,
                 auras,
                 updated_slots,
-            } => self.auras(*guid, auras, updated_slots),
+                full,
+            } => self.auras(*guid, auras, updated_slots, *full),
             SessionEvent::ObjectDestroyed(guid) => {
                 self.1 .0.remove(guid);
             }
@@ -665,10 +666,10 @@ impl NativeCombatLog {
         }
     }
 
-    /// Diff a unit's aura snapshot against the last (`0x752710`, `0x752860`, `0x752ba0`): a new
-    /// spell in a slot is applied, a vacated slot removed, a stack change a dose, an unchanged
-    /// re-sent slot a refresh. A unit's first snapshot logs nothing.
-    fn auras(&mut self, guid: u64, auras: &[NativeAura], updated: &[u8]) {
+    /// Diff a unit's auras against the last (`0x752710`, `0x752860`, `0x752ba0`): a new spell in a
+    /// slot is applied, a vacated slot removed, a stack change a dose, a re-sent slot a refresh.
+    /// The `full` list logs nothing (`0x7300d4`, `0x72f7ce`); a unit not seen before had no auras.
+    fn auras(&mut self, guid: u64, auras: &[NativeAura], updated: &[u8], full: bool) {
         use event::*;
         let next: HashMap<u8, Held> = auras
             .iter()
@@ -688,13 +689,12 @@ impl NativeCombatLog {
         if memo.len() >= AURA_UNITS && !memo.contains_key(&guid) {
             memo.clear();
         }
-        let Some(prev) = memo.insert(guid, next.clone()) else {
-            return;
-        };
+        let prev = memo.insert(guid, next.clone()).unwrap_or_default();
         let slots: BTreeSet<u8> = updated
             .iter()
             .copied()
             .chain(prev.keys().copied().filter(|s| !next.contains_key(s)))
+            .filter(|_| !full)
             .collect();
         for slot in slots {
             let (was, now) = (prev.get(&slot).copied(), next.get(&slot).copied());

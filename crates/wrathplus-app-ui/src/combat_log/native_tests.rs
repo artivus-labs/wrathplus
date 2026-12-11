@@ -171,6 +171,7 @@ fn snapshot(guid: u64, auras: Vec<NativeAura>, updated: &[u8]) -> SessionEvent {
         guid,
         auras,
         updated_slots: updated.to_vec(),
+        full: false,
     }
 }
 
@@ -227,18 +228,27 @@ fn casts_log_start_success_and_our_failures() {
     assert!(failure(0).is_empty());
 }
 
-/// The snapshot diff: a unit's first snapshot logs nothing; then a new slot applies, a stack
+/// The snapshot diff: the whole list logs nothing, a first single update does (a first debuff on
+/// a mob that had none: `0x72f7ce`); then a new slot applies, a stack
 /// change doses, a re-sent unchanged slot refreshes, a vacated slot (even one the packet does not
 /// name) is removed and a swapped spell is removed then applied.
 #[test]
 fn aura_snapshots_diff_into_applied_dose_refresh_and_removed() {
     let mut log = NativeCombatLog::default();
-    log.record(&snapshot(
+    log.record(&snapshot(8, vec![aura(0, 100, 1, Some(1), false)], &[0]));
+    assert_eq!(log.0.len(), 1, "a first single update is an applied aura");
+    assert_eq!(log.0[0].event, event::SPELL_AURA_APPLIED);
+    let mut log = NativeCombatLog::default();
+    let mut list = snapshot(
         9,
         vec![aura(0, 100, 1, Some(1), true), aura(1, 200, 0, None, false)],
         &[0, 1],
-    ));
-    assert!(log.0.is_empty(), "first sight");
+    );
+    if let SessionEvent::UnitAuras { full, .. } = &mut list {
+        *full = true;
+    }
+    log.record(&list);
+    assert!(log.0.is_empty(), "the whole list is silent");
     log.record(&snapshot(
         9,
         vec![
