@@ -205,6 +205,40 @@ fn casts_log_start_success_and_our_failures() {
         cast_count: Some(1),
     });
     assert_eq!((go[0].event, go[0].dest), (event::SPELL_CAST_SUCCESS, 2));
+    // A ranged-weapon spell's miss is RANGE_MISSED (`0x751beb`); the `0x80` spells log none.
+    let mut shot = wrathplus_formats::SpellDisplay::default();
+    assert_eq!(super::miss::cast_miss_event(&shot), event::SPELL_MISSED);
+    (shot.attributes_ex3, shot.attributes_ex2) = (0x8000, 0x80);
+    assert_eq!(super::miss::cast_miss_event(&shot), event::RANGE_MISSED);
+    assert!(!super::miss::cast_miss_logged(&shot));
+    // The cast's own miss list (`0x80ea7f`): each typed row is `SPELL_MISSED` from the caster.
+    let mut log = NativeCombatLog::default();
+    log.cast_misses(1, 172, &[(2, 2), (3, 0), (4, 6)]);
+    let rows: Vec<_> = log
+        .0
+        .iter()
+        .map(|p| (p.event, p.source, p.dest, p.suffix.clone(), p.aura))
+        .collect();
+    let gate = Some(AuraGate::CastMiss);
+    assert_eq!(
+        rows,
+        [
+            (
+                event::SPELL_MISSED,
+                1,
+                2,
+                vec![V::Str("RESIST".into())],
+                gate
+            ),
+            (
+                event::SPELL_MISSED,
+                1,
+                4,
+                vec![V::Str("EVADE".into())],
+                gate
+            ),
+        ]
+    );
     let failure = |reason| {
         recorded(SessionEvent::WrathSpellFailure(
             wrathplus_protocol::wrath_spell_failure::SpellFailure {
