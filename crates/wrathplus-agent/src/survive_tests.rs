@@ -381,13 +381,18 @@ fn a_lost_fight_is_left_with_a_snare_and_defence_does_not_drag_it_back() {
     }
     assert_eq!(text(&script, "return tostring(Combat.active)"), "nil");
     assert_eq!(text(&script, "return Combat.state"), "fleeing (Hamstring)");
-    // It gives up: out of combat, the run is over and said so.
-    script
-        .run("thrasher.in_combat, thrasher.target, combat = false, nil, false now = now + 6")
-        .unwrap();
+    // It turns on a pet: still in combat, but with nothing on us for five seconds the run is
+    // over and said so.
+    script.run("thrasher.target = '0xPET'").unwrap();
+    script.tick(0.25);
+    assert_eq!(text(&script, "return Combat.state"), "fleeing (Hamstring)");
+    script.run("now = now + 6").unwrap();
     script.tick(0.25);
     assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");
     assert_eq!(text(&script, "return heard('FLED')"), "FLED 6");
+    // Combat.stop ends a run too.
+    script.run("Combat.flee('again') Combat.stop()").unwrap();
+    assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");
 }
 
 #[test]

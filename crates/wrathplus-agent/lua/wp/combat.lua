@@ -30,6 +30,8 @@
 --                        dragging us back. Combat.fleeing says so meanwhile. Survive calls it
 --                        when a fight is lost and the run can be survived; after `flee_for`
 --                        seconds with a mob still at our heels it turns and fights it out.
+--                        The run is over out of combat, or with nothing on us for `flee_clear`
+--                        seconds (a pet holding the mob keeps us in combat); Combat.stop ends it.
 --                        Running with Combat.defend = false and a walk of your own leaves you
 --                        hit in the back all the way: use this instead.
 --   Combat.loot          (default true) loot a kill as a player would, money and every item,
@@ -89,6 +91,7 @@ local C = {
   given_up = {},
   -- Give up running after this long with a mob still on us, and fight it out.
   flee_for = 20,
+  flee_clear = 5,
   fleeing = nil,
   refused = nil,
 }
@@ -248,6 +251,10 @@ end
 
 function C.stop()
   if C.active then done("stopped") end
+  if C.fleeing then
+    C.fleeing, C.state = nil, nil
+    if AgentStop then AgentStop() end
+  end
 end
 
 -- For an intent's `done`: whether the fight with `guid` (the active one if nil) is over.
@@ -314,7 +321,9 @@ end
 local function flee_tick(now)
   local f = C.fleeing
   local foe = attacker(40)
-  if not foe and not UnitAffectingCombat("player") then
+  -- Nothing on us for `flee_clear` seconds is away too, though a pet's fight keeps us in combat.
+  f.clear = not foe and (f.clear or now) or nil
+  if not foe and (not UnitAffectingCombat("player") or now - f.clear >= C.flee_clear) then
     C.fleeing, C.state = nil, nil
     if AgentStop then AgentStop() end
     if Agent and Agent.signal then Agent.signal("FLED", math.floor(now - f.since)) end
