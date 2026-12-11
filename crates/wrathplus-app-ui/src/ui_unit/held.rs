@@ -41,7 +41,7 @@ pub(crate) struct HeldUnits<'a> {
     pub(crate) relations: crate::target::RelationContext<'a>,
 }
 
-/// `UnitReaction("player", unit)`: our reaction toward the unit (`0x6061e0` with the player as
+/// `UnitReaction("player", unit)`: our reaction toward the unit (`0x7251c0` with the player as
 /// `this`) plus one; 0 until our own descriptor streams.
 pub(crate) fn reaction_from_player(
     factions: Option<&Factions>,

@@ -283,8 +283,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitReaction(unit, other) (`0x5167e0`): `0x6061e0(unit, other)` plus one (`0x51683e`), so
-    // 1-based, 5 for a unit toward itself, never 0; nil (`0x51685f`) only when a token names no
+    // UnitReaction(unit, other) (`0x60d280`): `0x7251c0(unit, other)` plus one, so
+    // 1-based, 5 for a unit toward itself, never 0; nil (`0x60d2ff`) only when a token names no
     // unit. Our reaction 0 means "not fed" and also answers nil, where the reference answers a
     // number. The snapshot holds both directions against the player; between two others, the
     // first one's toward the player stands in.

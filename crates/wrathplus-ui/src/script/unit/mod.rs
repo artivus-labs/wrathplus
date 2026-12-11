@@ -106,7 +106,7 @@ pub struct UnitState {
     /// another unit; `"player"` and `"pet"` stay 0.
     pub reaction: u8,
     /// The player's reaction toward this unit on the same scale, the other direction of
-    /// `0x6061e0`: `UnitReaction("player", unit)`. 0 unfed.
+    /// `0x60d280`: `UnitReaction("player", unit)`. 0 unfed.
     pub reaction_from_player: u8,
     /// `UnitRace`'s localized first return, from `UNIT_FIELD_BYTES_0` byte 0; `None` answers
     /// `nil, nil`.
