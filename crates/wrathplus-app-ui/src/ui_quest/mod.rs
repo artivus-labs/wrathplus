@@ -573,10 +573,13 @@ fn drain_quest(
             }
             QuestAction::Reward(choice) => {
                 if let Some(quest) = view_quest {
-                    // `0x5015b0` latches the chosen row's item when the panel offers a choice.
+                    // The chosen row's item is latched; out of an offered range nothing is
+                    // sent or latched (`0x58cff3`).
                     if let Some(QuestView::Reward(o)) = giver.view.as_ref() {
-                        if let Some(it) = o.choices.get(choice as usize) {
-                            giver.chosen_reward = it.item_id;
+                        match o.choices.get(choice as usize) {
+                            Some(it) => giver.chosen_reward = it.item_id,
+                            None if o.choices.is_empty() => {}
+                            None => continue,
                         }
                     }
                     giver.acted = true;
@@ -1093,10 +1096,7 @@ mod tests {
             "one re-open, and nothing after it: {sent:?}"
         );
         let giver = app.world().resource::<QuestGiver>();
-        assert!(
-            giver.is_open(),
-            "the window stays up for the server's answer"
-        );
+        assert!(giver.is_open(), "it stays up for the server's answer");
     }
 
     /// The latch-diverted leg (`0x5014aa`) takes the teardown `0x501130(0,1)`.
