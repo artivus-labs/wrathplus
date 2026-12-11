@@ -1,5 +1,5 @@
 //! Lossless native roll inbox; presentation drains its updates separately.
-pub(super) mod feed;
+pub(crate) mod feed;
 #[path = "wrath_lifecycle.rs"]
 mod lifecycle;
 mod outcomes;

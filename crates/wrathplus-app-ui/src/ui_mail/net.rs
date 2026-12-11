@@ -202,6 +202,7 @@ fn send_mail_result(
             // The result carries no bag slot: 255 is the wire's "own array" sentinel, so
             // reason 16 names no container.
             bag_slot: 255,
+            limit: None,
         });
     }
     let ok = error == mail_error::OK;

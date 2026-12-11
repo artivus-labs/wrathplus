@@ -81,6 +81,7 @@ fn on_inventory_failure(
     mut pending: ResMut<PendingItemOps>,
     mut lock_cleared: ResMut<LockTransitions>,
     mut latch: ResMut<LootLatch>,
+    limits: Option<Res<crate::ui_loot_roll::wrath::feed::CategoryLimits>>,
 ) {
     if let SessionEvent::InventoryFailure {
         reason,
@@ -113,6 +114,15 @@ fn on_inventory_failure(
             &mut lock_cleared,
             &mut latch,
         );
+        if let Some(wrathplus_protocol::wrath_loot::InventoryFailureExtra::ItemLimitCategory(id)) =
+            f.extra
+        {
+            let row = limits.as_deref().and_then(|l| l.0.get(id));
+            let fill = row.map(|r| (r.quantity(), r.name.clone()));
+            if let Some(e) = equip_errors.0.last_mut() {
+                e.limit = Some(fill.unwrap_or_default());
+            }
+        }
     }
 }
 
@@ -134,6 +144,7 @@ fn inventory_failure(
         reason,
         required_level,
         bag_slot,
+        limit: None,
     });
     lock_cleared.0.extend(pending.clear_by_failure(item_guid));
     // A failure whose first item guid is the looted item (a lockbox) ends the loot (`0x5e3a84`).
@@ -250,6 +261,19 @@ mod tests {
             super::super::equip_error::equip_error_key(errors[0].reason),
             "ERR_2HANDED_EQUIPPED"
         );
+        // A category limit carries its fill, empty where the row is unknown (`0x6e31d7`).
+        let extra = wrathplus_protocol::wrath_loot::InventoryFailureExtra::ItemLimitCategory(7);
+        let limited = wrathplus_protocol::wrath_loot::InventoryChangeFailure {
+            reason: 84,
+            extra: Some(extra),
+            ..failure
+        };
+        crate::net::handlers::dispatch(
+            app.world_mut(),
+            vec![SessionEvent::WrathInventoryFailure(limited)],
+        );
+        let errors = &app.world().resource::<EquipErrors>().0;
+        assert_eq!(errors[1].limit, Some((0, String::new())));
     }
 }
 
