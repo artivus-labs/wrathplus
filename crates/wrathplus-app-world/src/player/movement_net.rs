@@ -117,7 +117,7 @@ pub(super) struct ArcEdges {
 ///
 /// `CMSG_MOVE_TIME_SKIPPED` is the controller's, for a frame longer than the mover's 250 ms step
 /// (`mover::capped_step`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(super) fn stream_self_movement(
     sender: &CommandSender,
     player: &mut Player,
@@ -128,6 +128,33 @@ pub(super) fn stream_self_movement(
     speed_acks: &[crate::net::SpeedChangeMessage],
     knock_ack: Option<super::state::PendingKnockback>,
     transport: Option<TransportPose>,
+) {
+    stream_self_movement_flushing(
+        sender,
+        player,
+        move_flags_now,
+        swim_pitch,
+        arc,
+        now,
+        speed_acks,
+        knock_ack,
+        transport,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_self_movement_flushing(
+    sender: &CommandSender,
+    player: &mut Player,
+    move_flags_now: u32,
+    swim_pitch: f32,
+    arc: ArcEdges,
+    now: f32,
+    speed_acks: &[crate::net::SpeedChangeMessage],
+    knock_ack: Option<super::state::PendingKnockback>,
+    transport: Option<TransportPose>,
+    flush_trigger: bool,
 ) {
     let ArcEdges {
         jumped,
@@ -166,7 +193,8 @@ pub(super) fn stream_self_movement(
     }
 
     // The knockback is acked by the writer itself, as a speed change is; the take-off frame still
-    // counts as a position report.
+    // counts as a position report. Neither updates `last_wire_pos`: the writer encodes its prior
+    // stored pose (`state.pose_of(guid)`), not this frame's `wow_pos`.
     if knock_ack.is_some() {
         player.last_pos = wow_pos;
     }
@@ -203,6 +231,7 @@ pub(super) fn stream_self_movement(
             sent = true;
             // vmangos relocates the mover to every one of these (`HandleMoverRelocation`).
             player.last_pos = wow_pos;
+            player.last_wire_pos = wow_pos;
         }};
     }
     const FB: u32 = move_flags::FORWARD | move_flags::BACKWARD;
@@ -320,11 +349,13 @@ pub(super) fn stream_self_movement(
     {
         send_move!(MoveKind::Heartbeat);
     }
-    // At rest, a position change goes out the frame it happens: the resolver settles a resting
-    // body by fractions of a millimetre after the packet that reported it, and vmangos compares
-    // positions exactly (`Player.cpp:6092`), so a stale copy arrives with the next packet as
-    // movement and interrupts the cast in flight (`Unit.cpp:10387`).
-    if !sent && wire_flags & IN_MOTION == 0 && wow_pos != player.last_pos {
+    // At rest, a position change goes out the frame it happens (`Player.cpp:6092`); `flush_trigger`
+    // also forces a heartbeat when `wow_pos` differs from the last genuinely transmitted wire pose
+    // (`last_wire_pos`) so AzerothCore's zero-slop AreaTrigger check sees the new position.
+    if !sent
+        && ((wire_flags & IN_MOTION == 0 && wow_pos != player.last_pos)
+            || (flush_trigger && wow_pos != player.last_wire_pos))
+    {
         send_move!(MoveKind::Heartbeat);
     }
     if sent {
@@ -408,6 +439,7 @@ pub(super) fn park_mover(sender: &CommandSender, player: &mut Player) {
     let facing = player.face_yaw.rem_euclid(std::f32::consts::TAU);
     let pos = bevy_to_wow(player.pos);
     player.last_pos = pos; // the park is a position report too
+    player.last_wire_pos = pos;
     super::move_trace::sent(MoveKind::Stop, 0, facing, pos);
     let _ = sender.send(ClientCommand::Move {
         kind: MoveKind::Stop,
@@ -1522,55 +1554,8 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn an_ordinary_jump_still_sends_its_jump() {
-        let (raw_tx, rx) = crossbeam_channel::unbounded();
-        let tx = CommandSender::Raw(raw_tx);
-        let mut player = Player {
-            jump_zspeed: 7.955547,
-            ..Default::default()
-        };
-        stream_self_movement(
-            &tx,
-            &mut player,
-            move_flags::FALLING,
-            0.0,
-            ArcEdges {
-                jumped: true,
-                wire_launch: false,
-                air_nudged: false,
-                landed: false,
-                fall_time: 0,
-            },
-            0.0,
-            &[],
-            None,
-            None,
-        );
-        let ClientCommand::Move { kind, jump, .. } =
-            rx.try_recv().expect("a jump take-off is announced")
-        else {
-            panic!("expected a Move command");
-        };
-        assert_eq!(kind, MoveKind::Jump);
-        let tail = jump.expect("the JUMP carries the ballistic tail");
-        assert!(
-            (tail.zspeed - 7.955547).abs() < 1.0e-4,
-            "the build-12340 wire zspeed is up-positive: a rising jump reports positive, got {}",
-            tail.zspeed
-        );
-    }
-
-    #[test]
-    fn park_mover_is_a_noop_once_already_stopped() {
-        let (raw_tx, rx) = crossbeam_channel::unbounded();
-        let tx = CommandSender::Raw(raw_tx);
-        let mut player = Player::default(); // move_flags == 0
-        park_mover(&tx, &mut player);
-        assert!(
-            rx.try_recv().is_err(),
-            "no Stop is sent when we were already reported stopped"
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "movement_net_tests.rs"]
+mod trigger_tests;

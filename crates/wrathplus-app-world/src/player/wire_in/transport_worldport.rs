@@ -30,6 +30,7 @@ pub(super) fn restore_transport_worldport(
     player.model_yaw = yaw;
     player.last_facing = yaw.rem_euclid(std::f32::consts::TAU);
     player.last_pos = bevy_to_wow(player.pos);
+    player.last_wire_pos = player.last_pos;
     player.ride = Some(crate::player::state::PlayerRide {
         entity,
         guid,
