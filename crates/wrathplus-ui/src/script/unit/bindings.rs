@@ -283,25 +283,35 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitReaction(unit, other) (`0x5167e0`): `0x6061e0(unit, other)` plus one (`0x51683e`), so
-    // 1-based, 5 for a unit toward itself, never 0; nil (`0x51685f`) only when a token names no
+    // UnitReaction(unit, other) (`0x60d280`): `0x7251c0(unit, other)` plus one, so
+    // 1-based, 5 for a unit toward itself, never 0; nil (`0x60d2ff`) only when a token names no
     // unit. Our reaction 0 means "not fed" and also answers nil, where the reference answers a
-    // number. The snapshot holds the reaction toward the player, so `other` is checked, not read.
+    // number. The snapshot holds both directions against the player; between two others, the
+    // first one's toward the player stands in.
     g.set(
         "UnitReaction",
-        lua.create_function(|lua, (token, _other): (Value, Value)| {
+        lua.create_function(|lua, (token, other): (Value, Value)| {
             // Both arguments are `lua_isstring`-gated, so either one nil raises.
             let token = Some(crate::script::binding_abi::string_arg(
                 lua,
                 token,
                 r#"Usage: UnitReaction("unit", "otherUnit")"#,
             )?);
-            let _other = Some(crate::script::binding_abi::string_arg(
+            let other = Some(crate::script::binding_abi::string_arg(
                 lua,
-                _other,
+                other,
                 r#"Usage: UnitReaction("unit", "otherUnit")"#,
             )?);
-            let r = with_unit(lua, &token, 0u8, |u| u.reaction)?;
+            let me = with_unit(lua, &Some("player".into()), 0, |u| u.guid)?;
+            let (guid, toward_me) = with_unit(lua, &token, (0, 0), |u| (u.guid, u.reaction))?;
+            let (to, from_me) =
+                with_unit(lua, &other, (0, 0), |u| (u.guid, u.reaction_from_player))?;
+            let r = match (guid, to) {
+                (0, _) | (_, 0) => toward_me,
+                (a, b) if a == b => 5,
+                (a, _) if a == me => from_me,
+                _ => toward_me,
+            };
             Ok(if r == 0 {
                 Value::Nil
             } else {

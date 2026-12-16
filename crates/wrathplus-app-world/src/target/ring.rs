@@ -419,7 +419,7 @@ pub fn ring_reaction(
 
 /// `UnitReaction 007251c0`, `from` toward `to`, with `me` the active player: neutral (3) until both
 /// stream.
-pub(crate) fn reaction_between(
+pub fn reaction_between(
     factions: Option<&Factions>,
     reputations: &Reputations,
     from: Option<&ObjectStore>,
