@@ -39,6 +39,7 @@ pub(crate) mod event {
     pub(crate) const ENVIRONMENTAL_DAMAGE: u8 = 0;
     pub(crate) const SWING_DAMAGE: u8 = 1;
     pub(crate) const SWING_MISSED: u8 = 2;
+    pub(crate) const RANGE_DAMAGE: u8 = 3;
     pub(crate) const RANGE_MISSED: u8 = 4;
     pub(crate) const SPELL_CAST_START: u8 = 5;
     pub(crate) const SPELL_CAST_SUCCESS: u8 = 6;
@@ -1002,8 +1003,8 @@ pub(super) fn feed(
         if !admitted(&p) {
             continue;
         }
-        if let (Some(AuraGate::CastMiss), Some(d)) = (p.aura, catalog.zip(p.spell)) {
-            p.event = d.0.get(d.1).map_or(p.event, miss::cast_miss_event);
+        if let Some(d) = catalog.zip(p.spell).and_then(|(c, id)| c.get(id)) {
+            p.event = miss::ranged_event(p.event, p.aura, d);
         }
         match (p.fill, p.suffix.first().cloned()) {
             (Fill::ExtraSpell, Some(V::Int(id))) => {
