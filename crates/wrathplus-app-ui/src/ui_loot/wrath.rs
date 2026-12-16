@@ -4,11 +4,7 @@
 //! client changes sources. Keep one source outstanding through its release acknowledgement and
 //! mutate the shared snapshot only after a server acknowledgement.
 
-use wrathplus_protocol::wrath_loot::InventoryChangeFailure;
-
 use super::{LootAction, LootState};
-use crate::app_core::errors::UiError;
-use crate::app_core::errors::UiErrorKeys;
 use crate::net::{ClientCommand, NetCommands};
 
 /// The slot types `LootSlot` and the auto-loot sweep take (`0x589140`, `0x588f90`): allow and owner.
@@ -50,26 +46,10 @@ pub(super) fn send_pick(loot: &mut LootState, net: &NetCommands, action: LootAct
     true
 }
 
-/// Only the inventory results produced by a manual corpse take are surfaced here. The trailing
-/// byte is a Wrath bag subclass, not a Vanilla bag slot, and is intentionally ignored.
-pub(super) fn inventory_failure(
-    failure: InventoryChangeFailure,
-    loot: &mut LootState,
-    errors: &mut UiErrorKeys,
-) {
-    if !loot.wrath.refuse_take() {
-        return;
-    }
-    let key = match failure.reason {
-        4 | 53 | 56 | 62 => Some("ERR_BAG_FULL"),
-        17 | 84 | 85 | 89 => Some("ERR_ITEM_MAX_COUNT"),
-        49 => Some("ERR_LOOT_GONE"),
-        50 => Some("ERR_INV_FULL"),
-        _ => None,
-    };
-    if let Some(key) = key {
-        errors.0.push(UiError::key(key));
-    }
+/// A refusal ends the oldest manual corpse take in flight; its error line is `ui_items`'s, as
+/// every inventory refusal's is.
+pub(super) fn inventory_failure(loot: &mut LootState) {
+    loot.wrath.refuse_take();
 }
 
 #[cfg(test)]
@@ -83,7 +63,6 @@ mod tests {
     use crate::loot::begin_wrath_corpse_loot;
     use crate::ui_loot::LootStateRows;
     use wrathplus_protocol::types::LootItem;
-    use wrathplus_protocol::wrath_loot::InventoryChangeFailure;
 
     const OLD: u64 = 0xF130_0000_0000_0001;
     const NEW: u64 = 0xF130_0000_0000_0002;
@@ -209,20 +188,8 @@ mod tests {
         let second = loot.action_at(3).unwrap();
         assert!(send_pick(&mut loot, &net, first));
         assert!(send_pick(&mut loot, &net, second));
-        let mut errors = UiErrorKeys::default();
-        inventory_failure(
-            InventoryChangeFailure {
-                reason: 50,
-                item_guid: 0,
-                item2_guid: 0,
-                bag_subclass: 9,
-                extra: None,
-            },
-            &mut loot,
-            &mut errors,
-        );
+        inventory_failure(&mut loot);
         assert_eq!(loot.wrath.pending_take_count(), 1);
-        assert_eq!(errors.0, vec![UiError::key("ERR_INV_FULL")]);
     }
 
     #[test]

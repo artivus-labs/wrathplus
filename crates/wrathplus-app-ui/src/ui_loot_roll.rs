@@ -1,7 +1,7 @@
 //! The group loot roll: build 12340's native feed, presentation and outcomes ([`wrath`]), and the
 //! drain that sends the Lua votes.
 
-mod wrath;
+pub(crate) mod wrath;
 
 use bevy::prelude::*;
 use wrathplus_ui::script::UiScript;

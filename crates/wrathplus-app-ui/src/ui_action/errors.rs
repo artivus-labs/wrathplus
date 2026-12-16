@@ -730,5 +730,8 @@ mod totem_reagent_tests {
         let none = spell([0, 0], [(0, 0); 8]);
         assert_eq!(first_missing_totem(&none, &st, &objs.get()), None);
         assert_eq!(first_short_reagent(&none, &st, &objs.get()), None);
+        // Reagent -2 asks for a free bag slot (`0x754d09`), which empty bags have.
+        let conjure = spell([0, 0], [(crate::inventory::FREE_SLOT_ENTRY, 1); 8]);
+        assert_eq!(first_short_reagent(&conjure, &st, &objs.get()), None);
     }
 }

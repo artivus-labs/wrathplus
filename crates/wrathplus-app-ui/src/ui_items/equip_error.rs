@@ -73,7 +73,30 @@ pub(super) fn equip_error_key(reason: u8) -> &'static str {
         64 => "ERR_CANT_EQUIP_REPUTATION",
         65 => "ERR_TOO_MANY_SPECIAL_BAGS",
         66 => "ERR_LOOT_CANT_LOOT_THAT_NOW",
-        // The reference's default past 66 (`0x62278d`): errorId 9, `ERR_BAG_FULL`.
+        // Build 12340's rows past 66 (`0x753bb0`, table `0x753de8`); 73 repeats 40.
+        67 => "ERR_ITEM_UNIQUE_EQUIPPABLE",
+        68 => "ERR_VENDOR_MISSING_TURNINS",
+        69 => "ERR_NOT_ENOUGH_HONOR_POINTS",
+        70 => "ERR_NOT_ENOUGH_ARENA_POINTS",
+        71 => "ERR_ITEM_MAX_COUNT_SOCKETED",
+        72 => "ERR_MAIL_BOUND_ITEM",
+        73 => "ERR_INTERNAL_BAG_ERROR",
+        75 => "ERR_ITEM_MAX_COUNT_EQUIPPED_SOCKETED",
+        76 => "ERR_ITEM_UNIQUE_EQUIPPABLE_SOCKETED",
+        77 => "ERR_TOO_MUCH_GOLD",
+        78 => "ERR_NOT_DURING_ARENA_MATCH",
+        79 => "ERR_TRADE_BOUND_ITEM",
+        80 => "ERR_CANT_EQUIP_RATING",
+        82 => "ERR_NOT_SAME_ACCOUNT",
+        84 => "ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS",
+        85 => "ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED_IS",
+        86 => "ERR_SCALING_STAT_ITEM_LEVEL_EXCEEDED",
+        87 => "ERR_PURCHASE_LEVEL_TOO_LOW",
+        88 => "ERR_CANT_EQUIP_NEED_TALENT",
+        89 => "ERR_ITEM_MAX_LIMIT_CATEGORY_EQUIPPED_EXCEEDED_IS",
+        90 => "ERR_SHAPESHIFT_FORM_CANNOT_EQUIP",
+        91 => "ERR_ITEM_INVENTORY_FULL_SATCHEL",
+        // The reference's default (`0x753dde`): errorId 11, `ERR_BAG_FULL`.
         _ => "ERR_BAG_FULL",
     }
 }
@@ -91,6 +114,9 @@ mod tests {
         assert_eq!(equip_error_key(39), "ERR_CLIENT_LOCKED_OUT");
         assert_eq!(equip_error_key(40), "ERR_INTERNAL_BAG_ERROR");
         assert_eq!(equip_error_key(1), "ERR_CANT_EQUIP_LEVEL_I");
+        // Build 12340's band.
+        assert_eq!(equip_error_key(67), "ERR_ITEM_UNIQUE_EQUIPPABLE");
+        assert_eq!(equip_error_key(91), "ERR_ITEM_INVENTORY_FULL_SATCHEL");
     }
 
     /// The reference's table maps 51 to `ERR_BANK_FULL`, against vmangos's `ItemDefines.h` tag.
@@ -118,7 +144,7 @@ mod tests {
 
     #[test]
     fn codes_past_the_enum_clamp_to_the_bag_full_default() {
-        assert_eq!(equip_error_key(67), "ERR_BAG_FULL");
+        assert_eq!(equip_error_key(74), "ERR_BAG_FULL");
         assert_eq!(equip_error_key(0xFF), "ERR_BAG_FULL");
     }
 
@@ -136,7 +162,7 @@ mod tests {
         let g = |key: &str| s.lua().globals().get::<String>(key).ok();
 
         // Reason 0 never reaches this table (the inventory decoder gates it).
-        for reason in 1..=66u8 {
+        for reason in 1..=91u8 {
             let key = equip_error_key(reason);
             let text = g(key).unwrap_or_default();
             if reason == 59 {
@@ -155,7 +181,7 @@ mod tests {
             "You must reach level 30 to use that item."
         );
         assert_eq!(g(equip_error_key(51)).unwrap(), "Your bank is full");
-        assert_eq!(g(equip_error_key(67)).unwrap(), "That bag is full.");
+        assert_eq!(g(equip_error_key(74)).unwrap(), "That bag is full.");
         // Reason 16's generic line, and the bag-family one the drain substitutes.
         assert_eq!(
             g(equip_error_key(16)).unwrap(),

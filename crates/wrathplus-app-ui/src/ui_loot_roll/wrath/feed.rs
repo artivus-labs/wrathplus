@@ -18,7 +18,9 @@ pub(crate) struct Presentation {
 }
 
 #[derive(Resource)]
-pub(super) struct CategoryLimits(wrathplus_formats::item_limit_category::ItemLimitCategoryCatalog);
+pub(crate) struct CategoryLimits(
+    pub(crate) wrathplus_formats::item_limit_category::ItemLimitCategoryCatalog,
+);
 
 pub(super) fn load_limits(
     mut commands: Commands,
