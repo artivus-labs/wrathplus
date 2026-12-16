@@ -53,6 +53,8 @@ export interface RunPartyEvalOptions {
   maxDurationMs?: number;
   idleMs?: number;
   maxTurns?: number;
+  /** Optional combined USD cost cap across all party members; aborts the party once reached. */
+  maxCostUsd?: number;
   /** Password lookup per account (defaults to account name, matching WrathBench bootstrap). */
   passwordFor?: (account: string) => string;
   /** Optional external cancellation signal (e.g. parent orchestrator or tests). */
@@ -433,6 +435,20 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     if (firstReadyError) throw firstReadyError.reason;
 
     const sharedKilledBosses = new Set<number>();
+    const memberCosts = new Map<string, number>();
+    const checkCombinedCost = (member: string, costUsd: number | null | undefined) => {
+      if (typeof costUsd !== "number" || !Number.isFinite(costUsd)) return;
+      memberCosts.set(member, costUsd);
+      if (options.maxCostUsd === undefined || sharedAbort.signal.aborted) return;
+      let combined = 0;
+      for (const c of memberCosts.values()) combined += c;
+      if (combined >= options.maxCostUsd) {
+        log(
+          `[party] combined cost limit reached ($${combined.toFixed(2)} >= $${options.maxCostUsd.toFixed(2)}) — stopping all party members`,
+        );
+        sharedAbort.abort("max-cost");
+      }
+    };
 
     // Use allSettled + shared abort on any member failure so every started sibling finishes
     // finalization (MCP close, session flush, ownership release) BEFORE clients are torn down.
@@ -462,6 +478,7 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             partyEventsFile,
             externalSignal: sharedAbort.signal,
             sharedKilledBosses,
+            onCostUpdate: (costUsd) => checkCombinedCost(client.spec.member, costUsd),
             onBossKill: ({ entry, name }) => {
               log(`[party] ${client.spec.character} observed boss kill: ${name} (#${entry})`);
               if (entry === evalDef.dungeon!.goalBossEntry && !sharedAbort.signal.aborted) {
@@ -471,6 +488,16 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             },
             log: (line) => log(`[${client.spec.member}] ${line}`),
           });
+          checkCombinedCost(client.spec.member, summary.run.costUsd);
+          const reason = summary.run.endReason;
+          if (
+            !sharedAbort.signal.aborted &&
+            !summary.score.passed &&
+            (reason === "idle-limit" || reason === "driver-error" || reason === "max-cost")
+          ) {
+            log(`[party] ${client.spec.character} (${client.spec.member}) ended early (${reason}) — stopping remaining party members`);
+            sharedAbort.abort(`member-${reason}`);
+          }
           return { client, summary };
         } catch (err) {
           if (!sharedAbort.signal.aborted) sharedAbort.abort("member-failed");

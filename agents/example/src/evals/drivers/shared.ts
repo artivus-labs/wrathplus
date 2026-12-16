@@ -2,6 +2,7 @@
 // MCP server environment construction reused across Claude, Codex, and future model drivers.
 
 import { tokenFile } from "../../env.ts";
+import type { EvalScore } from "../../../../console/server/evals.ts";
 import type { DriverContext } from "../types.ts";
 
 /** Clean eval tool names on our WrathPlus MCP server (no judge/propose tools, no local shell). */
@@ -102,6 +103,40 @@ export function buildEvalMcpEnv(ctx: DriverContext): Record<string, string> {
 
 export function asNumber(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+/** Fingerprint of gameplay progress used to detect stagnant continuation nudge loops. */
+export function scoreProgressFingerprint(score: EvalScore | null): string {
+  if (!score) return "none";
+  const m = score.metrics;
+  return [
+    score.total,
+    m.level,
+    m.xpGained,
+    m.deaths,
+    m.completedQuestIds.length,
+    m.enteredInstance ? 1 : 0,
+    m.killedBossEntries?.length ?? 0,
+  ].join("|");
+}
+
+/** Progressive delay before nudging an agent again: snappy on progress, backing off when stagnant. */
+export function createNudgeBackoff(baseMs = 2_000, maxMs = 30_000): { nextDelayMs: (score: EvalScore | null) => number } {
+  let lastKey: string | null = null;
+  let unchanged = 0;
+  return {
+    nextDelayMs(score: EvalScore | null): number {
+      const key = scoreProgressFingerprint(score);
+      if (lastKey !== null && key === lastKey) {
+        unchanged++;
+      } else {
+        lastKey = key;
+        unchanged = 0;
+      }
+      if (unchanged === 0) return baseMs;
+      return Math.min(maxMs, Math.round(baseMs * 2 ** unchanged));
+    },
+  };
 }
 
 export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {

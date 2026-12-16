@@ -11,7 +11,7 @@ import {
   scoreNorthshire,
   scoreSessionDir,
 } from "../../console/server/evals.ts";
-import { buildEvalMcpEnv, formatNudge } from "../src/evals/drivers/shared.ts";
+import { buildEvalMcpEnv, createNudgeBackoff, formatNudge } from "../src/evals/drivers/shared.ts";
 import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
 import { prepareMemberClientHome, runPartyEval, selectPartyMembers, type SpawnedClient } from "../src/evals/party.ts";
 import { runEval } from "../src/evals/runner.ts";
@@ -585,5 +585,263 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     const classicRes = prepareMemberClientHome(classicDir, { plus: false });
     expect(readFileSync(classicRes.tokenFile, "utf8")).toBe(classicRes.token);
     expect(existsSync(join(classicDir, "config.toml"))).toBe(false);
+  });
+
+  test("createNudgeBackoff backs off when score is stagnant and resets on progress", () => {
+    const baseMetrics = {
+      durationMs: 1000,
+      level: 20,
+      xpGained: 0,
+      moneyGained: 0,
+      deaths: 0,
+      completedQuestIds: [],
+      reachedGoldshire: false,
+      reachedGoldshireAtMs: null,
+      reportTurnedIn: false,
+      reportTurnedInAtMs: null,
+      closestMarshalYards: null,
+      zonesVisited: [],
+      areasVisited: [],
+      enteredInstance: true,
+      killedBossEntries: [],
+    };
+    const s0 = scoreDeadmines(baseMetrics);
+    const s1 = scoreDeadmines({ ...baseMetrics, xpGained: 450 });
+    const backoff = createNudgeBackoff(2_000, 30_000);
+
+    expect(backoff.nextDelayMs(s0)).toBe(2_000);
+    expect(backoff.nextDelayMs(s0)).toBe(4_000);
+    expect(backoff.nextDelayMs(s0)).toBe(8_000);
+    expect(backoff.nextDelayMs(s0)).toBe(16_000);
+    expect(backoff.nextDelayMs(s0)).toBe(30_000);
+    expect(backoff.nextDelayMs(s0)).toBe(30_000);
+    // Progress resets back to snappy base delay.
+    expect(backoff.nextDelayMs(s1)).toBe(2_000);
+    expect(backoff.nextDelayMs(s1)).toBe(4_000);
+  });
+
+  test("party launcher aborts siblings on member idle-limit and on combined maxCostUsd", async () => {
+    const readyServer = Bun.serve({
+      port: 0,
+      fetch: () => Response.json({ state: "InWorld", in_world: true, player: { name: "Test" } }),
+    });
+    const fakeScore = () =>
+      scoreDeadmines({
+        durationMs: 100,
+        level: 20,
+        xpGained: 0,
+        moneyGained: 0,
+        deaths: 0,
+        completedQuestIds: [],
+        reachedGoldshire: false,
+        reachedGoldshireAtMs: null,
+        reportTurnedIn: false,
+        reportTurnedInAtMs: null,
+        closestMarshalYards: null,
+        zonesVisited: [],
+        areasVisited: [],
+      });
+    const fakeRun = (member: string, endReason: string, costUsd: number) => ({
+      id: `run-${member}`,
+      evalId: DEADMINES_EVAL_ID,
+      lane: "wrathplus" as const,
+      driver: "stub",
+      model: "stub",
+      contract: "wrathbench",
+      status: "failed" as const,
+      endReason,
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      maxDurationMs: 60_000,
+      character: { name: member, race: "Human", class: "Warrior" },
+      agentId: member.toUpperCase(),
+      turns: 1,
+      toolCalls: 1,
+      costUsd,
+      tokens: null,
+      hasSession: false,
+    });
+    const spawnStub = (spec: (typeof DEADMINES_MEMBERS)[number], port: number): SpawnedClient => ({
+      spec,
+      port,
+      url: `http://127.0.0.1:${readyServer.port}`,
+      homeDir: makeTmp(),
+      tokenFile: "",
+      token: "t",
+      headed: false,
+      proc: { exitCode: null, kill: () => {}, exited: Promise.resolve(0) } as unknown as SpawnedClient["proc"],
+    });
+
+    try {
+      // Case 1: Tank hits idle-limit -> Healer receives shared abort immediately.
+      let healerAbortReason: unknown = null;
+      await runPartyEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "stub",
+        model: "stub",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        memberFilter: ["tank", "healer"],
+        spawnClient: spawnStub,
+        runMemberEval: async (opts) => {
+          if (opts.party?.member === "tank") {
+            await Bun.sleep(20);
+            return { run: fakeRun("tank", "idle-limit", 0.5), score: fakeScore() };
+          }
+          await new Promise<void>((resolve) => {
+            if (opts.externalSignal?.aborted) {
+              healerAbortReason = opts.externalSignal.reason;
+              return resolve();
+            }
+            opts.externalSignal?.addEventListener(
+              "abort",
+              () => {
+                healerAbortReason = opts.externalSignal?.reason;
+                resolve();
+              },
+              { once: true },
+            );
+            setTimeout(resolve, 2_000);
+          });
+          return { run: fakeRun("healer", String(healerAbortReason ?? "timeout"), 0.5), score: fakeScore() };
+        },
+        log: () => {},
+      });
+      expect(healerAbortReason).toBe("member-idle-limit");
+
+      // Case 2: Combined live cost across tank ($1.20) + healer ($0.90) crosses maxCostUsd ($2.00).
+      let costAbortReason: unknown = null;
+      await runPartyEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "stub",
+        model: "stub",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        memberFilter: ["tank", "healer"],
+        maxCostUsd: 2.0,
+        spawnClient: spawnStub,
+        runMemberEval: async (opts) => {
+          if (opts.party?.member === "tank") {
+            opts.onCostUpdate?.(1.2);
+          } else {
+            await Bun.sleep(20);
+            opts.onCostUpdate?.(0.9);
+          }
+          await new Promise<void>((resolve) => {
+            if (opts.externalSignal?.aborted) {
+              costAbortReason = opts.externalSignal.reason;
+              return resolve();
+            }
+            opts.externalSignal?.addEventListener(
+              "abort",
+              () => {
+                costAbortReason = opts.externalSignal?.reason;
+                resolve();
+              },
+              { once: true },
+            );
+            setTimeout(resolve, 2_000);
+          });
+          return { run: fakeRun(opts.party!.member, String(costAbortReason ?? "timeout"), 1.0), score: fakeScore() };
+        },
+        log: () => {},
+      });
+      expect(costAbortReason).toBe("max-cost");
+    } finally {
+      readyServer.stop(true);
+    }
+  });
+
+  test("runEval aborts with max-cost when single-run onProgress reaches maxCostUsd", async () => {
+    const home = makeTmp();
+    const token = "cost-test-tok";
+    const srv = Bun.serve({
+      port: 0,
+      fetch: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            contract: { name: "wrathbench" },
+            player: { name: "Tankpartyb", level: 20, race: "Human", class: "Warrior", zone: "Westfall", map: 0 },
+            world: { map: 0, x: -11201.9, y: 1676.0, z: 25.8 },
+          });
+        }
+        if (url.pathname === "/lua") {
+          return Response.json({
+            ok: true,
+            values: [
+              {
+                name: "Tankpartyb",
+                level: 20,
+                xp: 0,
+                xp_max: 10000,
+                money: 0,
+                dead: false,
+                map: 0,
+                x: -11201.9,
+                y: 1676.0,
+                z: 25.8,
+                zone: "Westfall",
+                area: "Moonbrook",
+                completed: [],
+                completed_ok: true,
+                had_goals: false,
+                combat_kills: [],
+                party_count: 4,
+                self_guid: "0x0000000000000004",
+                party_guids: [],
+                pet_guids: [],
+              },
+            ],
+          });
+        }
+        return Response.json({});
+      },
+    });
+    try {
+      const { run } = await runEval({
+        home,
+        evalId: DEADMINES_EVAL_ID,
+        driver: "costly",
+        model: "test",
+        url: `http://127.0.0.1:${srv.port}`,
+        token,
+        character: "Tankpartyb",
+        allowExisting: true,
+        maxCostUsd: 1.5,
+        pollMs: 500,
+        drivers: {
+          costly: {
+            id: "costly",
+            label: "Costly",
+            run: async (ctx) => {
+              ctx.onProgress({ turns: 1, toolCalls: 1, costUsd: 0.75, tokens: null });
+              expect(ctx.signal.aborted).toBe(false);
+              ctx.onProgress({ turns: 2, toolCalls: 2, costUsd: 1.55, tokens: null });
+              await new Promise<void>((resolve) => {
+                if (ctx.signal.aborted) return resolve();
+                ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+                setTimeout(resolve, 1_000);
+              });
+              expect(ctx.signal.aborted).toBe(true);
+              return { turns: 2, toolCalls: 2, costUsd: 1.55, tokens: null, endReason: "max-cost" };
+            },
+          },
+        },
+        log: () => {},
+      });
+      expect(run.endReason).toBe("max-cost");
+      expect(run.status).toBe("failed");
+    } finally {
+      srv.stop(true);
+    }
   });
 });

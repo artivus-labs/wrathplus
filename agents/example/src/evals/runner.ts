@@ -61,6 +61,10 @@ export interface RunEvalOptions {
   idleMs?: number;
   /** Optional max turns cap (for quick smoke runs). */
   maxTurns?: number;
+  /** Optional per-run USD cost cap; stops the run with `max-cost` once reached. */
+  maxCostUsd?: number;
+  /** Optional callback notified whenever the driver reports an updated cumulative cost (USD). */
+  onCostUpdate?: (costUsd: number) => void;
   /** Optional character name to create/enter at character select or verify in world. */
   character?: string;
   /** Create a brand-new character at CharSelect (refuses if character already exists). */
@@ -945,6 +949,17 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       runRecord.tokens = p.tokens;
       runRecord.hasSession = existsSync(join(sessionDir, "session.json"));
       writeEvalRun(options.home, runRecord);
+      if (typeof p.costUsd === "number" && Number.isFinite(p.costUsd)) {
+        options.onCostUpdate?.(p.costUsd);
+        if (
+          options.maxCostUsd !== undefined &&
+          p.costUsd >= options.maxCostUsd &&
+          !abortController.signal.aborted
+        ) {
+          recordLog(`[eval] cost limit reached ($${p.costUsd.toFixed(2)} >= $${options.maxCostUsd.toFixed(2)})`);
+          triggerStop("max-cost", Math.min(Date.now(), deadlineAtMs));
+        }
+      }
     };
 
     recordLog(

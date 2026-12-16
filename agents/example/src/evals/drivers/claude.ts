@@ -8,6 +8,7 @@ import {
   abortableSleep,
   asNumber,
   buildEvalMcpEnv,
+  createNudgeBackoff,
   EVAL_MCP_TOOLS,
   evalSystemPrompt,
   formatNudge,
@@ -74,6 +75,7 @@ export const claudeDriver: EvalDriver = {
     let segment = 0;
     let endReason = "completed";
     let errorMsg: string | undefined;
+    const nudgeBackoff = createNudgeBackoff();
 
     try {
       while (!ctx.signal.aborted) {
@@ -145,8 +147,8 @@ export const claudeDriver: EvalDriver = {
           endReason = "goal-complete";
           break;
         }
-        // Small pause before nudging a new turn if the model returned without finishing.
-        await abortableSleep(2_000, ctx.signal);
+        // Pause before nudging a new turn if the model returned without finishing; back off when stagnant.
+        await abortableSleep(nudgeBackoff.nextDelayMs(ctx.latestScore()), ctx.signal);
       }
     } catch (err) {
       if (!ctx.signal.aborted) {
