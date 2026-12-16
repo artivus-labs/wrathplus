@@ -58,12 +58,11 @@ bun run agent eval party \
   --model sonnet \
   --server 127.0.0.1:3724 \
   --realm "WrathBench" \
-  --headed tank,healer \
   --plus \
   --stage
 ```
 
-Pass `--driver stub` for a `$0` connectivity/staging check, omit `--stage` to reuse an already-staged party, or pass `--headed tank,healer --plus` to render Tank & Healer POVs in Plus graphics while keeping the 3 DPS headless.
+All 5 clients run headless (`WOW_HEADLESS=1`) by default so no desktop windows pop up and every POV streams live MJPEG / records MP4 in the Agent Console (`/evals`). Pass `--plus` to enable `[experience] profile = "plus"` on the launched clients (including headless streams), `--driver stub` for a `$0` connectivity/staging check, omit `--stage` to reuse an already-staged party, or add `--headed tank,healer` if you also want desktop windows for specific roles.
 
 ---
 
