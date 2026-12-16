@@ -10,6 +10,20 @@ export interface DriverProgress {
   tokens: { input: number; output: number; cacheRead: number } | null;
 }
 
+export interface BudgetLease {
+  /** Maximum incremental USD spend permitted for this single query/invocation. */
+  readonly limitUsd: number;
+  /** Release the lease after the invocation finishes, recording its incremental USD spend. */
+  release(spentUsd: number): void;
+}
+
+export interface BudgetAllocator {
+  /** Reserve a disjoint USD slice for the next invocation, or return null when exhausted. */
+  acquire(): BudgetLease | null;
+  /** Remaining unspent budget across the run or party (may include in-flight reservations). */
+  remainingUsd(): number;
+}
+
 export interface DriverContext {
   runId: string;
   evalDef: EvalDefinition;
@@ -35,6 +49,8 @@ export interface DriverContext {
   party?: EvalRunRecord["party"];
   /** Optional max turns cap (smoke runs). */
   maxTurns?: number;
+  /** Optional coordinated USD budget allocator (enforces disjoint slices across concurrent party members). */
+  budget?: BudgetAllocator;
   /** Aborted by the eval monitor when the goal completes, wall clock expires, or user stops. */
   signal: AbortSignal;
   /** Current live score snapshot, for concise turn-boundary nudges. */
@@ -53,6 +69,8 @@ export interface DriverResult extends DriverProgress {
 export interface EvalDriver {
   readonly id: string;
   readonly label: string;
+  /** True when the driver reports live USD spend and enforces per-invocation budget leases. */
+  readonly supportsCostBudget?: boolean;
   run(ctx: DriverContext): Promise<DriverResult>;
 }
 

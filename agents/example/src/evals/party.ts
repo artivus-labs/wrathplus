@@ -15,9 +15,9 @@ import {
   type EvalScore,
   type PartyMemberSpec,
 } from "../../../console/server/evals.ts";
-import { abortableSleep } from "./drivers/shared.ts";
-import { runEval, type RunEvalOptions } from "./runner.ts";
-import type { EvalRunnerSummary } from "./types.ts";
+import { abortableSleep, abortCodeFromEndReason, createBudgetAllocator } from "./drivers/shared.ts";
+import { EVAL_DRIVERS, runEval, type RunEvalOptions } from "./runner.ts";
+import type { EvalDriver, EvalRunnerSummary } from "./types.ts";
 
 export interface RunPartyEvalOptions {
   home: string;
@@ -70,6 +70,8 @@ export interface RunPartyEvalOptions {
     headed: boolean,
     contract: string | null,
   ) => SpawnedClient;
+  /** Optional driver registry override (testing). */
+  drivers?: Readonly<Record<string, EvalDriver>>;
   /** Optional member eval runner override (testing). */
   runMemberEval?: (opts: RunEvalOptions) => Promise<EvalRunnerSummary>;
   log?: (line: string) => void;
@@ -353,6 +355,24 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
   if (!evalDef || !evalDef.dungeon) {
     throw new Error(`eval "${evalId}" is not a dungeon/party eval (expected ${DEADMINES_EVAL_ID})`);
   }
+  const drivers = options.drivers ?? EVAL_DRIVERS;
+  const driver = drivers[options.driver];
+  if (!driver) {
+    throw new Error(`unknown driver "${options.driver}" (available: ${Object.keys(drivers).join(", ")})`);
+  }
+  if (options.maxCostUsd !== undefined) {
+    if (!(Number.isFinite(options.maxCostUsd) && options.maxCostUsd > 0)) {
+      throw new Error("--max-cost-usd must be > 0");
+    }
+    if (!driver.supportsCostBudget) {
+      const supported = Object.values(drivers)
+        .filter((d) => d.supportsCostBudget)
+        .map((d) => d.id);
+      throw new Error(
+        `--max-cost-usd is not supported for driver "${driver.id}" (no live USD cost metering; supported: ${supported.join(", ") || "none"})`,
+      );
+    }
+  }
   if (!options.spawnClient) {
     if (!existsSync(options.binary)) {
       throw new Error(`wrathplus binary not found at ${options.binary}`);
@@ -436,6 +456,17 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
 
     const sharedKilledBosses = new Set<number>();
     const memberCosts = new Map<string, number>();
+    const partyBudget =
+      options.maxCostUsd !== undefined
+        ? createBudgetAllocator(options.maxCostUsd, members.length, (spent) => {
+            if (!sharedAbort.signal.aborted) {
+              log(
+                `[party] combined cost limit reached ($${spent.toFixed(2)} >= $${options.maxCostUsd!.toFixed(2)}) — stopping all party members`,
+              );
+              sharedAbort.abort("max-cost");
+            }
+          })
+        : undefined;
     const checkCombinedCost = (member: string, costUsd: number | null | undefined) => {
       if (typeof costUsd !== "number" || !Number.isFinite(costUsd)) return;
       memberCosts.set(member, costUsd);
@@ -472,6 +503,8 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             maxDurationMs: options.maxDurationMs,
             idleMs: options.idleMs,
             maxTurns: options.maxTurns,
+            budget: partyBudget,
+            drivers: options.drivers,
             character: client.spec.character,
             promptOverride,
             party: { id: partyId, member: client.spec.member, role: client.spec.role, size: members.length },
@@ -489,14 +522,12 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             log: (line) => log(`[${client.spec.member}] ${line}`),
           });
           checkCombinedCost(client.spec.member, summary.run.costUsd);
-          const reason = summary.run.endReason;
-          if (
-            !sharedAbort.signal.aborted &&
-            !summary.score.passed &&
-            (reason === "idle-limit" || reason === "driver-error" || reason === "max-cost")
-          ) {
-            log(`[party] ${client.spec.character} (${client.spec.member}) ended early (${reason}) — stopping remaining party members`);
-            sharedAbort.abort(`member-${reason}`);
+          const abortCode = abortCodeFromEndReason(summary.run.endReason);
+          if (!sharedAbort.signal.aborted && !summary.score.passed && abortCode) {
+            log(
+              `[party] ${client.spec.character} (${client.spec.member}) ended early (${summary.run.endReason}) — stopping remaining party members`,
+            );
+            sharedAbort.abort(`member-${abortCode}`);
           }
           return { client, summary };
         } catch (err) {

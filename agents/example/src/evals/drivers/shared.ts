@@ -3,7 +3,7 @@
 
 import { tokenFile } from "../../env.ts";
 import type { EvalScore } from "../../../../console/server/evals.ts";
-import type { DriverContext } from "../types.ts";
+import type { BudgetAllocator, BudgetLease, DriverContext } from "../types.ts";
 
 /** Clean eval tool names on our WrathPlus MCP server (no judge/propose tools, no local shell). */
 export const EVAL_MCP_TOOL_NAMES = [
@@ -135,6 +135,73 @@ export function createNudgeBackoff(baseMs = 2_000, maxMs = 30_000): { nextDelayM
       }
       if (unchanged === 0) return baseMs;
       return Math.min(maxMs, Math.round(baseMs * 2 ** unchanged));
+    },
+  };
+}
+
+export const PARTY_ABORT_CODES = ["idle-limit", "driver-error", "max-cost"] as const;
+export type PartyAbortCode = (typeof PARTY_ABORT_CODES)[number];
+
+/** Match both exact end-reason codes (`driver-error`) and runner-formatted details (`driver-error: <msg>`). */
+export function abortCodeFromEndReason(endReason: string | null | undefined): PartyAbortCode | null {
+  if (!endReason) return null;
+  for (const code of PARTY_ABORT_CODES) {
+    if (endReason === code || endReason.startsWith(`${code}:`)) return code;
+  }
+  return null;
+}
+
+/**
+ * Coordinates a shared USD budget across 1 or more concurrent eval invocations (e.g. a 5-agent
+ * party). Each active `query()` reserves a disjoint slice (`available / unleasedSlots`) so
+ * simultaneous queries cannot each spend the full shared balance; unused reservation returns to
+ * the pool on `release(spentUsd)`.
+ *
+ * Note: Claude Agent SDK enforces `maxBudgetUsd` between API requests inside a `query()`, so an
+ * already in-flight request can slightly overshoot its slice before the SDK stops with
+ * `error_max_budget_usd`; any overshoot is deducted from subsequent slices.
+ */
+export function createBudgetAllocator(
+  totalUsd: number,
+  maxConcurrent = 1,
+  onExhausted?: (spentUsd: number) => void,
+): BudgetAllocator {
+  const slots = Math.max(1, Math.floor(maxConcurrent));
+  let spentUsd = 0;
+  let reservedUsd = 0;
+  let activeLeases = 0;
+  let exhaustedNotified = false;
+  const EPS = 1e-6;
+
+  return {
+    remainingUsd(): number {
+      return Math.max(0, totalUsd - spentUsd);
+    },
+    acquire(): BudgetLease | null {
+      const available = totalUsd - spentUsd - reservedUsd;
+      if (available <= EPS) return null;
+      const unleasedSlots = Math.max(1, slots - activeLeases);
+      const limitUsd = Math.max(0.0001, Math.floor((available / unleasedSlots) * 10_000) / 10_000);
+      const actualReservation = Math.min(available, limitUsd);
+      reservedUsd += actualReservation;
+      activeLeases++;
+      let released = false;
+      return {
+        limitUsd: actualReservation,
+        release(deltaUsd: number): void {
+          if (released) return;
+          released = true;
+          reservedUsd = Math.max(0, reservedUsd - actualReservation);
+          activeLeases = Math.max(0, activeLeases - 1);
+          if (Number.isFinite(deltaUsd) && deltaUsd > 0) {
+            spentUsd += deltaUsd;
+          }
+          if (spentUsd >= totalUsd - EPS && !exhaustedNotified) {
+            exhaustedNotified = true;
+            onExhausted?.(spentUsd);
+          }
+        },
+      };
     },
   };
 }

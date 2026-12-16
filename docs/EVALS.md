@@ -62,7 +62,7 @@ bun run agent eval party \
   --stage
 ```
 
-All 5 clients run headless (`WOW_HEADLESS=1`) by default so no desktop windows pop up and every POV streams live MJPEG / records MP4 in the Agent Console (`/evals`). Pass `--plus` to enable `[experience] profile = "plus"` on the launched clients (including headless streams), `--driver stub` for a `$0` connectivity/staging check, omit `--stage` to reuse an already-staged party, or add `--headed tank,healer` if you also want desktop windows for specific roles.
+All 5 clients run headless (`WOW_HEADLESS=1`) by default so no desktop windows pop up and every POV streams live MJPEG / records MP4 in the Agent Console (`/evals`). Pass `--plus` to enable `[experience] profile = "plus"` on the launched clients (including headless streams), `--max-cost-usd <n>` (supported on `--driver claude`, which enforces disjoint per-member SDK `maxBudgetUsd` slices — note an already in-flight API call can slightly overshoot its slice before stopping), `--driver stub` for a `$0` connectivity/staging check, omit `--stage` to reuse an already-staged party, or add `--headed tank,healer` if you also want desktop windows for specific roles.
 
 ---
 

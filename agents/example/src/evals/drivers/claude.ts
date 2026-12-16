@@ -3,7 +3,7 @@
 
 import { query, type Options, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { claudeAuth, claudeEnv } from "../../env.ts";
-import type { DriverContext, DriverProgress, DriverResult, EvalDriver } from "../types.ts";
+import type { BudgetLease, DriverContext, DriverProgress, DriverResult, EvalDriver } from "../types.ts";
 import {
   abortableSleep,
   asNumber,
@@ -16,150 +16,218 @@ import {
 
 export { EVAL_MCP_TOOLS };
 
-export const claudeDriver: EvalDriver = {
-  id: "claude",
-  label: "Claude (Agent SDK over WrathPlus MCP)",
-  async run(ctx: DriverContext): Promise<DriverResult> {
-    const started = Date.now();
-    ctx.log(`[claude] model=${ctx.model} auth=${claudeAuth()} contract=${ctx.contract ?? "none"}`);
+export type ClaudeQueryFn = (params: { prompt: string; options?: Options }) => AsyncIterable<SDKMessage>;
 
-    const abortController = new AbortController();
-    const onAbort = () => abortController.abort();
-    ctx.signal.addEventListener("abort", onAbort, { once: true });
+export interface ClaudeDriverOptions {
+  /** Override SDK `query` function (testing). */
+  queryFn?: ClaudeQueryFn;
+  /** Override continuation nudge backoff base/max ms (testing). */
+  nudgeBaseMs?: number;
+  nudgeMaxMs?: number;
+}
 
-    let turns = 0;
-    let toolCalls = 0;
-    let costUsd = 0;
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let sessionId: string | undefined;
+export function createClaudeDriver(driverOpts: ClaudeDriverOptions = {}): EvalDriver {
+  const runQuery: ClaudeQueryFn = driverOpts.queryFn ?? ((p) => query(p));
+  return {
+    id: "claude",
+    label: "Claude (Agent SDK over WrathPlus MCP)",
+    supportsCostBudget: true,
+    async run(ctx: DriverContext): Promise<DriverResult> {
+      const started = Date.now();
+      ctx.log(`[claude] model=${ctx.model} auth=${claudeAuth()} contract=${ctx.contract ?? "none"}`);
 
-    const emit = (): DriverProgress => {
-      const progress: DriverProgress = {
-        turns,
-        toolCalls,
-        costUsd: costUsd > 0 ? Math.round(costUsd * 10_000) / 10_000 : 0,
-        tokens: { input: inputTokens, output: outputTokens, cacheRead: cacheReadTokens },
-      };
-      ctx.onProgress(progress);
-      return progress;
-    };
+      const abortController = new AbortController();
+      const onAbort = () => abortController.abort();
+      ctx.signal.addEventListener("abort", onAbort, { once: true });
 
-    const mcpEnv = buildEvalMcpEnv(ctx);
+      let turns = 0;
+      let toolCalls = 0;
+      let costUsd = 0;
+      // Highest cumulative `total_cost_usd` reported for the active sessionId so resumed queries
+      // carrying prior transcript totals (`sdk.d.ts`: `total_cost_usd`) are never double-counted.
+      let sessionCostHighWater = 0;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let cacheReadTokens = 0;
+      let sessionId: string | undefined;
 
-    const baseOptions: Options = {
-      model: ctx.model,
-      ...(ctx.effort ? { effort: ctx.effort } : {}),
-      systemPrompt: evalSystemPrompt(ctx.autoplay),
-      tools: [],
-      allowedTools: EVAL_MCP_TOOLS,
-      permissionMode: "dontAsk",
-      persistSession: true,
-      settingSources: [],
-      abortController,
-      env: claudeEnv(),
-      mcpServers: {
-        wrathplus: {
-          command: "bun",
-          args: ["run", ctx.mcpEntry],
-          env: mcpEnv,
-        },
-      },
-      stderr: (data: string) => {
-        const line = data.trim();
-        if (line) ctx.log(`[mcp] ${line}`);
-      },
-    };
-
-    let segment = 0;
-    let endReason = "completed";
-    let errorMsg: string | undefined;
-    const nudgeBackoff = createNudgeBackoff();
-
-    try {
-      while (!ctx.signal.aborted) {
-        if (ctx.maxTurns && turns >= ctx.maxTurns) {
-          endReason = "max-turns";
-          break;
-        }
-        const prompt = segment === 0 ? ctx.evalDef.prompt : formatNudge(ctx, Date.now() - started);
-        segment++;
-        const remainingTurns = ctx.maxTurns ? Math.max(1, ctx.maxTurns - turns) : undefined;
-        const options: Options = {
-          ...baseOptions,
-          ...(sessionId ? { resume: sessionId } : {}),
-          ...(remainingTurns ? { maxTurns: remainingTurns } : {}),
+      const emit = (): DriverProgress => {
+        const progress: DriverProgress = {
+          turns,
+          toolCalls,
+          costUsd: costUsd > 0 ? Math.round(costUsd * 10_000) / 10_000 : 0,
+          tokens: { input: inputTokens, output: outputTokens, cacheRead: cacheReadTokens },
         };
+        ctx.onProgress(progress);
+        return progress;
+      };
 
-        let segmentCost = 0;
-        const stream = query({ prompt, options });
-        for await (const msg of stream as AsyncIterable<SDKMessage>) {
-          if (ctx.signal.aborted) break;
-          const m = msg as Record<string, unknown>;
-          if (typeof m.session_id === "string" && !sessionId) sessionId = m.session_id;
+      const mcpEnv = buildEvalMcpEnv(ctx);
 
-          if (m.type === "assistant") {
-            turns++;
-            const message = m.message as { content?: unknown[]; usage?: Record<string, unknown> } | undefined;
-            if (Array.isArray(message?.content)) {
-              for (const block of message.content) {
-                const b = block as { type?: string; name?: string; text?: string };
-                if (b.type === "tool_use") {
-                  toolCalls++;
-                  ctx.log(`[claude] turn ${turns} -> ${b.name ?? "tool"}`);
-                } else if (b.type === "text" && b.text?.trim()) {
-                  const preview = b.text.trim().replace(/\s+/g, " ").slice(0, 180);
-                  ctx.log(`[claude] ${preview}`);
-                }
-              }
-            }
-            if (message?.usage) {
-              inputTokens += asNumber(message.usage.input_tokens);
-              outputTokens += asNumber(message.usage.output_tokens);
-              cacheReadTokens += asNumber(message.usage.cache_read_input_tokens);
-            }
-            emit();
-          } else if (m.type === "result") {
-            const total = asNumber(m.total_cost_usd);
-            if (total > segmentCost) {
-              costUsd += total - segmentCost;
-              segmentCost = total;
-            }
-            emit();
-            if (m.subtype === "error_max_turns") {
-              endReason = "max-turns";
-              break;
-            }
-            if (m.is_error) {
-              const errs = Array.isArray(m.errors) ? m.errors.join("; ") : undefined;
-              errorMsg = typeof m.result === "string" && m.result
-                ? m.result
-                : errs || (typeof m.subtype === "string" ? m.subtype : "claude agent error");
-              endReason = "driver-error";
+      const baseOptions: Options = {
+        model: ctx.model,
+        ...(ctx.effort ? { effort: ctx.effort } : {}),
+        systemPrompt: evalSystemPrompt(ctx.autoplay),
+        tools: [],
+        allowedTools: EVAL_MCP_TOOLS,
+        permissionMode: "dontAsk",
+        persistSession: true,
+        settingSources: [],
+        abortController,
+        env: claudeEnv(),
+        mcpServers: {
+          wrathplus: {
+            command: "bun",
+            args: ["run", ctx.mcpEntry],
+            env: mcpEnv,
+          },
+        },
+        stderr: (data: string) => {
+          const line = data.trim();
+          if (line) ctx.log(`[mcp] ${line}`);
+        },
+      };
+
+      let segment = 0;
+      let endReason = "completed";
+      let errorMsg: string | undefined;
+      const nudgeBackoff = createNudgeBackoff(
+        driverOpts.nudgeBaseMs ?? 2_000,
+        driverOpts.nudgeMaxMs ?? 30_000,
+      );
+
+      try {
+        while (!ctx.signal.aborted) {
+          if (ctx.maxTurns && turns >= ctx.maxTurns) {
+            endReason = "max-turns";
+            break;
+          }
+          let lease: BudgetLease | null = null;
+          if (ctx.budget) {
+            lease = ctx.budget.acquire();
+            if (!lease) {
+              ctx.log("[claude] cost budget exhausted before next query");
+              endReason = "max-cost";
               break;
             }
           }
-        }
 
-        if (errorMsg || endReason === "max-turns" || ctx.signal.aborted) break;
-        if (ctx.latestScore()?.passed) {
-          endReason = "goal-complete";
-          break;
-        }
-        // Pause before nudging a new turn if the model returned without finishing; back off when stagnant.
-        await abortableSleep(nudgeBackoff.nextDelayMs(ctx.latestScore()), ctx.signal);
-      }
-    } catch (err) {
-      if (!ctx.signal.aborted) {
-        errorMsg = err instanceof Error ? err.message : String(err);
-        endReason = "driver-error";
-      }
-    } finally {
-      ctx.signal.removeEventListener("abort", onAbort);
-    }
+          const prompt = segment === 0 ? ctx.evalDef.prompt : formatNudge(ctx, Date.now() - started);
+          segment++;
+          const isResumed = Boolean(sessionId);
+          const remainingTurns = ctx.maxTurns ? Math.max(1, ctx.maxTurns - turns) : undefined;
+          const options: Options = {
+            ...baseOptions,
+            ...(sessionId ? { resume: sessionId } : {}),
+            ...(remainingTurns ? { maxTurns: remainingTurns } : {}),
+            ...(lease ? { maxBudgetUsd: lease.limitUsd } : {}),
+          };
 
-    const final = emit();
-    return { ...final, endReason, ...(errorMsg ? { error: errorMsg } : {}) };
-  },
-};
+          let segmentHighWater = 0;
+          let segmentIncrementalUsd = 0;
+          let hitQueryBudget = false;
+          try {
+            const stream = runQuery({ prompt, options });
+            for await (const msg of stream) {
+              if (ctx.signal.aborted) break;
+              const m = msg as Record<string, unknown>;
+              if (typeof m.session_id === "string" && !sessionId) sessionId = m.session_id;
+
+              if (m.type === "assistant") {
+                turns++;
+                const message = m.message as { content?: unknown[]; usage?: Record<string, unknown> } | undefined;
+                if (Array.isArray(message?.content)) {
+                  for (const block of message.content) {
+                    const b = block as { type?: string; name?: string; text?: string };
+                    if (b.type === "tool_use") {
+                      toolCalls++;
+                      ctx.log(`[claude] turn ${turns} -> ${b.name ?? "tool"}`);
+                    } else if (b.type === "text" && b.text?.trim()) {
+                      const preview = b.text.trim().replace(/\s+/g, " ").slice(0, 180);
+                      ctx.log(`[claude] ${preview}`);
+                    }
+                  }
+                }
+                if (message?.usage) {
+                  inputTokens += asNumber(message.usage.input_tokens);
+                  outputTokens += asNumber(message.usage.output_tokens);
+                  cacheReadTokens += asNumber(message.usage.cache_read_input_tokens);
+                }
+                emit();
+              } else if (m.type === "result") {
+                const total = asNumber(m.total_cost_usd);
+                if (total > 0) {
+                  let delta = 0;
+                  if (isResumed && segmentHighWater === 0 && sessionCostHighWater > 0 && total >= sessionCostHighWater) {
+                    // Resumed session carried forward prior transcript spend: count only new spend.
+                    delta = total - sessionCostHighWater;
+                    segmentHighWater = total;
+                  } else if (total > segmentHighWater) {
+                    delta = total - segmentHighWater;
+                    segmentHighWater = total;
+                  }
+                  if (delta > 0) {
+                    costUsd += delta;
+                    segmentIncrementalUsd += delta;
+                  }
+                  sessionCostHighWater = Math.max(sessionCostHighWater, total, costUsd);
+                }
+                emit();
+                if (m.subtype === "error_max_turns") {
+                  endReason = "max-turns";
+                  break;
+                }
+                if (m.subtype === "error_max_budget_usd") {
+                  hitQueryBudget = true;
+                  break;
+                }
+                if (m.is_error) {
+                  const errs = Array.isArray(m.errors) ? m.errors.join("; ") : undefined;
+                  errorMsg = typeof m.result === "string" && m.result
+                    ? m.result
+                    : errs || (typeof m.subtype === "string" ? m.subtype : "claude agent error");
+                  endReason = "driver-error";
+                  break;
+                }
+              }
+            }
+          } finally {
+            lease?.release(segmentIncrementalUsd);
+          }
+
+          if (hitQueryBudget) {
+            if (!ctx.budget || ctx.budget.remainingUsd() <= 1e-6) {
+              endReason = "max-cost";
+              break;
+            }
+            // In a concurrent party run, this member hit its disjoint slice; loop to check if
+            // unused budget from finished teammates is available, else acquire() stops with max-cost.
+            if (!ctx.signal.aborted && !ctx.latestScore()?.passed) {
+              continue;
+            }
+          }
+
+          if (errorMsg || endReason === "max-turns" || endReason === "max-cost" || ctx.signal.aborted) break;
+          if (ctx.latestScore()?.passed) {
+            endReason = "goal-complete";
+            break;
+          }
+          // Pause before nudging a new turn if the model returned without finishing; back off when stagnant.
+          await abortableSleep(nudgeBackoff.nextDelayMs(ctx.latestScore()), ctx.signal);
+        }
+      } catch (err) {
+        if (!ctx.signal.aborted) {
+          errorMsg = err instanceof Error ? err.message : String(err);
+          endReason = "driver-error";
+        }
+      } finally {
+        ctx.signal.removeEventListener("abort", onAbort);
+      }
+
+      const final = emit();
+      return { ...final, endReason, ...(errorMsg ? { error: errorMsg } : {}) };
+    },
+  };
+}
+
+export const claudeDriver: EvalDriver = createClaudeDriver();

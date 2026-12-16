@@ -11,7 +11,8 @@ import {
   scoreNorthshire,
   scoreSessionDir,
 } from "../../console/server/evals.ts";
-import { buildEvalMcpEnv, createNudgeBackoff, formatNudge } from "../src/evals/drivers/shared.ts";
+import { createClaudeDriver, type ClaudeQueryFn } from "../src/evals/drivers/claude.ts";
+import { abortCodeFromEndReason, buildEvalMcpEnv, createNudgeBackoff, formatNudge } from "../src/evals/drivers/shared.ts";
 import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
 import { prepareMemberClientHome, runPartyEval, selectPartyMembers, type SpawnedClient } from "../src/evals/party.ts";
 import { runEval } from "../src/evals/runner.ts";
@@ -717,8 +718,8 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
       await runPartyEval({
         home: makeTmp(),
         evalId: DEADMINES_EVAL_ID,
-        driver: "stub",
-        model: "stub",
+        driver: "claude",
+        model: "sonnet",
         server: "127.0.0.1:3724",
         realm: "WrathBench",
         binary: "/bin/true",
@@ -803,10 +804,47 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
             ],
           });
         }
+        if (url.pathname === "/events") {
+          return Response.json({ events: [{ event: "QUEST_QUERY_COMPLETE", seq: 1, args: [] }], next: 2 });
+        }
         return Response.json({});
       },
     });
     try {
+      // Drivers without live USD metering (codex, stub) reject --max-cost-usd before launch.
+      await expect(
+        runEval({
+          home,
+          evalId: DEADMINES_EVAL_ID,
+          driver: "codex",
+          model: "gpt-6.2-sol",
+          url: `http://127.0.0.1:${srv.port}`,
+          token,
+          character: "Tankpartyb",
+          allowExisting: true,
+          maxCostUsd: 1.5,
+          log: () => {},
+        }),
+      ).rejects.toThrow(/not supported for driver "codex"/);
+
+      await expect(
+        runPartyEval({
+          home,
+          evalId: DEADMINES_EVAL_ID,
+          driver: "stub",
+          model: "stub",
+          server: "127.0.0.1:3724",
+          realm: "WrathBench",
+          binary: "/bin/true",
+          dataDir: "/tmp",
+          maxCostUsd: 1.5,
+          spawnClient: () => {
+            throw new Error("must not spawn clients when maxCostUsd is rejected");
+          },
+          log: () => {},
+        }),
+      ).rejects.toThrow(/not supported for driver "stub"/);
+
       const { run } = await runEval({
         home,
         evalId: DEADMINES_EVAL_ID,
@@ -822,6 +860,7 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
           costly: {
             id: "costly",
             label: "Costly",
+            supportsCostBudget: true,
             run: async (ctx) => {
               ctx.onProgress({ turns: 1, toolCalls: 1, costUsd: 0.75, tokens: null });
               expect(ctx.signal.aborted).toBe(false);
@@ -842,6 +881,322 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
       expect(run.status).toBe("failed");
     } finally {
       srv.stop(true);
+    }
+  });
+
+  test("throwing driver through real runEval persists driver-error:<msg>, aborts sibling, and awaits finalization before client kill", async () => {
+    expect(abortCodeFromEndReason("driver-error: boom")).toBe("driver-error");
+    expect(abortCodeFromEndReason("idle-limit")).toBe("idle-limit");
+    expect(abortCodeFromEndReason("max-turns")).toBeNull();
+
+    const makeMockClient = (name: string) =>
+      Bun.serve({
+        port: 0,
+        fetch: async (req) => {
+          const url = new URL(req.url);
+          if (url.pathname === "/status") {
+            return Response.json({
+              state: "InWorld",
+              in_world: true,
+              contract: { name: "wrathbench" },
+              player: { name, level: 20, race: "Human", class: "Warrior", zone: "Westfall", map: 0 },
+              world: { map: 0, x: -11201.9, y: 1676.0, z: 25.8 },
+            });
+          }
+          if (url.pathname === "/lua") {
+            return Response.json({
+              ok: true,
+              values: [
+                {
+                  name,
+                  level: 20,
+                  xp: 0,
+                  xp_max: 10000,
+                  money: 0,
+                  dead: false,
+                  map: 0,
+                  x: -11201.9,
+                  y: 1676.0,
+                  z: 25.8,
+                  zone: "Westfall",
+                  area: "Moonbrook",
+                  completed: [],
+                  completed_ok: true,
+                  had_goals: false,
+                  combat_kills: [],
+                  party: 1,
+                  self_guid: "0x0000000000000004",
+                  party_guids: [],
+                  pet_guids: [],
+                },
+              ],
+            });
+          }
+          if (url.pathname === "/events") {
+          return Response.json({ events: [{ event: "QUEST_QUERY_COMPLETE", seq: 1, args: [] }], next: 2 });
+        }
+        return Response.json({});
+        },
+      });
+
+    const srvTank = makeMockClient("Tankpartyb");
+    const srvHealer = makeMockClient("Healpartyc");
+    const timeline: string[] = [];
+    let healerSawAbort = false;
+
+    try {
+      const summary = await runPartyEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "flaky",
+        model: "test",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        allowExisting: true,
+        memberFilter: ["tank", "healer"],
+        drivers: {
+          flaky: {
+            id: "flaky",
+            label: "Flaky",
+            run: async (ctx) => {
+              if (ctx.party?.member === "tank") {
+                await Bun.sleep(30);
+                throw new Error("SDK connection dropped");
+              }
+              await new Promise<void>((resolve) => {
+                if (ctx.signal.aborted) {
+                  healerSawAbort = true;
+                  return resolve();
+                }
+                ctx.signal.addEventListener(
+                  "abort",
+                  () => {
+                    healerSawAbort = true;
+                    resolve();
+                  },
+                  { once: true },
+                );
+                setTimeout(resolve, 3_000);
+              });
+              // Simulate async cleanup/finalization after abort.
+              await Bun.sleep(40);
+              timeline.push("healer:finalized");
+              return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "member-driver-error" };
+            },
+          },
+        },
+        spawnClient: (spec, port) => ({
+          spec,
+          port,
+          url: `http://127.0.0.1:${spec.member === "tank" ? srvTank.port : srvHealer.port}`,
+          homeDir: makeTmp(),
+          tokenFile: "",
+          token: `tok-${spec.member}`,
+          headed: false,
+          proc: {
+            exitCode: null,
+            kill: () => timeline.push(`kill:${spec.member}`),
+            exited: Promise.resolve(0),
+          } as unknown as SpawnedClient["proc"],
+        }),
+        log: () => {},
+      });
+
+      expect(healerSawAbort).toBe(true);
+      expect(summary.members.find((m) => m.member === "tank")?.status).toBe("failed");
+      const finIdx = timeline.indexOf("healer:finalized");
+      const killIdx = timeline.findIndex((e) => e.startsWith("kill:"));
+      expect(finIdx).toBeGreaterThan(-1);
+      expect(killIdx).toBeGreaterThan(finIdx);
+    } finally {
+      srvTank.stop(true);
+      srvHealer.stop(true);
+    }
+  });
+
+  test("createClaudeDriver enforces maxBudgetUsd on long tool loop, avoids double-counting resumed totals, and splits party budget cleanly", async () => {
+    const makeMockClient = (name: string) =>
+      Bun.serve({
+        port: 0,
+        fetch: async (req) => {
+          const url = new URL(req.url);
+          if (url.pathname === "/status") {
+            return Response.json({
+              state: "InWorld",
+              in_world: true,
+              contract: { name: "wrathbench" },
+              player: { name, level: 20, race: "Human", class: "Warrior", zone: "Westfall", map: 0 },
+              world: { map: 0, x: -11201.9, y: 1676.0, z: 25.8 },
+            });
+          }
+          if (url.pathname === "/lua") {
+            return Response.json({
+              ok: true,
+              values: [
+                {
+                  name,
+                  level: 20,
+                  xp: 0,
+                  xp_max: 10000,
+                  money: 0,
+                  dead: false,
+                  map: 0,
+                  x: -11201.9,
+                  y: 1676.0,
+                  z: 25.8,
+                  zone: "Westfall",
+                  area: "Moonbrook",
+                  completed: [],
+                  completed_ok: true,
+                  had_goals: false,
+                  combat_kills: [],
+                  party: 1,
+                  self_guid: "0x0000000000000004",
+                  party_guids: [],
+                  pet_guids: [],
+                },
+              ],
+            });
+          }
+          if (url.pathname === "/events") {
+          return Response.json({ events: [{ event: "QUEST_QUERY_COMPLETE", seq: 1, args: [] }], next: 2 });
+        }
+        return Response.json({});
+        },
+      });
+
+    // Part A: Resumed multi-segment totals + long tool loop hitting error_max_budget_usd.
+    const srvA = makeMockClient("Tankpartyb");
+    const seenBudgetsA: Array<number | undefined> = [];
+    let callA = 0;
+    const queryA: ClaudeQueryFn = ({ options }) => {
+      seenBudgetsA.push(options?.maxBudgetUsd);
+      callA++;
+      const thisCall = callA;
+      return (async function* () {
+        if (thisCall === 1) {
+          yield {
+            type: "assistant",
+            session_id: "sess-1",
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__client_status" }], usage: { input_tokens: 100, output_tokens: 20 } },
+          } as unknown as Parameters<typeof Object>[0];
+          yield { type: "result", session_id: "sess-1", subtype: "success", is_error: false, total_cost_usd: 0.4 } as unknown as Parameters<typeof Object>[0];
+        } else if (thisCall === 2) {
+          // Resumed session carries forward 0.40 -> cumulative 0.65 (incremental 0.25).
+          expect(options?.resume).toBe("sess-1");
+          yield {
+            type: "assistant",
+            session_id: "sess-1",
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }], usage: { input_tokens: 120, output_tokens: 30 } },
+          } as unknown as Parameters<typeof Object>[0];
+          yield { type: "result", session_id: "sess-1", subtype: "success", is_error: false, total_cost_usd: 0.65 } as unknown as Parameters<typeof Object>[0];
+        } else {
+          // Long tool loop inside query 3 stops with error_max_budget_usd at cumulative 1.00 (incremental 0.35).
+          for (let i = 0; i < 4; i++) {
+            yield {
+              type: "assistant",
+              session_id: "sess-1",
+              message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }] },
+            } as unknown as Parameters<typeof Object>[0];
+          }
+          yield { type: "result", session_id: "sess-1", subtype: "error_max_budget_usd", is_error: true, total_cost_usd: 1.0 } as unknown as Parameters<typeof Object>[0];
+        }
+      })();
+    };
+
+    try {
+      const resA = await runEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        url: `http://127.0.0.1:${srvA.port}`,
+        token: "tok-a",
+        character: "Tankpartyb",
+        allowExisting: true,
+        maxCostUsd: 1.0,
+        pollMs: 500,
+        drivers: { claude: createClaudeDriver({ queryFn: queryA, nudgeBaseMs: 5, nudgeMaxMs: 5 }) },
+        log: () => {},
+      });
+      // Budget passed to each segment is remaining budget (1.00 -> 0.60 -> 0.35), NOT double-counted!
+      expect(seenBudgetsA).toEqual([1, 0.6, 0.35]);
+      expect(resA.run.costUsd).toBe(1);
+      expect(resA.run.endReason).toBe("max-cost");
+      expect(resA.run.toolCalls).toBe(6);
+    } finally {
+      srvA.stop(true);
+    }
+
+    // Part B: Concurrent 2-member party shares maxCostUsd=$2.00 via disjoint slices ($1.00 each, NOT $2.00 each).
+    const srvB1 = makeMockClient("Tankpartyb");
+    const srvB2 = makeMockClient("Healpartyc");
+    const initialSlices: number[] = [];
+    let releaseBarrier!: () => void;
+    const bothEntered = new Promise<void>((r) => {
+      releaseBarrier = r;
+    });
+    let enteredCount = 0;
+    const queryParty: ClaudeQueryFn = ({ options }) => {
+      const slice = options?.maxBudgetUsd ?? -1;
+      const resumed = Boolean(options?.resume);
+      if (!resumed) initialSlices.push(slice);
+      return (async function* () {
+        if (!resumed) {
+          enteredCount++;
+          if (enteredCount >= 2) releaseBarrier();
+          await bothEntered;
+          // Tank finishes spending $1.00 (hits its slice), Healer finishes spending $1.00 (exhausts pool).
+          yield {
+            type: "assistant",
+            session_id: `sess-${enteredCount}`,
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }] },
+          } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: `sess-${enteredCount}`,
+            subtype: "error_max_budget_usd",
+            is_error: true,
+            total_cost_usd: slice,
+          } as unknown as Parameters<typeof Object>[0];
+        }
+      })();
+    };
+
+    try {
+      const partyRes = await runPartyEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        allowExisting: true,
+        memberFilter: ["tank", "healer"],
+        maxCostUsd: 2.0,
+        drivers: { claude: createClaudeDriver({ queryFn: queryParty, nudgeBaseMs: 5, nudgeMaxMs: 5 }) },
+        spawnClient: (spec, port) => ({
+          spec,
+          port,
+          url: `http://127.0.0.1:${spec.member === "tank" ? srvB1.port : srvB2.port}`,
+          homeDir: makeTmp(),
+          tokenFile: "",
+          token: `tok-${spec.member}`,
+          headed: false,
+          proc: { exitCode: null, kill: () => {}, exited: Promise.resolve(0) } as unknown as SpawnedClient["proc"],
+        }),
+        log: () => {},
+      });
+      // Both concurrent queries received disjoint $1.00 slices summing to exactly $2.00.
+      expect(initialSlices).toEqual([1, 1]);
+      expect(partyRes.totalCostUsd).toBe(2);
+    } finally {
+      srvB1.stop(true);
+      srvB2.stop(true);
     }
   });
 });
