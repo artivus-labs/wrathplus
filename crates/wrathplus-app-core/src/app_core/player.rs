@@ -144,6 +144,10 @@ pub struct Player {
     /// rest is sent on its own ([`crate::player::movement_net::stream_self_movement`]) before the next
     /// facing change can carry it as a move.
     pub last_pos: [f32; 3],
+    /// Set by `check_area_triggers` when `pos` enters an unlatched `AreaTrigger.dbc` volume ahead
+    /// of `last_pos`: requests an immediate `MSG_MOVE_HEARTBEAT` on the next movement tick so the
+    /// server's stored position is inside the volume before `CMSG_AREATRIGGER` goes out.
+    pub trigger_heartbeat: bool,
     /// A stand state committed locally, sent or from `SMSG_STANDSTATE_UPDATE`, whose echo into
     /// `UNIT_FIELD_BYTES_1` has not landed: the reference's predicted cache `[player+0x1d68]`
     /// (`0x6127b0`).

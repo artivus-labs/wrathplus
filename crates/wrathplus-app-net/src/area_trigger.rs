@@ -7,12 +7,15 @@
 //! clears the latch. So a portal fires once per entry, and a portal's destination is authored
 //! outside the return trigger, so a round trip is not a loop.
 //!
-//! The server re-checks the claim with 5 yd of slop and ignores it while taxi-flying
-//! (vmangos `Handlers/MiscHandler.cpp:622`).
-//!
-//! A GM teleport straight into a volume sends this in the same instant as the teleport ack, and
-//! the server may test it against the pre-teleport position and ignore it; the latch does not
-//! retry. Probe by moving into the volume instead.
+//! The server re-checks the claim and ignores it while taxi-flying: vmangos allows 5 yd of slop
+//! (`Handlers/MiscHandler.cpp:622`), whereas AzerothCore enforces `0.0` slop on non-tavern
+//! triggers such as instance portals (`Handlers/MiscHandler.cpp:716`). Because movement heartbeats
+//! only go out every 500 ms (~3.5 yd at run speed), sending `CMSG_AREATRIGGER` the instant the
+//! local position crosses the boundary lets the server reject the claim against the stale
+//! pre-heartbeat position while our latch stays armed forever. We therefore require the server's
+//! last reported position (`Player::last_pos`) to be inside the volume too; when only the local
+//! position has crossed, we ask the movement stream for an immediate heartbeat and fire on the
+//! next frame once `last_pos` is synced.
 
 use bevy::prelude::*;
 use wrathplus_assets::coords::bevy_to_wow;
@@ -33,25 +36,49 @@ pub(crate) struct AreaTriggers(pub(crate) AreaTriggerCatalog);
 #[derive(Resource, Default)]
 pub(crate) struct InsideTrigger(Option<(u32, u32)>);
 
+/// Decision for one per-frame area-trigger check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerAction {
+    /// No unlatched trigger contains `here`, or we are still inside the latched trigger.
+    None,
+    /// Local position entered an unlatched trigger, but `Player::last_pos` is still outside it:
+    /// flush a movement heartbeat first without latching, then fire once synced.
+    FlushPosition,
+    /// Both local and last-reported positions are inside this newly latched trigger.
+    Fire(u32),
+}
+
 impl InsideTrigger {
     /// One check in the reference's order (`0x5e2110`): nothing while still inside the latched
-    /// volume, else latch and return the first trigger on this map containing `p`.
-    fn step(&mut self, triggers: &AreaTriggerCatalog, map_id: u32, p: [f32; 3]) -> Option<u32> {
+    /// volume; on entering a new volume, require `reported` (`Player::last_pos`) to be inside too
+    /// so the server's zero-slop radius check accepts `CMSG_AREATRIGGER`.
+    fn step(
+        &mut self,
+        triggers: &AreaTriggerCatalog,
+        map_id: u32,
+        here: [f32; 3],
+        reported: [f32; 3],
+    ) -> TriggerAction {
         if let Some((latched_map, id)) = self.0 {
             let still_in = latched_map == map_id
                 && triggers
                     .on_map(map_id)
                     .iter()
                     .find(|t| t.id == id)
-                    .is_some_and(|t| t.contains(p));
+                    .is_some_and(|t| t.contains(here));
             if still_in {
-                return None;
+                return TriggerAction::None;
             }
             self.0 = None;
         }
-        let entered = triggers.first_containing(map_id, p)?;
+        let Some(entered) = triggers.first_containing(map_id, here) else {
+            return TriggerAction::None;
+        };
+        if !entered.contains(reported) {
+            return TriggerAction::FlushPosition;
+        }
         self.0 = Some((map_id, entered.id));
-        Some(entered.id)
+        TriggerAction::Fire(entered.id)
     }
 }
 
@@ -88,37 +115,85 @@ fn load_area_triggers(mut commands: Commands, assets: Option<Res<WorldAssets>>) 
 fn check_area_triggers(
     triggers: Option<Res<AreaTriggers>>,
     map: Option<Res<CurrentMap>>,
-    player: Res<Player>,
+    mut player: ResMut<Player>,
     mut inside: ResMut<InsideTrigger>,
     net: Res<NetCommands>,
 ) {
     let (Some(triggers), Some(map)) = (triggers, map) else {
         return;
     };
-    // Before the server has placed us, `pos` is not a server position.
-    if !player.active {
+    // Before the server has placed us (or while settling, taxi/spline riding, free-fly, or driving
+    // a Mind-Controlled creature), `pos` is not our server-authored position.
+    if !player.active
+        || player.settling
+        || player.server_riding
+        || player.detached
+        || player.foreign_mover.is_some()
+    {
         return;
     }
     let here = bevy_to_wow(player.pos);
-    let Some(trigger_id) = inside.step(&triggers.0, map.0, here) else {
-        return;
-    };
-    let _ = net.0.send(ClientCommand::AreaTrigger { trigger_id });
-    // At `info`: entries are rare, and this line tells whether the client saw the volume at all.
-    info!(
-        "area_trigger: entered {trigger_id} on map {} at [{:.2}, {:.2}, {:.2}]",
-        map.0, here[0], here[1], here[2]
-    );
+    match inside.step(&triggers.0, map.0, here, player.last_pos) {
+        TriggerAction::None => {}
+        TriggerAction::FlushPosition => {
+            player.trigger_heartbeat = true;
+        }
+        TriggerAction::Fire(trigger_id) => {
+            let _ = net.0.send(ClientCommand::AreaTrigger { trigger_id });
+            // At `info`: entries are rare, and this line tells whether the client saw the volume at all.
+            info!(
+                "area_trigger: entered {trigger_id} on map {} at [{:.2}, {:.2}, {:.2}]",
+                map.0, here[0], here[1], here[2]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wrathplus_formats::AreaTriggerRow;
 
     fn real_catalog() -> Option<AreaTriggerCatalog> {
         let data = wrathplus_formats::wow_data_or_skip!(None);
         let mut chain = wrathplus_formats::open_chain(&data).expect("open chain");
         Some(wrathplus_formats::load_area_trigger_catalog(&mut chain).expect("AreaTrigger.dbc"))
+    }
+
+    #[test]
+    fn crossing_ahead_of_last_reported_pos_flushes_without_latching_then_fires_when_synced() {
+        // Deadmines entrance trigger (78): 7 yd sphere on map 0.
+        let cat = AreaTriggerCatalog::from_rows([AreaTriggerRow {
+            id: 78,
+            map_id: 0,
+            position: [-11208.5, 1685.3, 25.8],
+            radius: 7.0,
+            box_size: [0.0; 3],
+            box_yaw: 0.0,
+        }]);
+        let mut inside = InsideTrigger::default();
+
+        // Pre-heartbeat server position is 10 yd away; local position just crossed into the 7 yd sphere.
+        let stale_reported = [-11208.5, 1675.3, 25.8];
+        let local_inside = [-11208.5, 1679.0, 25.8];
+        assert_eq!(
+            inside.step(&cat, 0, local_inside, stale_reported),
+            TriggerAction::FlushPosition,
+            "must not send CMSG_AREATRIGGER or latch while server position is still outside"
+        );
+        assert_eq!(inside.0, None, "latch stays clear until the trigger fires");
+
+        // Next frame after the requested heartbeat syncs last_pos inside the sphere: fires immediately.
+        let synced_inside = [-11208.5, 1679.5, 25.8];
+        assert_eq!(
+            inside.step(&cat, 0, synced_inside, synced_inside),
+            TriggerAction::Fire(78)
+        );
+        // Subsequent frames inside stay quiet.
+        assert_eq!(
+            inside.step(&cat, 0, [-11208.5, 1681.0, 25.8], [-11208.5, 1681.0, 25.8]),
+            TriggerAction::None
+        );
     }
 
     /// The state machine over the real table: the Darnassus portal pair and the Southshore inn's
@@ -130,36 +205,60 @@ mod tests {
 
         // Rut'theran Village's portal (542, a 10 yd sphere).
         let ruttheran = [8799.41, 969.787, 30.2409];
-        assert_eq!(inside.step(&cat, 1, ruttheran), Some(542));
         assert_eq!(
-            inside.step(&cat, 1, ruttheran),
-            None,
+            inside.step(&cat, 1, ruttheran, ruttheran),
+            TriggerAction::Fire(542)
+        );
+        assert_eq!(
+            inside.step(&cat, 1, ruttheran, ruttheran),
+            TriggerAction::None,
             "standing in a portal must not re-report it — that is the teleport loop"
         );
 
         // The Darnassus landing spot lies outside the return trigger (527, 10 yd), 17.2 yd from
         // its centre: nothing fires and the latch re-arms.
         let darnassus_arrival = [9946.25, 2612.97, 1316.49];
-        assert_eq!(inside.step(&cat, 1, darnassus_arrival), None);
+        assert_eq!(
+            inside.step(&cat, 1, darnassus_arrival, darnassus_arrival),
+            TriggerAction::None
+        );
 
-        assert_eq!(inside.step(&cat, 1, [9947.48, 2630.04, 1318.6]), Some(527));
+        let return_portal = [9947.48, 2630.04, 1318.6];
+        assert_eq!(
+            inside.step(&cat, 1, return_portal, return_portal),
+            TriggerAction::Fire(527)
+        );
 
         // The Southshore inn's box trigger (708) on map 0 fires while one is latched on map 1.
+        let inn = [-854.547, -576.314, 18.4659];
+        assert_eq!(inside.step(&cat, 0, inn, inn), TriggerAction::Fire(708));
+        let inn_next = [-854.593, -576.207, 18.5563];
         assert_eq!(
-            inside.step(&cat, 0, [-854.547, -576.314, 18.4659]),
-            Some(708)
+            inside.step(&cat, 0, inn_next, inn_next),
+            TriggerAction::None
         );
-        assert_eq!(inside.step(&cat, 0, [-854.593, -576.207, 18.5563]), None);
 
         // The Deadmines entrance (78), an instance portal: a 7 yd sphere on map 0.
-        assert_eq!(inside.step(&cat, 0, [-11208.5, 1685.34, 25.7612]), Some(78));
+        let dm = [-11208.5, 1685.34, 25.7612];
+        assert_eq!(inside.step(&cat, 0, dm, dm), TriggerAction::Fire(78));
     }
 
     #[test]
     fn open_ground_and_unknown_maps_are_silent() {
         let Some(cat) = real_catalog() else { return };
         let mut inside = InsideTrigger::default();
-        assert_eq!(inside.step(&cat, 0, [0.0, 0.0, 0.0]), None);
-        assert_eq!(inside.step(&cat, 9999, [8799.41, 969.787, 30.2409]), None);
+        assert_eq!(
+            inside.step(&cat, 0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            TriggerAction::None
+        );
+        assert_eq!(
+            inside.step(
+                &cat,
+                9999,
+                [8799.41, 969.787, 30.2409],
+                [8799.41, 969.787, 30.2409]
+            ),
+            TriggerAction::None
+        );
     }
 }

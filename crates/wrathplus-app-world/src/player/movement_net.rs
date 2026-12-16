@@ -170,6 +170,7 @@ pub(super) fn stream_self_movement(
     if knock_ack.is_some() {
         player.last_pos = wow_pos;
     }
+    let flush_trigger = std::mem::take(&mut player.trigger_heartbeat);
     let prev = player.move_flags;
     let added = wire_flags & !prev;
     let removed = prev & !wire_flags;
@@ -320,11 +321,10 @@ pub(super) fn stream_self_movement(
     {
         send_move!(MoveKind::Heartbeat);
     }
-    // At rest, a position change goes out the frame it happens: the resolver settles a resting
-    // body by fractions of a millimetre after the packet that reported it, and vmangos compares
-    // positions exactly (`Player.cpp:6092`), so a stale copy arrives with the next packet as
-    // movement and interrupts the cast in flight (`Unit.cpp:10387`).
-    if !sent && wire_flags & IN_MOTION == 0 && wow_pos != player.last_pos {
+    // At rest, a position change goes out the frame it happens (vmangos compares positions
+    // exactly, `Player.cpp:6092`); `flush_trigger` also forces a heartbeat on AreaTrigger entry
+    // so AzerothCore's zero-slop radius check (`MiscHandler.cpp:716`) sees the new position.
+    if !sent && (wire_flags & IN_MOTION == 0 || flush_trigger) && wow_pos != player.last_pos {
         send_move!(MoveKind::Heartbeat);
     }
     if sent {
@@ -1561,16 +1561,8 @@ mod tests {
             tail.zspeed
         );
     }
-
-    #[test]
-    fn park_mover_is_a_noop_once_already_stopped() {
-        let (raw_tx, rx) = crossbeam_channel::unbounded();
-        let tx = CommandSender::Raw(raw_tx);
-        let mut player = Player::default(); // move_flags == 0
-        park_mover(&tx, &mut player);
-        assert!(
-            rx.try_recv().is_err(),
-            "no Stop is sent when we were already reported stopped"
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "movement_net_tests.rs"]
+mod trigger_tests;
