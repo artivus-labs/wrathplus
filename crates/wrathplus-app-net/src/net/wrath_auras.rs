@@ -89,6 +89,7 @@ impl PacketAuras {
                 guid,
                 auras,
                 updated_slots,
+                ..
             } => {
                 if !self.by_guid.contains_key(&guid) {
                     self.lives += 1;
@@ -152,6 +153,7 @@ mod tests {
                 guid: 7,
                 auras: vec![aura(2)],
                 updated_slots: vec![2],
+                full: false,
             },
             1.0,
         );
@@ -160,6 +162,7 @@ mod tests {
                 guid: 7,
                 auras: vec![aura(2), aura(5)],
                 updated_slots: vec![5],
+                full: false,
             },
             4.0,
         );
@@ -170,6 +173,7 @@ mod tests {
                 guid: 7,
                 auras: vec![aura(2)],
                 updated_slots: vec![2],
+                full: false,
             },
             5.0,
         );
@@ -179,6 +183,7 @@ mod tests {
                 guid: 7,
                 auras: vec![],
                 updated_slots: vec![],
+                full: false,
             },
             6.0,
         );
@@ -190,6 +195,7 @@ mod tests {
                 guid: 8,
                 auras: vec![aura(0)],
                 updated_slots: vec![0],
+                full: false,
             },
             8.0,
         );
@@ -201,6 +207,7 @@ mod tests {
                 guid: 8,
                 auras: vec![aura(0)],
                 updated_slots: vec![0],
+                full: false,
             },
             10.0,
         );

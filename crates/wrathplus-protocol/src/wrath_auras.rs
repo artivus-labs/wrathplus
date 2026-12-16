@@ -122,6 +122,7 @@ impl AuraTracker {
             guid,
             auras: snapshot,
             updated_slots,
+            full: opcode == SMSG_AURA_UPDATE_ALL,
         }])
     }
 }
