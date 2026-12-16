@@ -287,6 +287,8 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
                 // Under a contract the point asked for: the route's end is the navmesh's.
                 let goal = if contract { walk.asked } else { walk.goal };
                 t.set("goal", goal.map(|g| vec![g[0], g[1], g[2]]))?;
+                // The point asked for, so a caller can tell its own walk from another's.
+                t.set("asked", walk.asked.map(|g| vec![g[0], g[1], g[2]]))?;
                 // A walk a cinematic holds says so, whatever else it noted.
                 let note = match (&walk.note, cinematic) {
                     (Some(note), true) if note.as_str() != world::CINEMATIC_NOTE => {

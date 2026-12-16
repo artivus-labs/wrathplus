@@ -453,6 +453,23 @@ fn a_run_that_cannot_be_survived_is_not_started_and_one_that_fails_ends_in_a_fig
         "0xM",
         "cornered: no second run"
     );
+    // A run whose legs have no route tries three headings, each once, then fights.
+    script
+        .run("calls = {} AgentWalk = function() return { status = 'failed' } end Combat.flee('no way out')")
+        .unwrap();
+    for _ in 0..20 {
+        script.run("now = now + 0.25").unwrap();
+        script.tick(0.25);
+    }
+    let legs: std::collections::BTreeSet<String> = script
+        .eval::<Vec<String>>("return calls")
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.starts_with("move"))
+        .collect();
+    assert_eq!(legs.len(), 3, "{legs:?}");
+    assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");
+    assert_eq!(text(&script, "return tostring(Combat.active)"), "0xM");
 }
 
 #[test]

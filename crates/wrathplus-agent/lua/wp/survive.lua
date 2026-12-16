@@ -525,8 +525,8 @@ end
 -- Where to run: `run_yards` off, away from the attackers and clear of every other hostile's
 -- aggro, on a route the navmesh has (AgentPath) when a local one can say at once (in contract
 -- mode AgentPath is off, and with the realm routing the answer takes a round trip: any point
--- clear of them will do).
-function S.escape_point(foes, list)
+-- clear of them will do), and never one of the `shut` headings (0-15).
+function S.escape_point(foes, list, shut)
   local me = AgentPosition and AgentPosition()
   if not me then return nil end
   list = list or seen(100)
@@ -549,7 +549,7 @@ function S.escape_point(foes, list)
   local best, best_score
   for i = 0, 15 do
     local angle = i * math.pi / 8
-    local p = { x = me.x + math.cos(angle) * S.run_yards, y = me.y + math.sin(angle) * S.run_yards, z = me.z }
+    local p = { x = me.x + math.cos(angle) * S.run_yards, y = me.y + math.sin(angle) * S.run_yards, z = me.z, heading = i }
     -- Clear of what is not chasing us yet: the nearest such hostile's aggro edge, to 30 yards.
     local clear = 30
     for _, o in ipairs(list) do
@@ -565,7 +565,7 @@ function S.escape_point(foes, list)
       local turn = math.abs((angle - away + math.pi) % (2 * math.pi) - math.pi)
       score = score + 20 * math.cos(turn)
     end
-    if not best_score or score > best_score then
+    if not (shut and shut[i]) and (not best_score or score > best_score) then
       local route = not unsaid and AgentPath(p.x, p.y)
       if unsaid or (route and route.complete and (route.length or 0) < S.run_yards * 2) then
         best, best_score = p, score

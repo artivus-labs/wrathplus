@@ -17,7 +17,7 @@
 //! (`local`, `realm`, `none`); `AgentMoveTo(x, y[, z] | guid)` starts
 //! walking; `AgentInteract(guid)` from farther than a few
 //! yards walks the route, then interacts; `AgentStop()`; `AgentWalk()` → `{status,
-//! remaining, goal, note, route, interact}` (`route`: the corners still ahead; `interact`: the
+//! remaining, goal, asked, note, route, interact}` (`route`: the corners still ahead; `interact`: the
 //! guid the walk ends talking to) with status `idle`, `routing` (the realm's route is on its way),
 //! `walking`, `arrived`, `stopped`, `failed` (refused, or no route) or `stuck` (a corner not
 //! reached). Each end but `stopped` is put on the event stream as `AGENT_WALK_DONE` with the
