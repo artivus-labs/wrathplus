@@ -143,7 +143,9 @@ fn feed_zone_events(
         if indoor_unchanged(cache, leaf, k.wmo_id, wmo_group) {
             return;
         }
-        cache.wmo_id = k.wmo_id;
+        // `0x78ecdc`: the keys are kept as soon as the compare fails, event or not.
+        (cache.leaf, cache.wmo_id, cache.wmo_group, cache.indoor) =
+            (leaf, k.wmo_id, wmo_group, true);
         // The whole-WMO -1 row. An unnamed one with `AreaTableID` 0 takes the leaf's name, which
         // is the terrain areaId the client's area-0 arm reads.
         let a_name = default.as_ref().map(|d| {
@@ -249,7 +251,6 @@ fn feed_zone_events(
     cache.subzone_text = signal.subzone_text;
     cache.minimap_text = minimap_text;
     cache.indoor = signal.indoor;
-    cache.leaf = leaf;
     cache.wmo_group = wmo_group;
 }
 
