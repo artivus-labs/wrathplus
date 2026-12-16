@@ -255,6 +255,26 @@ fn a_walk_a_defensive_fight_broke_off_is_walked_on_after_it() {
     script.tick(0.25);
     assert_eq!(calls(&script), "");
     assert!(script.eval::<bool>("return Combat.engaged('0xW')").unwrap());
+    // A swing that walks its own route (from beyond 3 yd) is Combat's walk, not one to walk on to.
+    script
+        .run(
+            "walking, asked_at = false, { 10, 20, 0 } wolf.dead, wolf.lootable = false, false \
+             AgentWalk = function() return { status = walking and 'walking' or 'arrived', asked = asked_at } end \
+             AgentInteract = function(g) calls[#calls + 1] = 'swing ' .. g walking, asked_at = true, { 20, 0, 0 } end",
+        )
+        .unwrap();
+    script.tick(0.25);
+    script
+        .run("calls = {} walking, asked_at = true, { 10, 20, 0 }")
+        .unwrap();
+    for _ in 0..3 {
+        script.tick(0.25);
+    }
+    script.run("wolf.dead = true").unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    assert_eq!(calls(&script), "stop | swing 0xW | stop | stop | move 10");
 }
 
 #[test]

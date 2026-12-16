@@ -150,6 +150,12 @@ end
 -- `AgentInteract` from farther than this walks a route of its own (nav `INTERACT_DIRECT`).
 local LOOT_REACH = 3
 
+-- Combat's own `AgentInteract` on the unit: a route it walks is Combat's walk too.
+local function interact(u)
+  asked = { u.x, u.y }
+  AgentInteract(u.guid)
+end
+
 local function find(guid)
   for _, u in ipairs(AgentNearby(C.sight)) do
     if u.guid == guid then return u end
@@ -423,7 +429,7 @@ local function loot_kill(u, now)
     if emptied_at and now - emptied_at >= 1 then CloseLoot() end
   elseif not opened_at or now - opened_at >= 2 then
     opened_at, opens = now, opens + 1
-    AgentInteract(C.active)
+    interact(u)
   end
   C.state = "looting " .. (u.name or "the kill")
 end
@@ -571,14 +577,14 @@ local function tick(now)
     -- A hunter with the mob on top of it swings back.
     if swings(u) and (not swung or now - swung >= 1.5) then
       swung = now
-      AgentInteract(C.active)
+      interact(u)
     end
   else
     -- In melee: the right-click attack faces the unit and starts auto-attack; between swings,
     -- turn again as soon as it steps out of our front arc (mobs shuffle round us).
     if not swung or now - swung >= 1.5 then
       swung, faced = now, now
-      AgentInteract(C.active)
+      interact(u)
     elseif AgentFace and turned_away(u) and (not faced or now - faced >= 0.4) then
       faced = now
       AgentFace(C.active)
@@ -592,7 +598,7 @@ local function tick(now)
     if AgentFace then AgentFace(C.active) end
     if swings(u) then
       swung = now
-      if StartAttack then StartAttack() else AgentInteract(C.active) end
+      if StartAttack then StartAttack() else interact(u) end
     elseif UnitGUID and UnitGUID("target") ~= C.active then
       -- From range the rotation's casts are the attack: a melee swing would only walk in or be
       -- refused as too far. They need the unit targeted (and faced, above); the rotation runs below.
