@@ -155,21 +155,44 @@ export function createClaudeDriver(driverOpts: ClaudeDriverOptions = {}): EvalDr
                 }
                 emit();
               } else if (m.type === "result") {
+                const isBudgetError = m.subtype === "error_max_budget_usd";
                 const total = asNumber(m.total_cost_usd);
+                const priorSessionHighWater = sessionCostHighWater;
+                let delta = 0;
                 if (total > 0) {
-                  let delta = 0;
-                  if (isResumed && segmentHighWater === 0 && sessionCostHighWater > 0 && total >= sessionCostHighWater) {
+                  if (
+                    isResumed &&
+                    segmentHighWater === 0 &&
+                    priorSessionHighWater > 0 &&
+                    total >= priorSessionHighWater
+                  ) {
                     // Resumed session carried forward prior transcript spend: count only new spend.
-                    delta = total - sessionCostHighWater;
+                    delta = total - priorSessionHighWater;
                     segmentHighWater = total;
                   } else if (total > segmentHighWater) {
                     delta = total - segmentHighWater;
                     segmentHighWater = total;
                   }
-                  if (delta > 0) {
-                    costUsd += delta;
-                    segmentIncrementalUsd += delta;
+                }
+                if (isBudgetError && lease) {
+                  // SDK `maxBudgetUsd` only counts spend since this `query()` started. On
+                  // `error_max_budget_usd`, fail closed: this invocation spent at least its full
+                  // lease (or `total` if a query-local overshoot exceeded the lease), so a resumed
+                  // query without carried-forward transcript totals can never refund spent funds.
+                  const impliedIncremental = segmentIncrementalUsd + delta;
+                  if (impliedIncremental < lease.limitUsd) {
+                    const queryLocalFloor =
+                      total >= lease.limitUsd && isResumed && total - priorSessionHighWater < lease.limitUsd
+                        ? total
+                        : lease.limitUsd;
+                    delta = Math.max(delta, queryLocalFloor - segmentIncrementalUsd);
                   }
+                }
+                if (delta > 0) {
+                  costUsd += delta;
+                  segmentIncrementalUsd += delta;
+                }
+                if (total > 0 || delta > 0) {
                   sessionCostHighWater = Math.max(sessionCostHighWater, total, costUsd);
                 }
                 emit();
@@ -177,7 +200,7 @@ export function createClaudeDriver(driverOpts: ClaudeDriverOptions = {}): EvalDr
                   endReason = "max-turns";
                   break;
                 }
-                if (m.subtype === "error_max_budget_usd") {
+                if (isBudgetError) {
                   hitQueryBudget = true;
                   break;
                 }

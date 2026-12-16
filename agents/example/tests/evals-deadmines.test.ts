@@ -1198,5 +1198,233 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
       srvB1.stop(true);
       srvB2.stop(true);
     }
+
+    // Part C: Resumed query returning query-local total on `error_max_budget_usd` must debit at
+    // least the full lease (preserving any larger overshoot) and never authorize a third query.
+    const srvC = makeMockClient("Tankpartyb");
+    const seenBudgetsC: Array<number | undefined> = [];
+    let callC = 0;
+    const queryLocalExhaust: ClaudeQueryFn = ({ options }) => {
+      seenBudgetsC.push(options?.maxBudgetUsd);
+      callC++;
+      const thisCall = callC;
+      return (async function* () {
+        if (thisCall === 1) {
+          yield {
+            type: "assistant",
+            session_id: "sess-local",
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__client_status" }] },
+          } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-local",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.4,
+          } as unknown as Parameters<typeof Object>[0];
+        } else if (thisCall === 2) {
+          // Resumed query whose transcript lacked prior total: SDK reports query-local $0.60 on exhaustion.
+          expect(options?.resume).toBe("sess-local");
+          yield {
+            type: "result",
+            session_id: "sess-local",
+            subtype: "error_max_budget_usd",
+            is_error: true,
+            total_cost_usd: 0.6,
+          } as unknown as Parameters<typeof Object>[0];
+        } else {
+          throw new Error("unexpected third query after budget exhaustion");
+        }
+      })();
+    };
+
+    try {
+      const resC = await runEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        url: `http://127.0.0.1:${srvC.port}`,
+        token: "tok-c",
+        character: "Tankpartyb",
+        allowExisting: true,
+        maxCostUsd: 1.0,
+        pollMs: 500,
+        drivers: { claude: createClaudeDriver({ queryFn: queryLocalExhaust, nudgeBaseMs: 5, nudgeMaxMs: 5 }) },
+        log: () => {},
+      });
+      expect(seenBudgetsC).toEqual([1, 0.6]);
+      expect(resC.run.costUsd).toBe(1);
+      expect(resC.run.endReason).toBe("max-cost");
+    } finally {
+      srvC.stop(true);
+    }
+
+    // Part C2: Resumed query-local overshoot ($0.75 on a $0.60 lease) preserves full overshoot ($1.15)
+    // and never issues a third query.
+    const srvC2 = makeMockClient("Tankpartyb");
+    const seenBudgetsC2: Array<number | undefined> = [];
+    let callC2 = 0;
+    const queryLocalOvershoot: ClaudeQueryFn = ({ options }) => {
+      seenBudgetsC2.push(options?.maxBudgetUsd);
+      callC2++;
+      const thisCall = callC2;
+      return (async function* () {
+        if (thisCall === 1) {
+          yield {
+            type: "result",
+            session_id: "sess-overshoot",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.4,
+          } as unknown as Parameters<typeof Object>[0];
+        } else if (thisCall === 2) {
+          yield {
+            type: "result",
+            session_id: "sess-overshoot",
+            subtype: "error_max_budget_usd",
+            is_error: true,
+            total_cost_usd: 0.75,
+          } as unknown as Parameters<typeof Object>[0];
+        } else {
+          throw new Error("unexpected third query after query-local overshoot");
+        }
+      })();
+    };
+
+    try {
+      const resC2 = await runEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        url: `http://127.0.0.1:${srvC2.port}`,
+        token: "tok-c2",
+        character: "Tankpartyb",
+        allowExisting: true,
+        maxCostUsd: 1.0,
+        pollMs: 500,
+        drivers: { claude: createClaudeDriver({ queryFn: queryLocalOvershoot, nudgeBaseMs: 5, nudgeMaxMs: 5 }) },
+        log: () => {},
+      });
+      expect(seenBudgetsC2).toEqual([1, 0.6]);
+      expect(resC2.run.costUsd).toBe(1.15);
+      expect(resC2.run.endReason).toBe("max-cost");
+    } finally {
+      srvC2.stop(true);
+    }
+
+    // Part D: Concurrent 2-member party ($1.00 cap): both take $0.50 slices. Tank finishes Q1 ($0.20),
+    // re-acquires $0.30 for resumed Q2, and exhausts with query-local $0.30 (>= $0.20). Healer then
+    // exhausts its $0.50 slice. Total spent is $1.00 — neither member may re-lease exhausted funds.
+    const srvD1 = makeMockClient("Tankpartyb");
+    const srvD2 = makeMockClient("Healpartyc");
+    const tankBudgets: Array<number | undefined> = [];
+    const healerBudgets: Array<number | undefined> = [];
+    let bothQ1Entered!: () => void;
+    const waitBothQ1 = new Promise<void>((r) => {
+      bothQ1Entered = r;
+    });
+    let q1Entered = 0;
+    let tankQ2Done!: () => void;
+    const waitTankQ2Done = new Promise<void>((r) => {
+      tankQ2Done = r;
+    });
+    let tankCalls = 0;
+    let healerCalls = 0;
+    const queryPartyLocalExhaust: ClaudeQueryFn = ({ prompt, options }) => {
+      const isTank =
+        options?.resume === "sess-tank-d" ||
+        (!options?.resume && prompt.includes("You are the TANK"));
+      if (isTank) {
+        tankBudgets.push(options?.maxBudgetUsd);
+        tankCalls++;
+        const n = tankCalls;
+        return (async function* () {
+          if (n === 1) {
+            q1Entered++;
+            if (q1Entered >= 2) bothQ1Entered();
+            await waitBothQ1;
+            // Tank spends $0.20 of its $0.50 slice while healer still holds $0.50 -> returns $0.30.
+            yield {
+              type: "result",
+              session_id: "sess-tank-d",
+              subtype: "success",
+              is_error: false,
+              total_cost_usd: 0.2,
+            } as unknown as Parameters<typeof Object>[0];
+          } else if (n === 2) {
+            // Resumed Q2 takes remaining $0.30 slice and returns query-local $0.30 on exhaustion.
+            try {
+              yield {
+                type: "result",
+                session_id: "sess-tank-d",
+                subtype: "error_max_budget_usd",
+                is_error: true,
+                total_cost_usd: 0.3,
+              } as unknown as Parameters<typeof Object>[0];
+            } finally {
+              tankQ2Done();
+            }
+          } else {
+            throw new Error("tank must not re-lease funds after exhaustion");
+          }
+        })();
+      }
+      healerBudgets.push(options?.maxBudgetUsd);
+      healerCalls++;
+      const n = healerCalls;
+      return (async function* () {
+        if (n === 1) {
+          q1Entered++;
+          if (q1Entered >= 2) bothQ1Entered();
+          await waitBothQ1;
+          await waitTankQ2Done;
+          yield {
+            type: "result",
+            session_id: "sess-healer-d",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.5,
+          } as unknown as Parameters<typeof Object>[0];
+        } else {
+          throw new Error("healer must not acquire a second lease after exhausted party funds");
+        }
+      })();
+    };
+
+    try {
+      const resD = await runPartyEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        allowExisting: true,
+        memberFilter: ["tank", "healer"],
+        maxCostUsd: 1.0,
+        drivers: { claude: createClaudeDriver({ queryFn: queryPartyLocalExhaust, nudgeBaseMs: 5, nudgeMaxMs: 5 }) },
+        spawnClient: (spec, port) => ({
+          spec,
+          port,
+          url: `http://127.0.0.1:${spec.member === "tank" ? srvD1.port : srvD2.port}`,
+          homeDir: makeTmp(),
+          tokenFile: "",
+          token: `tok-${spec.member}`,
+          headed: false,
+          proc: { exitCode: null, kill: () => {}, exited: Promise.resolve(0) } as unknown as SpawnedClient["proc"],
+        }),
+        log: () => {},
+      });
+      expect(tankBudgets).toEqual([0.5, 0.3]);
+      expect(healerBudgets).toEqual([0.5]);
+      expect(resD.totalCostUsd).toBe(1);
+    } finally {
+      srvD1.stop(true);
+      srvD2.stop(true);
+    }
   });
 });
