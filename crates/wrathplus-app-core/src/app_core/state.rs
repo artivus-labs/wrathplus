@@ -283,9 +283,9 @@ pub struct QuestGiver {
     /// carries 1 on a single-quest auto-open and 0 on `COMPLETE_QUEST`
     /// (`QuestHandler.cpp:390-395`).
     pub close_on_cancel: u32,
-    /// The reference's already-acted latch `0xbe0844`, set by `AcceptQuest` and by a re-opening
-    /// `DeclineQuest`, which keeps the panel up; both refuse while it is set (`0x5013a8`,
-    /// `0x5013fe`) until a panel publish clears it ([`Self::open`]).
+    /// The reference's already-acted latch (build 12340: `0xc0d6ac`), set by an accept, continue,
+    /// reward or re-opening decline; each refuses while it is set (`0x58cd59`, `0x58cf49`,
+    /// `0x58cfd5`) until a panel publish clears it (`0x58c700`, [`Self::open`]).
     pub acted: bool,
     /// The reference's `0xbe0828`: the chosen reward's item id, latched by `GetQuestReward`
     /// (`0x50161a`) for the turn-in's item line (`0x5dc676`-`0x5dc6c6`), and zeroed by a panel
