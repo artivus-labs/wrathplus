@@ -57,13 +57,17 @@ pub(crate) mod tests {
         assert_eq!(found, 9, "the engine's shader set changed size");
     }
 
+    type BindingList = Vec<(u32, u32)>;
+
     /// Use the same composer/import resolution as the renderer, but never create a GPU module.
+    /// Returns every `(group, binding)` declared on the validated Naga module so prepass variants
+    /// can assert they never pull in forward-only view bindings like `lights` at `(0, 1)`.
     #[allow(clippy::result_large_err)] // the error type is the library's (a large enum), returned as-is
     fn validate_module(
         _: &(),
         source: bevy::shader::ShaderCacheSource<'_>,
         _: &bevy::shader::ValidateShader,
-    ) -> Result<(), bevy::shader::PipelineCacheError> {
+    ) -> Result<BindingList, bevy::shader::PipelineCacheError> {
         use bevy::shader::ShaderCacheSource;
         let module = match source {
             ShaderCacheSource::Naga(module) => module,
@@ -71,18 +75,32 @@ pub(crate) mod tests {
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source))),
             ShaderCacheSource::SpirV(_) => panic!("expected a WGSL shader"),
         };
-        naga::valid::Validator::new(
+        let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
         )
         .validate(&module)
         .unwrap_or_else(|error| panic!("Naga shader validation failed: {error:?}"));
-        Ok(())
+        let mut bindings = Vec::new();
+        for ep_idx in 0..module.entry_points.len() {
+            let ep_info = info.get_entry_point(ep_idx);
+            for (handle, var) in module.global_variables.iter() {
+                if !ep_info[handle].is_empty() {
+                    if let Some(b) = &var.binding {
+                        let pair = (b.group, b.binding);
+                        if !bindings.contains(&pair) {
+                            bindings.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(bindings)
     }
 
     /// DefaultPlugins embed Bevy's shader libraries even with rendering disabled. Read that
     /// virtual source, not a developer's Cargo registry: this also works in CI/offline installs.
-    fn validation_cache() -> (bevy::shader::ShaderCache<(), ()>, Assets<Shader>) {
+    fn validation_cache() -> (bevy::shader::ShaderCache<BindingList, ()>, Assets<Shader>) {
         library_cache(bevy::shader::ShaderCache::new(
             bevy::render::render_resource::WgpuFeatures::empty(),
             bevy::render::render_resource::DownlevelFlags::all(),
@@ -206,14 +224,16 @@ pub(crate) mod tests {
     fn world_wgsl_validates_without_a_gpu() {
         use bevy::shader::ShaderDefVal;
         let (mut cache, mut assets) = validation_cache();
-        let mut check = |name: &str, source: &'static str, defs: Vec<ShaderDefVal>| {
-            let shader = Shader::from_wgsl(source, name);
-            let id = assets.add(shader.clone()).id();
-            cache.set_shader(id, shader);
-            cache
-                .get(&(), 0, id, &defs)
-                .unwrap_or_else(|error| panic!("{name}, defs {defs:?}: {error:?}"));
-        };
+        let mut check =
+            |name: &str, source: &'static str, defs: Vec<ShaderDefVal>| -> Vec<(u32, u32)> {
+                let shader = Shader::from_wgsl(source, name);
+                let id = assets.add(shader.clone()).id();
+                cache.set_shader(id, shader);
+                cache
+                    .get(&(), 0, id, &defs)
+                    .unwrap_or_else(|error| panic!("{name}, defs {defs:?}: {error:?}"))
+                    .to_vec()
+            };
         // MeshPipeline's desktop forward-pass definitions, plus ExtendedMaterial's group.
         // Keep specialization branches in sync with wrathplus-assets/src/materials.rs.
         let mesh_defs = || {
@@ -274,11 +294,24 @@ pub(crate) mod tests {
         ] {
             let mut defs = mesh_defs();
             defs.extend(specialization.iter().map(|name| ShaderDefVal::from(*name)));
-            check(
+            let bindings = check(
                 "wow_model.wgsl",
                 include_str!("../../wrathplus-assets/src/shaders/wow_model.wgsl"),
                 defs,
             );
+            if specialization.contains(&"WOW_CAMERA_NORMAL") {
+                let bad_view_bindings: Vec<_> = bindings
+                    .iter()
+                    .copied()
+                    .filter(|&(g, b)| g == 0 && b != 0)
+                    .collect();
+                assert!(
+                    bad_view_bindings.is_empty(),
+                    "WOW_CAMERA_NORMAL specialization {specialization:?} must only bind `view` \
+                     at (0, 0), never forward-only group 0 bindings like `lights` (0, 1); \
+                     got {bad_view_bindings:?}"
+                );
+            }
         }
         // Validate Wrath's sphere-map expression with production UV0+UV1 IO:
         // pbr_fragment requires UV0 when VERTEX_UVS is defined. Stage2.z is a

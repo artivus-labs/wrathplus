@@ -14,13 +14,21 @@
     pbr_functions::alpha_discard,
     pbr_bindings,
     forward_io::VertexOutput,
-    mesh_view_bindings::{view, lights},
-    shadows::fetch_directional_shadow,
+    mesh_view_bindings::view,
     mesh_bindings::mesh,
-    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
-    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     mesh_functions,
 }
+// Forward-only view bindings (`lights` at group 0 binding 1, shadow textures): Bevy's
+// `pbr_prepass_pipeline` binds 12-byte `GlobalsUniform` at (0, 1), so camera normal prepasses
+// must never import or reference forward lighting/shadow bindings.
+#ifndef WOW_CAMERA_NORMAL
+#import bevy_pbr::{
+    mesh_view_bindings::lights,
+    shadows::fetch_directional_shadow,
+    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
+}
+#endif
 
 #ifdef SCREEN_SPACE_AMBIENT_OCCLUSION
 #import bevy_pbr::mesh_view_bindings::screen_space_ambient_occlusion_texture
@@ -701,6 +709,14 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     let faded_alpha = clamp(base_color.a * obj_fade, 0.0, 1.0);
     let base = alpha_discard(pbr_input.material, base_color);
 
+#ifdef WOW_CAMERA_NORMAL
+#ifdef WOW_CAMERA_EXCLUDE
+    discard;
+#endif
+    var out: WowFragOut;
+    out.color = vec4<f32>(wow_normalize(in.world_normal) * 0.5 + vec3<f32>(0.5), 1.0);
+    return out;
+#else
     // --- Lighting --------------------------------------------------------------------------------
     let is_clutter = m.clutter_fade.w > 0.5;
     let L = -normalize(wow_light.light_sun.xyz);
@@ -721,7 +737,9 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
             }
         }
         let shadow_fade = clamp((220.0 - (-view_z)) / 35.0, 0.0, 1.0);
-        sun_visibility = mix(1.0, sun_visibility, shadow_fade);
+        // Retain sky-hemisphere bounce fill inside canopy/building shadows so shaded woods and
+        // characters stay readable and faithful to WoW's authored ambient balance.
+        sun_visibility = mix(1.0, mix(0.42, 1.0, sun_visibility), shadow_fade);
     }
     var ao = 1.0;
 #ifdef SCREEN_SPACE_AMBIENT_OCCLUSION
@@ -998,10 +1016,7 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     }
     // Raw gamma out: blending happens in gamma like the reference's byte framebuffer; the frame
     // decodes once, in the FFXGlow combine.
-#ifdef WOW_CAMERA_NORMAL
-    out.color = vec4<f32>(wow_normalize(in.world_normal) * 0.5 + vec3<f32>(0.5), 1.0);
-#else
     out.color = vec4<f32>(out_rgb, select(faded_alpha, 1.0, opaque_intent));
-#endif
     return out;
+#endif
 }

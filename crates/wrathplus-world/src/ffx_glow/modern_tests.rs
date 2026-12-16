@@ -53,6 +53,10 @@ fn plus_bloom_soft_knee_is_continuous_monotonic_and_bounded() {
     let src = include_str!("../shaders/ffx_plus.wgsl");
     assert!(src.contains("let knee = clamp(brightness - 0.68 + 0.22, 0.0, 0.44);"));
     assert!(src.contains("colour += blur * contribution"));
+    // Both downsample and combine must clamp gamma inputs to [0, 1] before srgb_to_linear so
+    // stacked additive spell effects in the Rgba16Float target do not explode into flat discs.
+    assert!(src.contains("srgb_to_linear(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)))"));
+    assert!(src.contains("srgb_to_linear(clamp(scene.rgb, vec3<f32>(0.0), vec3<f32>(1.0)))"));
 }
 
 #[test]

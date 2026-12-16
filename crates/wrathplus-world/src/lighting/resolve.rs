@@ -43,6 +43,15 @@ impl WmoCrossfade {
     pub fn t(&self) -> f32 {
         self.t
     }
+    /// Weight actively mixing an authored MFOG target into `wmo_fog_*` (`0` when falling back to
+    /// the scene span).
+    pub(crate) fn active_weight(&self) -> f32 {
+        if self.staged.is_some() {
+            self.t
+        } else {
+            0.0
+        }
+    }
     /// Advances the ramp by `dt` toward `target` and returns the committed `(color, start, end)`,
     /// staged as `end = min(end, farclip)` and `start = end × start_scalar` (`0x6cef56`).
     fn blend(
@@ -135,6 +144,7 @@ pub(super) fn setup_lighting(
         wmo_fog_color: atmo.fog_color,
         wmo_fog_start: fog_start,
         wmo_fog_end: fog_end,
+        wmo_fog_weight: 0.0,
         sky: atmo.sky,
         water_river: atmo.water_river,
         water_ocean: atmo.water_ocean,
@@ -255,17 +265,18 @@ pub(super) fn update_time_lighting(
     // underwater param owns the fog and the ramp is bypassed, as the reference snaps it for magma
     // and slime inside an MFOG interior (`0x6cef6f`); the reference's MFOG underwater block
     // (`+0x24`, flags 0x100/0x10) is not applied.
-    let (wmo_fog_color, wmo_fog_start, wmo_fog_end) = if submerged.any() {
-        (atmo.fog_color, fog_start, fog_end)
+    let (wmo_fog_color, wmo_fog_start, wmo_fog_end, wmo_fog_weight) = if submerged.any() {
+        (atmo.fog_color, fog_start, fog_end, 0.0)
     } else {
-        wmo_ramp.blend(
+        let (color, start, end) = wmo_ramp.blend(
             wmo_fog.0,
             atmo.fog_color,
             fog_start,
             fog_end,
             view.farclip,
             time.delta_secs(),
-        )
+        );
+        (color, start, end, wmo_ramp.active_weight())
     };
     let moon02 = daynight::moon02_state(day_f);
     // The ocean depth ramp, ocean only: ambient (`DNState+0x178`) × `fac1` down to 0.5 (`0x6d28e0`)
@@ -286,6 +297,7 @@ pub(super) fn update_time_lighting(
         wmo_fog_color,
         wmo_fog_start,
         wmo_fog_end,
+        wmo_fog_weight,
         sky: atmo.sky,
         // Area-blended like every band (`0x6d30e0` merges all 18 colour rows): a single-sphere pick
         // snaps the tint where a sphere's weight reaches zero.
