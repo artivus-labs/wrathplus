@@ -84,10 +84,12 @@ fn a_kill_is_looted_before_the_fight_is_over() {
              GetNumLootItems = function() return 2 end \
              LootSlot = function(i) looted[#looted + 1] = i end \
              CloseLoot = function() closed, open, wolf.lootable = true, false, false end \
+             Combat.auto_reach, Combat.reach = false, 30 \
              Combat.engage('0xW') wolf.dead, wolf.lootable, wolf.distance = true, true, 8",
         )
         .unwrap();
-    // Out of reach: walk to the corpse first.
+    // Out of reach, a caster's 30 yd included (an `AgentInteract` from there walks a route of its
+    // own that Combat would not know): walk to the corpse first.
     script.tick(0.25);
     assert_eq!(calls(&script), "target 0xW | move 20");
     let state: String = script.eval("return Combat.state").unwrap();
@@ -234,6 +236,25 @@ fn a_walk_a_defensive_fight_broke_off_is_walked_on_after_it() {
         script.tick(0.25);
     }
     assert_eq!(calls(&script), "");
+    // One started in reach is stopped for the fight and walked on after it.
+    script.run("wolf.dead, walking = false, false").unwrap();
+    script.tick(0.25);
+    script.run("calls = {} walking = true").unwrap();
+    script.tick(0.25);
+    script.run("wolf.dead = true").unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    assert_eq!(calls(&script), "stop | swing 0xW | stop | move 10");
+    // One started over a lootable corpse leaves it: no open, no stop.
+    script.run("wolf.dead, walking = false, false").unwrap();
+    script.tick(0.25);
+    script
+        .run("calls = {} wolf.dead, wolf.lootable, walking = true, true, true")
+        .unwrap();
+    script.tick(0.25);
+    assert_eq!(calls(&script), "");
+    assert!(script.eval::<bool>("return Combat.engaged('0xW')").unwrap());
 }
 
 #[test]
