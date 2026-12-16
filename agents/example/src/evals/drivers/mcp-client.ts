@@ -81,11 +81,16 @@ export class McpStdioClient {
   }
 
   static async connect(opts: McpConnectOptions): Promise<McpStdioClient> {
+    const childEnv: Record<string, string | undefined> = { ...process.env, ...opts.env };
+    // Never let an inherited inline WRATHPLUS_AGENT_TOKEN override a per-member token file.
+    if (childEnv.WRATHPLUS_AGENT_TOKEN_FILE && !opts.env?.WRATHPLUS_AGENT_TOKEN?.trim()) {
+      delete childEnv.WRATHPLUS_AGENT_TOKEN;
+    }
     const proc = Bun.spawn(opts.command ?? ["bun", "run", opts.mcpEntry], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, ...opts.env },
+      env: childEnv,
     });
     const client = new McpStdioClient(proc, opts.allowedTools, opts.onStderr);
     const initTimeout = AbortSignal.timeout(opts.initTimeoutMs ?? 15_000);

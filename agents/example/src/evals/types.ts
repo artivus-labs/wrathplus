@@ -29,6 +29,10 @@ export interface DriverContext {
   sessionDir: string;
   /** Directory for MCP scratchpad/state (`WRATHPLUS_MCP_STATE_DIR`). */
   mcpStateDir: string;
+  /** Optional shared party events JSONL file (`WRATHPLUS_PARTY_EVENTS_FILE`). */
+  partyEventsFile?: string;
+  /** Optional party role metadata for continuation prompts. */
+  party?: EvalRunRecord["party"];
   /** Optional max turns cap (smoke runs). */
   maxTurns?: number;
   /** Aborted by the eval monitor when the goal completes, wall clock expires, or user stops. */

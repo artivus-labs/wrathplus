@@ -87,6 +87,7 @@ if (import.meta.main) {
         writer: session,
         intervalMs: Number.isFinite(sessionIntervalMs) && sessionIntervalMs >= 250 ? sessionIntervalMs : 2_000,
         freshCharacter: process.env.WRATHPLUS_SESSION_FRESH === "1",
+        partyEventsFile: process.env.WRATHPLUS_PARTY_EVENTS_FILE?.trim() || undefined,
         log: (line) => console.error(`wrathplus-agent-mcp: ${line}`),
       })
     : undefined;

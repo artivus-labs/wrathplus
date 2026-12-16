@@ -2,10 +2,30 @@
 // `/status` (world coords, zone/area ids, player state), one stock-API Lua chunk (guid, XP,
 // money, quest log, server-confirmed completed quests) and `/events` (deaths, own chat).
 
+import { existsSync, readFileSync } from "node:fs";
 import type { SamplePort } from "../scorecard.ts";
 import type { TraceChatKind, TraceTarget } from "./format.ts";
 import { PLAYER_CHAT_EVENTS } from "./gate.ts";
-import type { SessionSample, SessionWriter } from "./writer.ts";
+import type { RecordedKill, SessionSample, SessionWriter } from "./writer.ts";
+
+/** Extract 24-bit creature/vehicle entry ID from a WoW 3.3.5a 64-bit hex GUID (`0xF130...`/`0xF150...`). */
+function creatureEntryFromGuid(guid: unknown): number | null {
+  if (typeof guid !== "string") return null;
+  const trimmed = guid.trim();
+  if (!/^0x[0-9a-fA-F]{1,16}$/.test(trimmed)) return null;
+  try {
+    const n = BigInt(trimmed);
+    const high16 = Number((n >> 48n) & 0xffffn);
+    if (high16 !== 0xf130 && high16 !== 0xf150) return null;
+    const entry = Number((n >> 24n) & 0xffffffn);
+    return entry > 0 ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+/** WoW 3.3.5a combat-log affiliation mask for MINE | PARTY | RAID. */
+const COMBATLOG_AFFILIATION_GROUP = 0x01 | 0x02 | 0x04;
 
 /** Stock-API Lua read: character identity, unit state, quest log and server-confirmed completed
  *  quests (`GetQuestsCompleted`). Triggers `QueryQuestsCompleted` when asked. */
@@ -49,6 +69,25 @@ if AgentNearby then
     end
   end
 end
+local partyGuids = {}
+local petGuids = {}
+if UnitGUID then
+  for i = 1, 4 do
+    local g = UnitGUID("party" .. i)
+    if g then partyGuids[#partyGuids + 1] = g end
+    local ppg = UnitGUID("partypet" .. i)
+    if ppg then petGuids[#petGuids + 1] = ppg end
+  end
+  local nraid = GetNumRaidMembers and GetNumRaidMembers() or 0
+  for i = 1, nraid do
+    local g = UnitGUID("raid" .. i)
+    if g then partyGuids[#partyGuids + 1] = g end
+    local rpg = UnitGUID("raidpet" .. i)
+    if rpg then petGuids[#petGuids + 1] = rpg end
+  end
+  local pg = UnitGUID("pet")
+  if pg then petGuids[#petGuids + 1] = pg end
+end
 local _, raceToken = UnitRace("player")
 local _, classToken = UnitClass("player")
 return {
@@ -75,6 +114,8 @@ return {
   completed = completed,
   target = target,
   nearbyPlayers = nearbyPlayers,
+  partyGuids = partyGuids,
+  petGuids = petGuids,
 }`;
 }
 
@@ -127,6 +168,8 @@ interface LuaSnapshot {
   completed?: number[] | null;
   target?: TraceTarget | null;
   nearbyPlayers?: { guid?: string | null; name?: string | null }[];
+  partyGuids?: string[];
+  petGuids?: string[];
 }
 
 interface EventEntry {
@@ -154,6 +197,8 @@ export interface SessionSamplerOptions {
   questQueryEvery?: number;
   /** On a brand-new character (like an eval start), treat even first-tick completed quests as gains. */
   freshCharacter?: boolean;
+  /** Optional append-only JSONL file of credited party kills shared across a multi-agent run. */
+  partyEventsFile?: string;
   now?: () => number;
   log?: (msg: string) => void;
 }
@@ -164,6 +209,7 @@ export class SessionSampler {
   readonly #intervalMs: number;
   readonly #questQueryEvery: number;
   readonly #freshCharacter: boolean;
+  readonly #partyEventsFile: string | undefined;
   readonly #now: () => number;
   readonly #log: (msg: string) => void;
 
@@ -176,6 +222,8 @@ export class SessionSampler {
   #needQuestQuery = true;
   #questQueryReplied = false;
   #knownCompleted: Set<number> | null = null;
+  #recordedKillKeys = new Set<string>();
+  #partyEventsReadCount = 0;
 
   constructor(options: SessionSamplerOptions) {
     this.#port = options.port;
@@ -183,6 +231,7 @@ export class SessionSampler {
     this.#intervalMs = options.intervalMs ?? 2_000;
     this.#questQueryEvery = Math.max(1, options.questQueryEvery ?? 5);
     this.#freshCharacter = options.freshCharacter ?? false;
+    this.#partyEventsFile = options.partyEventsFile;
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
   }
@@ -237,7 +286,57 @@ export class SessionSampler {
     if (opts.finalSample && !this.#stopped && !this.#writer.closed) {
       await awaitBounded(this.tick());
     }
+    // Always flush any remaining credited party kills even if the final client poll timed out.
+    if (!this.#writer.closed) {
+      const shared = this.#drainSharedPartyKills();
+      if (shared.length > 0) this.#writer.recordKills(shared);
+    }
     this.#stopped = true;
+  }
+
+  #killDedupKey(victimGuid: string, entry: number | null): string {
+    return victimGuid ? `g:${victimGuid.toLowerCase()}` : `e:${entry ?? 0}`;
+  }
+
+  #drainSharedPartyKills(): RecordedKill[] {
+    if (!this.#partyEventsFile || !existsSync(this.#partyEventsFile)) return [];
+    const out: RecordedKill[] = [];
+    try {
+      const lines = readFileSync(this.#partyEventsFile, "utf8").split("\n").filter((l) => l.trim().length > 0);
+      for (let i = this.#partyEventsReadCount; i < lines.length; i++) {
+        try {
+          const row = JSON.parse(lines[i]!) as {
+            ts?: number;
+            killerGuid?: string;
+            victimGuid?: string;
+            entry?: number;
+            member?: boolean;
+          };
+          if (row.member !== true) continue;
+          const victimGuid = typeof row.victimGuid === "string" ? row.victimGuid : "";
+          const entry = typeof row.entry === "number" && row.entry > 0 ? row.entry : creatureEntryFromGuid(victimGuid);
+          if (entry === null) continue;
+          const key = this.#killDedupKey(victimGuid, entry);
+          if (this.#recordedKillKeys.has(key)) continue;
+          this.#recordedKillKeys.add(key);
+          out.push({
+            ts: typeof row.ts === "number" && Number.isFinite(row.ts) ? Math.trunc(row.ts) : undefined,
+            killerGuid: typeof row.killerGuid === "string" ? row.killerGuid : "",
+            victimGuid,
+            entry,
+            self: false,
+            member: true,
+            shared: true,
+          });
+        } catch {
+          // Ignore malformed or torn trailing JSONL line.
+        }
+      }
+      this.#partyEventsReadCount = lines.length;
+    } catch {
+      // Ignore transient read error.
+    }
+    return out;
   }
 
   /** Take one sample; overlapping calls return the in-flight tick. */
@@ -256,10 +355,10 @@ export class SessionSampler {
       const status = (await this.#port.status()) as ClientStatus | null;
       if (!status || !status.in_world || !status.player) return false;
 
-      // Poll UI events for quest completion triggers, QUEST_QUERY_COMPLETE and chat.
+      // Poll UI events for quest completion triggers, QUEST_QUERY_COMPLETE, chat, and combat log kills.
       const evResp = (await this.#port.events({
         ...(this.#cursor !== undefined ? { since: this.#cursor } : {}),
-        names: ["QUEST_", "PLAYER_DEAD", "CHAT_MSG_"],
+        names: ["QUEST_", "PLAYER_DEAD", "CHAT_MSG_", "COMBAT_LOG_EVENT_UNFILTERED"],
         limit: 200,
       })) as { events?: EventEntry[]; next?: number } | null;
       const evs = Array.isArray(evResp?.events) ? evResp.events : [];
@@ -269,11 +368,24 @@ export class SessionSampler {
       let sawQuestEvent = false;
       let sawQueryComplete = false;
       const chat: [TraceChatKind, string][] = [];
+      const rawPartyKills: Array<{ killerGuid: string; sourceFlags: number; victimGuid: string; entry: number }> = [];
       const foreignPlayers: { guid?: string | null; name?: string | null }[] = [];
       const selfName = status.player.name ?? null;
       for (const e of evs) {
         if (e.event === "QUEST_FINISHED" || e.event === "QUEST_LOG_UPDATE") sawQuestEvent = true;
         if (e.event === "QUEST_QUERY_COMPLETE") sawQueryComplete = true;
+        if (e.event === "COMBAT_LOG_EVENT_UNFILTERED" && Array.isArray(e.args) && e.args[1] === "PARTY_KILL") {
+          const victimGuid = typeof e.args[5] === "string" ? e.args[5] : "";
+          const entry = creatureEntryFromGuid(victimGuid);
+          if (entry !== null) {
+            rawPartyKills.push({
+              killerGuid: typeof e.args[2] === "string" ? e.args[2] : "",
+              sourceFlags: typeof e.args[4] === "number" ? e.args[4] : 0,
+              victimGuid,
+              entry,
+            });
+          }
+        }
         const kind = e.event ? CHAT_EVENTS[e.event] : undefined;
         const isPlayerChat = Boolean(e.event && PLAYER_CHAT_EVENTS.has(e.event));
         if (isPlayerChat && Array.isArray(e.args) && typeof e.args[0] === "string") {
@@ -351,8 +463,42 @@ export class SessionSampler {
           ? { map: w.map, x: w.x, y: w.y, z: w.z, o: typeof w.facing === "number" ? w.facing : 0 }
           : null;
 
+      const sampleTs = Math.trunc(this.#now());
+      const selfGuidLower = snap.guid.toLowerCase();
+      const partyGuids = Array.isArray(snap.partyGuids) ? snap.partyGuids.filter((g): g is string => typeof g === "string" && g.length > 0) : [];
+      const petGuids = Array.isArray(snap.petGuids) ? snap.petGuids.filter((g): g is string => typeof g === "string" && g.length > 0) : [];
+      // Pets count for combat-log kill attribution, never as players in the group roster.
+      const attributionGuidSet = new Set([...partyGuids, ...petGuids].map((g) => g.toLowerCase()));
+      const kills: RecordedKill[] = [];
+      for (const k of rawPartyKills) {
+        const killerLower = k.killerGuid.toLowerCase();
+        const self = killerLower !== "" && killerLower === selfGuidLower;
+        const member =
+          self ||
+          (killerLower !== "" && attributionGuidSet.has(killerLower)) ||
+          (k.sourceFlags & COMBATLOG_AFFILIATION_GROUP) !== 0;
+        if (!member) continue;
+        const key = this.#killDedupKey(k.victimGuid, k.entry);
+        if (this.#recordedKillKeys.has(key)) continue;
+        this.#recordedKillKeys.add(key);
+        kills.push({
+          ts: sampleTs,
+          killerGuid: k.killerGuid,
+          victimGuid: k.victimGuid,
+          entry: k.entry,
+          self,
+          member: true,
+        });
+      }
+      for (const shared of this.#drainSharedPartyKills()) kills.push(shared);
+
+      const group =
+        partyGuids.length > 0
+          ? { members: [snap.guid, ...partyGuids], foreign: 0, count: 1 + partyGuids.length }
+          : null;
+
       const sample: SessionSample = {
-        ts: Math.trunc(this.#now()),
+        ts: sampleTs,
         character: snap?.guid
           ? {
               guid: snap.guid,
@@ -385,7 +531,9 @@ export class SessionSampler {
           money: snap?.money ?? null,
           quests: Array.isArray(snap?.quests) ? snap.quests : null,
         },
+        group,
         ...(qdone.length > 0 ? { qdone } : {}),
+        ...(kills.length > 0 ? { kills } : {}),
         ...(chat.length > 0 ? { chat } : {}),
         stream: { connected: true, events: this.#eventsCount, seq: this.#cursor ?? 0 },
       };

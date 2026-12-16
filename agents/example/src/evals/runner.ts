@@ -3,16 +3,17 @@
 // wall-clock and gameplay-progress watchdogs, and persists live + final scores for the Console.
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  creatureEntryFromGuid,
   cumulativeXp,
   distanceToMarshal,
   evalRunDir,
   evalsDir,
   getEval,
   NORTHSHIRE_EVAL_ID,
-  scoreNorthshire,
+  scoreEval,
   scoreSessionDir,
   writeEvalRun,
   writeEvalScore,
@@ -72,8 +73,22 @@ export interface RunEvalOptions {
   questConfirmTimeoutMs?: number;
   /** Custom driver registry override (testing). */
   drivers?: Readonly<Record<string, EvalDriver>>;
+  /** Optional prompt override (e.g. role-specific party prompt). */
+  promptOverride?: string;
+  /** Optional party metadata attached to `run.json` when running as part of a multi-agent party eval. */
+  party?: EvalRunRecord["party"];
+  /** Optional shared party events JSONL file where credited kills are persisted for replay. */
+  partyEventsFile?: string;
+  /** Optional external abort signal (e.g. shared party stop when a teammate defeats the final boss). */
+  externalSignal?: AbortSignal;
+  /** Optional shared boss-kill set synchronized across a multi-agent party run. */
+  sharedKilledBosses?: Set<number>;
+  /** Optional callback fired when this client observes a credited dungeon boss kill. */
+  onBossKill?: (kill: { entry: number; name: string; observedMs: number; killerGuid: string; victimGuid: string }) => void;
   log?: (line: string) => void;
 }
+
+const COMBATLOG_AFFILIATION_GROUP = 0x01 | 0x02 | 0x04;
 
 function buildPollLua(queryQuests: boolean, enforceNoAutoplay: boolean): string {
   return `
@@ -87,7 +102,22 @@ if GetQuestsCompleted then
     table.sort(completed)
   end
 end
+local partyGuids = {}
+if UnitGUID then
+  for i = 1, 4 do
+    local g = UnitGUID("party" .. i)
+    if g then partyGuids[#partyGuids + 1] = g end
+  end
+  local nraid = GetNumRaidMembers and GetNumRaidMembers() or 0
+  for i = 1, nraid do
+    local g = UnitGUID("raid" .. i)
+    if g then partyGuids[#partyGuids + 1] = g end
+  end
+  local pg = UnitGUID("pet")
+  if pg then partyGuids[#partyGuids + 1] = pg end
+end
 return {
+  guid = UnitGUID and UnitGUID("player") or nil,
   name = UnitName("player"),
   race = select(2, UnitRace("player")) or select(1, UnitRace("player")),
   class = select(2, UnitClass("player")) or select(1, UnitClass("player")),
@@ -96,6 +126,8 @@ return {
   money = GetMoney and GetMoney() or 0,
   dead = UnitIsDeadOrGhost("player") and true or false,
   combat = UnitAffectingCombat and (UnitAffectingCombat("player") and true or false) or false,
+  party = GetNumPartyMembers and GetNumPartyMembers() or 0,
+  partyGuids = partyGuids,
   completed = completed,
   had_goals = had_goals,
 }`;
@@ -112,6 +144,7 @@ interface ClientStatus {
 }
 
 interface PollSnapshot {
+  guid?: string | null;
   name?: string;
   race?: string;
   class?: string;
@@ -120,6 +153,8 @@ interface PollSnapshot {
   money?: number;
   dead?: boolean;
   combat?: boolean;
+  party?: number;
+  partyGuids?: string[];
   completed?: number[];
   had_goals?: boolean;
 }
@@ -391,34 +426,46 @@ function verifyStartPreconditions(
   } else if (requestedChar && name.toLowerCase() !== requestedChar.toLowerCase()) {
     problems.push(`character name is "${name}", expected "${requestedChar}"`);
   }
-  const raceRaw = snap.race ?? status.player?.race;
-  const race = normToken(raceRaw);
-  if (!race) {
-    problems.push("character race is missing");
-  } else if (race !== normToken(evalDef.start.raceName)) {
-    problems.push(`race is "${raceRaw}", expected ${evalDef.start.raceName}`);
-  }
-  const clsRaw = snap.class ?? status.player?.class_name ?? status.player?.class;
-  const cls = normToken(clsRaw);
-  if (!cls) {
-    problems.push("character class is missing");
-  } else if (cls !== normToken(evalDef.start.className)) {
-    problems.push(`class is "${clsRaw}", expected ${evalDef.start.className}`);
-  }
-  const level = snap.level ?? status.player?.level ?? 0;
-  if (level !== 1) problems.push(`level is ${level}, expected fresh level 1`);
-  if (typeof snap.xp !== "number") {
-    problems.push("starting XP is missing");
-  } else if (snap.xp !== 0) {
-    problems.push(`starting XP is ${snap.xp}, expected 0`);
-  }
-  if (!queryConfirmed) {
-    problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
-  } else if (Array.isArray(snap.completed) && snap.completed.length > 0) {
-    problems.push(`character already has ${snap.completed.length} completed quest(s) [${snap.completed.slice(0, 5).join(", ")}]`);
+  if (evalDef.staged) {
+    const level = snap.level ?? status.player?.level ?? 0;
+    if (level !== evalDef.staged.level) {
+      problems.push(`level is ${level}, expected staged level ${evalDef.staged.level}`);
+    }
+    if (evalDef.staged.minPartyMembers && (snap.party ?? 0) < evalDef.staged.minPartyMembers) {
+      problems.push(
+        `party has ${snap.party ?? 0} other member(s), expected at least ${evalDef.staged.minPartyMembers} (stage party before running)`,
+      );
+    }
+  } else {
+    const raceRaw = snap.race ?? status.player?.race;
+    const race = normToken(raceRaw);
+    if (!race) {
+      problems.push("character race is missing");
+    } else if (race !== normToken(evalDef.start.raceName)) {
+      problems.push(`race is "${raceRaw}", expected ${evalDef.start.raceName}`);
+    }
+    const clsRaw = snap.class ?? status.player?.class_name ?? status.player?.class;
+    const cls = normToken(clsRaw);
+    if (!cls) {
+      problems.push("character class is missing");
+    } else if (cls !== normToken(evalDef.start.className)) {
+      problems.push(`class is "${clsRaw}", expected ${evalDef.start.className}`);
+    }
+    const level = snap.level ?? status.player?.level ?? 0;
+    if (level !== 1) problems.push(`level is ${level}, expected fresh level 1`);
+    if (typeof snap.xp !== "number") {
+      problems.push("starting XP is missing");
+    } else if (snap.xp !== 0) {
+      problems.push(`starting XP is ${snap.xp}, expected 0`);
+    }
+    if (!queryConfirmed) {
+      problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
+    } else if (Array.isArray(snap.completed) && snap.completed.length > 0) {
+      problems.push(`character already has ${snap.completed.length} completed quest(s) [${snap.completed.slice(0, 5).join(", ")}]`);
+    }
   }
 
-  // Positive Northshire start verification (fail closed when world/zone/area/coords are missing).
+  // Positive start position verification (fail closed when world/zone/area/coords are missing).
   const w = status.world;
   if (
     !w ||
@@ -432,15 +479,17 @@ function verifyStartPreconditions(
     if (w.map !== evalDef.start.map) {
       problems.push(`starting map is ${w.map}, expected ${evalDef.start.map}`);
     }
-    if (w.zone_id !== evalDef.start.zoneId) {
-      problems.push(`starting zone_id is ${w.zone_id ?? "null"}, expected ${evalDef.start.zoneId}`);
-    }
-    if (typeof w.area_id !== "number" || !evalDef.start.areaIds.includes(w.area_id)) {
-      problems.push(`starting area_id is ${w.area_id ?? "null"}, expected Northshire (${evalDef.start.areaIds.join("/")})`);
+    if (!evalDef.staged) {
+      if (w.zone_id !== evalDef.start.zoneId) {
+        problems.push(`starting zone_id is ${w.zone_id ?? "null"}, expected ${evalDef.start.zoneId}`);
+      }
+      if (typeof w.area_id !== "number" || !evalDef.start.areaIds.includes(w.area_id)) {
+        problems.push(`starting area_id is ${w.area_id ?? "null"}, expected ${evalDef.title} (${evalDef.start.areaIds.join("/")})`);
+      }
     }
     const distFromSpawn = Math.hypot(w.x - evalDef.start.x, w.y - evalDef.start.y, w.z - evalDef.start.z);
     if (distFromSpawn > evalDef.start.maxYards) {
-      problems.push(`starting position (${w.x.toFixed(1)}, ${w.y.toFixed(1)}, ${w.z.toFixed(1)}) is ${distFromSpawn.toFixed(1)} yd from Northshire spawn (max ${evalDef.start.maxYards} yd)`);
+      problems.push(`starting position (${w.x.toFixed(1)}, ${w.y.toFixed(1)}, ${w.z.toFixed(1)}) is ${distFromSpawn.toFixed(1)} yd from ${evalDef.title} start (max ${evalDef.start.maxYards} yd)`);
     }
   }
 
@@ -510,6 +559,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             class: initialSnap.class ?? initialStatus.player.class_name ?? initialStatus.player.class ?? null,
           }
         : null,
+      ...(options.party ? { party: options.party } : {}),
       agentId: options.agentId ?? null,
       turns: 0,
       toolCalls: 0,
@@ -553,6 +603,24 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let reachedGoldshireAtMs: number | null = null;
     let reportTurnedIn = false;
     let reportTurnedInAtMs: number | null = null;
+    let enteredInstance = false;
+    let enteredInstanceAtMs: number | null = null;
+    let goalBossKilled = false;
+    let goalBossKilledAtMs: number | null = null;
+    const killedBossEntries = options.sharedKilledBosses ?? new Set<number>();
+    const dungeonBossByEntry = new Map((evalDef.dungeon?.bosses ?? []).map((b) => [b.entry, b.name]));
+    let combatLogCursor: number | undefined;
+    if (evalDef.dungeon) {
+      try {
+        const ev0 = await clientGet(options.url, options.token, contract, "/events?names=COMBAT_LOG_EVENT_UNFILTERED&limit=1");
+        if (ev0.ok) {
+          const body = (await ev0.json()) as { next?: number };
+          if (typeof body.next === "number") combatLogCursor = body.next;
+        }
+      } catch {
+        // Retry on first poll.
+      }
+    }
     // Gameplay progress timestamp — ONLY updated on real in-game state changes (movement >= 2 yd,
     // XP gain, quest completion, combat, or zone/area change), never by driver chatter.
     let lastGameplayActivityMs = startedMs;
@@ -602,9 +670,18 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       closestMarshalYards,
       zonesVisited: [...zones].sort((a, b) => a - b),
       areasVisited: [...areas].sort((a, b) => a - b),
+      ...(evalDef.dungeon
+        ? {
+            enteredInstance,
+            enteredInstanceAtMs,
+            killedBossEntries: [...killedBossEntries].sort((a, b) => a - b),
+            goalBossKilled,
+            goalBossKilledAtMs,
+          }
+        : {}),
     });
 
-    latestScore = scoreNorthshire(buildMetrics(startedMs), new Date(startedMs));
+    latestScore = scoreEval(evalDef.id, buildMetrics(startedMs), new Date(startedMs));
     writeEvalScore(options.home, runId, latestScore);
 
     let pollInFlight: Promise<void> | null = null;
@@ -697,6 +774,75 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           }
         }
 
+        if (evalDef.dungeon) {
+          const selfGuidLower = typeof snap?.guid === "string" && snap.guid ? snap.guid.toLowerCase() : "";
+          const partyGuidSet = new Set(
+            (Array.isArray(snap?.partyGuids) ? snap.partyGuids : [])
+              .filter((g): g is string => typeof g === "string" && g.length > 0)
+              .map((g) => g.toLowerCase()),
+          );
+          try {
+            const q = combatLogCursor !== undefined ? `since=${combatLogCursor}&` : "";
+            const clRes = await clientGet(
+              options.url,
+              options.token,
+              contract,
+              `/events?${q}names=COMBAT_LOG_EVENT_UNFILTERED&limit=200`,
+              sig,
+            );
+            if (!isTerminated(sig) && clRes.ok) {
+              const clBody = (await clRes.json()) as {
+                events?: { event?: string; args?: unknown[] }[];
+                next?: number;
+              };
+              if (typeof clBody.next === "number") combatLogCursor = clBody.next;
+              for (const ev of clBody.events ?? []) {
+                // Only credit attributable PARTY_KILL events (never uncredited UNIT_DIED from foreign kills).
+                if (ev.args?.[1] !== "PARTY_KILL") continue;
+                const killerGuid = typeof ev.args?.[2] === "string" ? ev.args[2] : "";
+                const sourceFlags = typeof ev.args?.[4] === "number" ? ev.args[4] : 0;
+                const victimGuid = typeof ev.args?.[5] === "string" ? ev.args[5] : "";
+                const entry = creatureEntryFromGuid(victimGuid);
+                if (entry === null || !dungeonBossByEntry.has(entry)) continue;
+                const killerLower = killerGuid.toLowerCase();
+                const isSelf = selfGuidLower !== "" && killerLower === selfGuidLower;
+                const isMember =
+                  isSelf ||
+                  (killerLower !== "" && partyGuidSet.has(killerLower)) ||
+                  (sourceFlags & COMBATLOG_AFFILIATION_GROUP) !== 0;
+                if (!isMember) continue;
+                if (!killedBossEntries.has(entry)) {
+                  killedBossEntries.add(entry);
+                  const bossName = dungeonBossByEntry.get(entry) ?? `Boss #${entry}`;
+                  lastGameplayActivityMs = observedMs;
+                  recordLog(`[eval] boss defeated: ${bossName} (#${entry})`);
+                  if (options.partyEventsFile) {
+                    try {
+                      appendFileSync(
+                        options.partyEventsFile,
+                        `${JSON.stringify({ ts: observedMs, killerGuid, victimGuid, entry, name: bossName, member: true })}\n`,
+                        { mode: 0o600 },
+                      );
+                    } catch {
+                      // Best-effort party event sync.
+                    }
+                  }
+                  options.onBossKill?.({ entry, name: bossName, observedMs, killerGuid, victimGuid });
+                }
+              }
+            }
+          } catch {
+            // Retry next poll.
+          }
+          if (killedBossEntries.has(evalDef.dungeon.goalBossEntry) && !goalBossKilled) {
+            goalBossKilled = true;
+            goalBossKilledAtMs = Math.max(0, observedMs - startedMs);
+            const goalName = dungeonBossByEntry.get(evalDef.dungeon.goalBossEntry) ?? "Final Boss";
+            recordLog(`[eval] GOAL COMPLETED: ${goalName} defeated at ${(goalBossKilledAtMs / 60_000).toFixed(1)} min!`);
+            triggerStop("goal-complete");
+          }
+        }
+
         const w = status.world;
         if (w && typeof w.map === "number" && typeof w.x === "number" && typeof w.y === "number" && typeof w.z === "number") {
           const moved =
@@ -707,14 +853,22 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             lastPos = { map: w.map, x: w.x, y: w.y };
             lastGameplayActivityMs = observedMs;
           }
-          const dist = distanceToMarshal({ map: w.map, x: w.x, y: w.y, z: w.z });
-          if (dist !== null) {
-            const rounded = Math.round(dist * 10) / 10;
-            if (closestMarshalYards === null || rounded < closestMarshalYards) closestMarshalYards = rounded;
-            if (rounded <= evalDef.targetNpc.reachYards && !reachedGoldshire) {
-              reachedGoldshire = true;
-              reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
-              log(`[eval] reached Marshal Dughan (${rounded} yd) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
+          if (evalDef.dungeon && w.map === evalDef.dungeon.instanceMap && !enteredInstance) {
+            enteredInstance = true;
+            enteredInstanceAtMs = Math.max(0, observedMs - startedMs);
+            lastGameplayActivityMs = observedMs;
+            recordLog(`[eval] entered ${evalDef.title} (map ${w.map}) at ${(enteredInstanceAtMs / 60_000).toFixed(1)} min`);
+          }
+          if (!evalDef.dungeon) {
+            const dist = distanceToMarshal({ map: w.map, x: w.x, y: w.y, z: w.z });
+            if (dist !== null) {
+              const rounded = Math.round(dist * 10) / 10;
+              if (closestMarshalYards === null || rounded < closestMarshalYards) closestMarshalYards = rounded;
+              if (rounded <= evalDef.targetNpc.reachYards && !reachedGoldshire) {
+                reachedGoldshire = true;
+                reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
+                log(`[eval] reached Marshal Dughan (${rounded} yd) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
+              }
             }
           }
           if (typeof w.zone_id === "number") {
@@ -724,7 +878,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           if (typeof w.area_id === "number") {
             if (!areas.has(w.area_id)) lastGameplayActivityMs = observedMs;
             areas.add(w.area_id);
-            if (goldshireAreas.has(w.area_id) && !reachedGoldshire) {
+            if (!evalDef.dungeon && goldshireAreas.has(w.area_id) && !reachedGoldshire) {
               reachedGoldshire = true;
               reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
               log(`[eval] entered Goldshire (area ${w.area_id}) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
@@ -732,7 +886,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           }
         }
 
-        latestScore = scoreNorthshire(buildMetrics(observedMs), new Date(observedMs));
+        latestScore = scoreEval(evalDef.id, buildMetrics(observedMs), new Date(observedMs));
         writeEvalScore(options.home, runId, latestScore);
       } catch {
         // Transient client error: independent deadline & idle timers still enforce bounds.
@@ -770,8 +924,19 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       log("[eval] interrupted by signal");
       triggerStop("manual-stop", Math.min(Date.now(), deadlineAtMs));
     };
+    const onExternalAbort = () => {
+      const reason =
+        typeof options.externalSignal?.reason === "string" && options.externalSignal.reason
+          ? options.externalSignal.reason
+          : "party-stop";
+      triggerStop(reason, Math.min(Date.now(), deadlineAtMs));
+    };
     process.once("SIGINT", onSig);
     process.once("SIGTERM", onSig);
+    if (options.externalSignal) {
+      if (options.externalSignal.aborted) onExternalAbort();
+      else options.externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
 
     const onProgress = (p: DriverProgress) => {
       runRecord.turns = p.turns;
@@ -801,11 +966,12 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       endReason: string;
       error?: string;
     };
+    const driverEvalDef = options.promptOverride ? { ...evalDef, prompt: options.promptOverride } : evalDef;
     try {
       if (!abortController.signal.aborted) {
         driverRes = await driver.run({
           runId,
-          evalDef,
+          evalDef: driverEvalDef,
           model: options.model,
           effort: options.effort,
           url: options.url,
@@ -815,6 +981,8 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           autoplay,
           sessionDir,
           mcpStateDir,
+          partyEventsFile: options.partyEventsFile,
+          party: options.party,
           maxTurns: options.maxTurns,
           signal: abortController.signal,
           latestScore: () => latestScore,
@@ -860,14 +1028,19 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       clearInterval(idleTimer);
       process.off("SIGINT", onSig);
       process.off("SIGTERM", onSig);
+      options.externalSignal?.removeEventListener("abort", onExternalAbort);
     }
 
     const effectiveEndMs = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : Math.min(Date.now(), deadlineAtMs);
-    let finalScore = scoreNorthshire(buildMetrics(effectiveEndMs), new Date(effectiveEndMs));
+    if (evalDef.dungeon && killedBossEntries.has(evalDef.dungeon.goalBossEntry) && !goalBossKilled) {
+      goalBossKilled = true;
+      goalBossKilledAtMs = Math.max(0, effectiveEndMs - startedMs);
+    }
+    let finalScore = scoreEval(evalDef.id, buildMetrics(effectiveEndMs), new Date(effectiveEndMs));
     const hasSession = existsSync(join(sessionDir, "session.json"));
     if (hasSession) {
       try {
-        const fromSession = scoreSessionDir(sessionDir, { maxTs: effectiveEndMs });
+        const fromSession = scoreSessionDir(sessionDir, { maxTs: effectiveEndMs, evalId: evalDef.id });
         if (fromSession.toolCalls > driverRes.toolCalls) driverRes.toolCalls = fromSession.toolCalls;
         if (fromSession.score.total > finalScore.total) finalScore = fromSession.score;
       } catch {

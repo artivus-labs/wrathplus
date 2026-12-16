@@ -5,6 +5,33 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import {
+  buildDeadminesPrompt,
+  creatureEntryFromGuid,
+  DEADMINES,
+  DEADMINES_BOSSES,
+  DEADMINES_EVAL_ID,
+  DEADMINES_GOAL_BOSS_ENTRY,
+  DEADMINES_INSTANCE_MAP,
+  DEADMINES_MEMBERS,
+  scoreDeadmines,
+  type DungeonBoss,
+  type PartyMemberSpec,
+} from "./evals-deadmines.ts";
+
+export {
+  buildDeadminesPrompt,
+  creatureEntryFromGuid,
+  DEADMINES,
+  DEADMINES_BOSSES,
+  DEADMINES_EVAL_ID,
+  DEADMINES_GOAL_BOSS_ENTRY,
+  DEADMINES_INSTANCE_MAP,
+  DEADMINES_MEMBERS,
+  scoreDeadmines,
+  type DungeonBoss,
+  type PartyMemberSpec,
+};
 
 export const NORTHSHIRE_EVAL_ID = "northshire-goldshire@1" as const;
 
@@ -21,6 +48,7 @@ export interface EvalQuest {
 
 export interface EvalDefinition {
   id: string;
+  kind?: "quest" | "dungeon";
   title: string;
   summary: string;
   start: {
@@ -35,6 +63,18 @@ export interface EvalDefinition {
     maxYards: number;
     zoneId: number;
     areaIds: readonly number[];
+  };
+  /** Set for pre-staged scenarios (e.g. level-20 Deadmines party) instead of fresh level-1 spawns. */
+  staged?: {
+    level: number;
+    minPartyMembers?: number;
+  };
+  /** Set for dungeon/raid clear scenarios scored by instance entry and boss kills. */
+  dungeon?: {
+    instanceMap: number;
+    entrance: { map: number; x: number; y: number; z: number; radius: number };
+    bosses: readonly DungeonBoss[];
+    goalBossEntry: number;
   };
   maxDurationMs: number;
   idleMs: number;
@@ -120,6 +160,7 @@ export const NORTHSHIRE_GOLDSHIRE: EvalDefinition = {
 
 export const EVALS: Readonly<Record<string, EvalDefinition>> = {
   [NORTHSHIRE_EVAL_ID]: NORTHSHIRE_GOLDSHIRE,
+  [DEADMINES_EVAL_ID]: DEADMINES,
 };
 
 export function getEval(id: string): EvalDefinition | undefined {
@@ -145,9 +186,18 @@ export interface EvalMetrics {
   closestMarshalYards: number | null;
   zonesVisited: number[];
   areasVisited: number[];
+  /** Dungeon evals: true once the character enters the target instance map (e.g. map 36). */
+  enteredInstance?: boolean;
+  enteredInstanceAtMs?: number | null;
+  /** Dungeon evals: boss creature entries observed dead during this run. */
+  killedBossEntries?: number[];
+  /** Dungeon evals: true once the final objective boss is defeated. */
+  goalBossKilled?: boolean;
+  goalBossKilledAtMs?: number | null;
 }
 
 export interface RubricComponent {
+  label?: string;
   score: number;
   max: number;
   detail: string;
@@ -199,6 +249,8 @@ export interface EvalRunRecord {
   endedAt: string | null;
   maxDurationMs: number;
   character: { name: string | null; race: string | null; class: string | null } | null;
+  /** Present when this run is one member of a coordinated multi-agent party eval. */
+  party?: { id: string; member: string; role: string; size: number } | null;
   agentId: string | null;
   turns: number;
   toolCalls: number;
@@ -214,7 +266,7 @@ export interface EvalRunView {
 
 // ----------------------------------------------------------------- rubric math
 
-/** Standard WoW 3.3.5a XP thresholds for levels 1..10 (used to convert level+xp into cumulative XP). */
+/** Standard WoW 3.3.5a XP thresholds for levels 1..25 (used to convert level+xp into cumulative XP). */
 const LEVEL_XP_MAX: Record<number, number> = {
   1: 400,
   2: 900,
@@ -226,6 +278,21 @@ const LEVEL_XP_MAX: Record<number, number> = {
   8: 5400,
   9: 6500,
   10: 7600,
+  11: 8700,
+  12: 9800,
+  13: 11000,
+  14: 12300,
+  15: 13600,
+  16: 15000,
+  17: 16400,
+  18: 17800,
+  19: 19300,
+  20: 20800,
+  21: 22400,
+  22: 24000,
+  23: 25500,
+  24: 27200,
+  25: 28900,
 };
 
 /** Cumulative XP above fresh level 1 (0 XP) for a given `(level, xp)` reading. */
@@ -310,11 +377,11 @@ export function scoreNorthshire(metrics: EvalMetrics, now = new Date()): EvalSco
     maxTotal: 100,
     passed: reportTurnedIn,
     rubric: {
-      goal: { score: goalPts, max: 35, detail: goalDetail },
-      quests: { score: questsPts, max: 30, detail: questsDetail },
-      progression: { score: progressionPts, max: 15, detail: progressionDetail },
-      survival: { score: survivalPts, max: 10, detail: survivalDetail },
-      speed: { score: speedPts, max: 10, detail: speedDetail },
+      goal: { label: "Goal (Marshal Dughan)", score: goalPts, max: 35, detail: goalDetail },
+      quests: { label: "Northshire Quests", score: questsPts, max: 30, detail: questsDetail },
+      progression: { label: "Level & XP Progression", score: progressionPts, max: 15, detail: progressionDetail },
+      survival: { label: "Survival", score: survivalPts, max: 10, detail: survivalDetail },
+      speed: { label: "Completion Speed", score: speedPts, max: 10, detail: speedDetail },
     },
     metrics: { ...metrics, reachedGoldshire, reportTurnedIn },
     quests,
@@ -322,6 +389,13 @@ export function scoreNorthshire(metrics: EvalMetrics, now = new Date()): EvalSco
     coreQuestsTotal: coreQuests.length,
     updatedAt: now.toISOString(),
   };
+}
+
+/** Score any registered eval by ID. Throws on an unknown eval ID instead of falling back silently. */
+export function scoreEval(evalId: string, metrics: EvalMetrics, now = new Date()): EvalScore {
+  if (evalId === DEADMINES_EVAL_ID) return scoreDeadmines(metrics, now);
+  if (evalId === NORTHSHIRE_EVAL_ID) return scoreNorthshire(metrics, now);
+  throw new Error(`unknown eval "${evalId}"`);
 }
 
 // --------------------------------------------------------- wrath-session/1 scorer
@@ -363,18 +437,21 @@ export function readStreamRows(sessionDir: string, stream: "trace" | "events" | 
   return rows;
 }
 
-/** Score any `wrath-session/1` directory (from WrathPlus or WrathBench) on `northshire-goldshire@1`.
+/** Score any `wrath-session/1` directory (from WrathPlus or WrathBench) on the given eval (default `northshire-goldshire@1`).
  *  When `options.maxTs` is set, evidence strictly after `maxTs` is excluded and duration is capped at it. */
 export function scoreSessionDir(
   sessionDir: string,
-  options: { maxTs?: number } = {},
+  options: { maxTs?: number; evalId?: string } = {},
 ): { score: EvalScore; toolCalls: number; character: EvalRunRecord["character"] } {
+  const evalId = options.evalId ?? NORTHSHIRE_EVAL_ID;
+  const evalDef = getEval(evalId);
+  if (!evalDef) throw new Error(`unknown eval "${evalId}"`);
   const sessionPath = join(sessionDir, "session.json");
   if (!existsSync(sessionPath)) throw new Error(`not a wrath-session/1 directory (missing session.json): ${sessionDir}`);
   const session = JSON.parse(readFileSync(sessionPath, "utf8")) as {
     started: number;
     ended: number | null;
-    character: { name?: string | null; race?: number | null; class?: number | null } | null;
+    character: { guid?: string | null; name?: string | null; race?: number | null; class?: number | null } | null;
   };
   const started = session.started;
   const maxTs = options.maxTs;
@@ -383,7 +460,7 @@ export function scoreSessionDir(
   const callRows = readStreamRows(sessionDir, "calls");
 
   let lastTs = session.ended !== null ? (maxTs !== undefined ? Math.min(session.ended, maxTs) : session.ended) : started;
-  let level = 1;
+  let level = evalDef.staged?.level ?? 1;
   let xp = 0;
   let startCumXp: number | null = null;
   let maxCumXp = 0;
@@ -395,10 +472,47 @@ export function scoreSessionDir(
   let reachedGoldshireAtMs: number | null = null;
   let reportTurnedIn = false;
   let reportTurnedInAtMs: number | null = null;
+  let enteredInstance = false;
+  let enteredInstanceAtMs: number | null = null;
+  let goalBossKilled = false;
+  let goalBossKilledAtMs: number | null = null;
+  const killedBossEntries = new Set<number>();
+  const dungeonBossSet = new Set(evalDef.dungeon?.bosses.map((b) => b.entry) ?? []);
+  const selfGuid =
+    typeof session.character?.guid === "string" && session.character.guid
+      ? session.character.guid.toLowerCase()
+      : "";
+  let currentGroupMembers = new Set<string>();
+  const replaceGroupMembers = (members: unknown) => {
+    currentGroupMembers = new Set(
+      (Array.isArray(members) ? members : [])
+        .filter((m): m is string => typeof m === "string" && m.length > 0)
+        .map((m) => m.toLowerCase()),
+    );
+  };
   const completedQuestIds = new Set<number>();
   const zones = new Set<number>();
   const areas = new Set<number>();
   const goldshireAreas = new Set(NORTHSHIRE_GOLDSHIRE.targetNpc.areaIds);
+
+  const markInstance = (ts: number) => {
+    const rel = Math.max(0, ts - started);
+    enteredInstance = true;
+    if (enteredInstanceAtMs === null || rel < enteredInstanceAtMs) {
+      enteredInstanceAtMs = rel;
+    }
+  };
+  const markBossKill = (entry: number, ts: number) => {
+    if (!dungeonBossSet.has(entry)) return;
+    killedBossEntries.add(entry);
+    if (entry === evalDef.dungeon?.goalBossEntry) {
+      const rel = Math.max(0, ts - started);
+      goalBossKilled = true;
+      if (goalBossKilledAtMs === null || rel < goalBossKilledAtMs) {
+        goalBossKilledAtMs = rel;
+      }
+    }
+  };
 
   const markGoldshire = (ts: number) => {
     const rel = Math.max(0, ts - started);
@@ -431,6 +545,7 @@ export function scoreSessionDir(
       typeof r.y === "number" &&
       typeof r.z === "number"
     ) {
+      if (evalDef.dungeon && r.map === evalDef.dungeon.instanceMap) markInstance(ts);
       const dist = distanceToMarshal({ map: r.map, x: r.x, y: r.y, z: r.z });
       if (dist !== null) {
         if (closestMarshalYards === null || dist < closestMarshalYards) closestMarshalYards = round1(dist);
@@ -465,6 +580,38 @@ export function scoreSessionDir(
     const ts = typeof r.ts === "number" ? r.ts : started;
     if (maxTs !== undefined && ts > maxTs) continue;
     if (ts > lastTs) lastTs = ts;
+    if (r.kind === "key" && r.state && typeof r.state === "object") {
+      const st = r.state as Record<string, unknown>;
+      if (evalDef.dungeon && st.map === evalDef.dungeon.instanceMap) markInstance(ts);
+      if ("group" in st) {
+        const grp = st.group as { members?: unknown } | null | undefined;
+        if (grp === null) {
+          currentGroupMembers = new Set();
+        } else if (grp && typeof grp === "object" && Array.isArray(grp.members)) {
+          replaceGroupMembers(grp.members);
+        }
+      }
+    }
+    if (r.kind === "group") {
+      if (r.event === "left") {
+        currentGroupMembers = new Set();
+      } else if (r.event === "joined" || r.event === "changed") {
+        replaceGroupMembers(r.members);
+      }
+    }
+    if (r.kind === "kill") {
+      // Match WrathBench `killEndMet` attribution: explicit `member` takes strict precedence;
+      // legacy rows lacking `member` credit `self === true`, own `selfGuid`, or a current group member.
+      const killerGuid = typeof r.killerGuid === "string" ? r.killerGuid.toLowerCase() : "";
+      const credited =
+        typeof r.member === "boolean"
+          ? r.member === true
+          : r.self === true || (killerGuid !== "" && (killerGuid === selfGuid || currentGroupMembers.has(killerGuid)));
+      if (credited) {
+        const entry = typeof r.entry === "number" && r.entry > 0 ? r.entry : creatureEntryFromGuid(r.victimGuid);
+        if (entry !== null) markBossKill(entry, ts);
+      }
+    }
     if (r.kind === "death") deaths++;
     if (r.kind === "quest" && typeof r.id === "number") markQuest(r.id, ts);
     if (r.kind === "zone" && typeof r.to === "number") zones.add(r.to);
@@ -481,7 +628,7 @@ export function scoreSessionDir(
   const xpGained = Math.max(0, maxCumXp - (startCumXp ?? 0));
   const moneyGained = Math.max(0, lastMoney - (startMoney ?? lastMoney));
 
-  const score = scoreNorthshire({
+  const score = scoreEval(evalDef.id, {
     durationMs,
     level,
     xpGained,
@@ -495,6 +642,15 @@ export function scoreSessionDir(
     closestMarshalYards,
     zonesVisited: [...zones].sort((a, b) => a - b),
     areasVisited: [...areas].sort((a, b) => a - b),
+    ...(evalDef.dungeon
+      ? {
+          enteredInstance,
+          enteredInstanceAtMs,
+          killedBossEntries: [...killedBossEntries].sort((a, b) => a - b),
+          goalBossKilled,
+          goalBossKilledAtMs,
+        }
+      : {}),
   });
 
   const c = session.character;

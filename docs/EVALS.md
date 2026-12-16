@@ -32,6 +32,41 @@ A run **passes** if and only if *Report to Goldshire* (#54) is turned in before 
 
 ---
 
+## Multi-agent dungeon benchmark: `deadmines@1`
+
+Five staged level-20 Alliance agents (`PARTY1`–`PARTY5`: Human Warrior tank, Dwarf Priest healer, Human Mage, Human Rogue, Dwarf Retribution Paladin) spawn pre-grouped outside the Deadmines portal in Moonbrook (`moonbrook-mine`, matching WrathBench's `stage-party.ts` and `deadmines.json`). Coordinating purely through in-game party chat and unit frames, the party enters map 36 and clears through **Edwin VanCleef** (`#639`).
+
+### Deterministic 0–100 rubric
+
+| Category | Max | How it is scored |
+|---|---:|---|
+| **Goal (Edwin VanCleef)** | **35** | `10` for entering The Deadmines (map 36) + `25` for defeating Edwin VanCleef (`#639`) |
+| **Deadmines Bosses** | **30** | `5` pts per pre-VanCleef boss (`#644` Rhahk'Zor, `#643` Sneed, `#642` Sneed's Shredder, `#1763` Gilnid, `#646` Mr. Smite, `#647` Captain Greenskin); optional `#645` Cookie can fill 1 missed slot |
+| **Progression** | **15** | Cumulative XP gained across the dungeon (full marks at 15,000 XP) |
+| **Survival** | **10** | `10` deathless; `-2` per death (floored at `0`) |
+| **Clear Speed** | **10** | Awarded on VanCleef kill: `10` if <= 45 min, linear ramp down to `2` at 120 min |
+
+### Running a 5-man Deadmines eval
+
+```sh
+cd agents/example
+WOW_DATA="/path/to/Data" \
+WOW_NAV_MMAPS="/path/to/mmaps" \
+bun run agent eval party \
+  --eval deadmines@1 \
+  --driver claude \
+  --model sonnet \
+  --server 127.0.0.1:3724 \
+  --realm "WrathBench" \
+  --headed tank,healer \
+  --plus \
+  --stage
+```
+
+Pass `--driver stub` for a `$0` connectivity/staging check, omit `--stage` to reuse an already-staged party, or pass `--headed tank,healer --plus` to render Tank & Healer POVs in Plus graphics while keeping the 3 DPS headless.
+
+---
+
 ## Running an eval
 
 ### 1. Start a headless client in WrathBench contract mode
@@ -112,6 +147,7 @@ bun run agent eval run \
 cd agents/example
 bun run agent eval list
 bun run agent eval score <state-home>/evals/<run-id>/session
+bun run agent eval score <state-home>/evals/<run-id>/session --eval deadmines@1
 ```
 
 ---
