@@ -611,7 +611,7 @@ pub(super) fn exploration_xp(
 }
 
 /// `SMSG_LEVELUP_INFO`: the ding's chat lines. The talent-point arg is not on the wire; the client
-/// computes `(newLevel >= 10) ? 1 : 0` (`0x5e407c`). The ding's visual rides the
+/// computes `(newLevel >= 10) ? 1 : 0` (`0x6e35ca`). The ding's visual rides the
 /// `UNIT_FIELD_LEVEL` change watcher, not this packet.
 pub(super) fn level_up(l: LevelUpInfo, chat_log: &mut ChatLog) {
     let talent_points = u32::from(l.level >= 10);

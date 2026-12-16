@@ -37,12 +37,12 @@ pub struct TalentWipeConfirm {
 pub struct LevelUpInfo {
     /// The level just reached.
     pub level: u32,
-    /// Hit points gained.
-    pub health: u32,
+    /// Hit points gained. Gains are signed: the reference formats them `%d` (`0x6e3687`).
+    pub health: i32,
     /// Power gains: mana, rage, focus, energy, happiness. The server fills only mana, which is
     /// the reference chat line's mana argument.
-    pub powers: [u32; 5],
+    pub powers: [i32; 5],
     /// Stat gains in `SPELL_STAT0..4` order (str, agi, stam, int, spirit), one chat line per
     /// positive entry.
-    pub stats: [u32; 5],
+    pub stats: [i32; 5],
 }

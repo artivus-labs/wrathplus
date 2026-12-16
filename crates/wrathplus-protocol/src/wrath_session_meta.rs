@@ -97,17 +97,17 @@ pub fn decode(opcode: u16, body: &[u8]) -> io::Result<SessionEvent> {
             SessionEvent::PlayedTime { total, level }
         }
         0x01d4 => {
-            let (level, health) = (u32_(r)?, u32_(r)?);
+            let (level, health) = (u32_(r)?, u32_(r)? as i32);
             let mut powers = [0; 5];
             for power in &mut powers {
-                *power = u32_(r)?;
+                *power = u32_(r)? as i32;
             }
             // Runes and runic power.
             u32_(r)?;
             u32_(r)?;
             let mut stats = [0; 5];
             for stat in &mut stats {
-                *stat = u32_(r)?;
+                *stat = u32_(r)? as i32;
             }
             SessionEvent::LevelUp(LevelUpInfo {
                 level,
