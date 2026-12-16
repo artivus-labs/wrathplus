@@ -242,6 +242,7 @@ fn build_light_data(
         rows,
         modern.as_deref().copied().unwrap_or_default(),
         cam_pos.y,
+        l.wmo_fog_weight,
     );
     let mut pts: Vec<(f32, Vec3, f32, [f32; 3])> = lights_q
         .iter()

@@ -47,6 +47,9 @@ pub struct WowLighting {
     pub(crate) wmo_fog_color: [f32; 3],
     pub(crate) wmo_fog_start: f32,
     pub(crate) wmo_fog_end: f32,
+    /// Active crossfade weight toward an authored interior MFOG target (`0` when no target is
+    /// staged or submerged, `1` when fully inside an authored interior).
+    pub(crate) wmo_fog_weight: f32,
     /// The five sky-dome stops, zenith to horizon (`Atmosphere.sky`, IntBand rows 2-6).
     pub(crate) sky: [[f32; 3]; 5],
     /// Per-kind water tint `[shallow, deep]`: IntBand rows 16/17 (river, lake) and 14/15 (ocean),
