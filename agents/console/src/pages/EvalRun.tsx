@@ -68,11 +68,11 @@ export default function EvalRun() {
     const r = view.latest?.score?.rubric;
     if (!r) return [];
     return [
-      ["Goal (Marshal Dughan)", r.goal],
-      ["Northshire Quests", r.quests],
-      ["Level & XP Progression", r.progression],
-      ["Survival", r.survival],
-      ["Completion Speed", r.speed],
+      [r.goal.label ?? "Goal (Marshal Dughan)", r.goal],
+      [r.quests.label ?? "Northshire Quests", r.quests],
+      [r.progression.label ?? "Level & XP Progression", r.progression],
+      [r.survival.label ?? "Survival", r.survival],
+      [r.speed.label ?? "Completion Speed", r.speed],
     ];
   };
 
