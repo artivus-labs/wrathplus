@@ -236,6 +236,9 @@ fn general_zone_handoffs_keep_typed_channel_one_after_reload() {
             1
         );
     }
+    // `YOU_JOINED` seeds the flags byte `CHANNEL_FLAGS_UPDATED` compares (`0x507880`).
+    let ledger = world.resource::<super::native_membership::NativeMembership>();
+    assert_eq!(ledger.flags("general - dun morogh"), Some(24));
     world.insert_non_send_resource(chat_vm());
     world
         .run_system_once(super::channels::seed_channels)

@@ -364,7 +364,9 @@ fn deliver_native(
     if let Some((ledger, notice)) = native {
         let name = notice.channel;
         match notice.kind {
-            NotifyKind::YouJoined { channel_id, .. } => {
+            NotifyKind::YouJoined {
+                channel_id, flags, ..
+            } => {
                 // AC UpdateLocalChannels sends the new constant-channel join without an old-name
                 // leave. Reuse its confirmed ChannelID's slot before the stock YOU_CHANGED event.
                 if channels.number_of(&name).is_none() {
@@ -376,6 +378,8 @@ fn deliver_native(
                 deliver(script, windows, channels, event);
                 script.set_joined_channels(channels.names());
                 ledger.joined(&name, channel_id, channels.number_of(&name));
+                // `0x507880` writes the confirmed channel's flags byte (`+0x90`), signalling nothing.
+                ledger.set_flags(&name, flags);
             }
             NotifyKind::YouLeft { is_constant, .. } => {
                 ledger.left(&name, is_constant);

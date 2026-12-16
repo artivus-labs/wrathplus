@@ -157,6 +157,8 @@ fn feed_totems(
     slots: Option<Res<SummonSlots>>,
     clock: Res<crate::app_core::ui_flags::UiClock>,
     mut memory: Local<crate::app_core::vm_memo::VmMemo<Option<TotemState>>>,
+    rebuilds: Option<Res<crate::spell::multi_cast::MultiCastRebuilds>>,
+    mut answered: Local<crate::app_core::vm_memo::VmMemo<u32>>,
 ) {
     let (Some(mut script), Some(spells)) = (script, spells) else {
         return;
@@ -185,6 +187,17 @@ fn feed_totems(
         script.set_totems(state);
     }
     fire_updates(&mut script, changed);
+    let (answered, fresh) = answered.get_reset(&script);
+    fire_rebuilds(&mut script, answered, rebuilds.map_or(0, |r| r.0), fresh);
+}
+
+/// One `UPDATE_MULTI_CAST_ACTIONBAR` for a frame whose learns and unlearns called the rebuild:
+/// `0x5abaaa` defers it (`0x615020`), so they coalesce. A fresh VM is owed none.
+fn fire_rebuilds(script: &mut UiScript, answered: &mut u32, rebuilds: u32, fresh: bool) {
+    if !fresh && *answered != rebuilds {
+        script.fire_event("UPDATE_MULTI_CAST_ACTIONBAR", vec![]);
+    }
+    *answered = rebuilds;
 }
 
 /// `PLAYER_TOTEM_UPDATE` per changed slot, 1-based as `GetTotemInfo` reads it (`0x74015d`).
@@ -237,5 +250,18 @@ mod tests {
             .unwrap();
         fire_updates(&mut script, 0b1010);
         assert_eq!(script.eval::<String>("return SEEN").unwrap(), "24");
+        // A frame's rebuilds answer once; a fresh VM's first look and an unmoved count, none.
+        script
+            .run(
+                "N = 0 local g = CreateFrame('Frame') g:RegisterEvent('UPDATE_MULTI_CAST_ACTIONBAR') \
+                  g:SetScript('OnEvent', function() N = N + 1 end)",
+            )
+            .unwrap();
+        let mut answered = 0;
+        for (rebuilds, fresh, total) in [(2, true, 0), (4, false, 1), (4, false, 1), (5, false, 2)]
+        {
+            fire_rebuilds(&mut script, &mut answered, rebuilds, fresh);
+            assert_eq!(script.eval::<f64>("return N").unwrap(), f64::from(total));
+        }
     }
 }
