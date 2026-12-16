@@ -147,7 +147,7 @@ fn no_progress_waits_while_the_target_loses_health() {
 }
 
 #[test]
-fn no_progress_waits_while_we_take_no_damage() {
+fn no_progress_waits_while_we_take_no_damage_unless_out_of_sight() {
     let mut script = mage();
     assert!(script.eval::<bool>("return Combat.engage('0xW')").unwrap());
     fight(&mut script, 1, "");
@@ -159,6 +159,16 @@ fn no_progress_waits_while_we_take_no_damage() {
     refused(&mut script, "Invalid target");
     fight(&mut script, 20, "hp = hp - 2");
     assert_eq!(text(&script, "return Combat.active"), "0xW");
+    // Unhurt but out of its sight (a caster behind a wall): nothing will land, so that ends too.
+    script.run("Combat.no_progress = 12 hp = 1000").unwrap();
+    fight(&mut script, 1, "wolf.health = wolf.health - 1");
+    for _ in 0..3 {
+        refused(&mut script, "Target not in line of sight");
+    }
+    fight(&mut script, 13, "");
+    assert!(script.eval::<bool>("return Combat.active == nil").unwrap());
+    let why = text(&script, "return Combat.last.why");
+    assert!(why.contains("\"Target not in line of sight\" x3"), "{why}");
 }
 
 #[test]
