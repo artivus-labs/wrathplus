@@ -70,18 +70,23 @@ if AgentNearby then
   end
 end
 local partyGuids = {}
+local petGuids = {}
 if UnitGUID then
   for i = 1, 4 do
     local g = UnitGUID("party" .. i)
     if g then partyGuids[#partyGuids + 1] = g end
+    local ppg = UnitGUID("partypet" .. i)
+    if ppg then petGuids[#petGuids + 1] = ppg end
   end
   local nraid = GetNumRaidMembers and GetNumRaidMembers() or 0
   for i = 1, nraid do
     local g = UnitGUID("raid" .. i)
     if g then partyGuids[#partyGuids + 1] = g end
+    local rpg = UnitGUID("raidpet" .. i)
+    if rpg then petGuids[#petGuids + 1] = rpg end
   end
   local pg = UnitGUID("pet")
-  if pg then partyGuids[#partyGuids + 1] = pg end
+  if pg then petGuids[#petGuids + 1] = pg end
 end
 local _, raceToken = UnitRace("player")
 local _, classToken = UnitClass("player")
@@ -110,6 +115,7 @@ return {
   target = target,
   nearbyPlayers = nearbyPlayers,
   partyGuids = partyGuids,
+  petGuids = petGuids,
 }`;
 }
 
@@ -163,6 +169,7 @@ interface LuaSnapshot {
   target?: TraceTarget | null;
   nearbyPlayers?: { guid?: string | null; name?: string | null }[];
   partyGuids?: string[];
+  petGuids?: string[];
 }
 
 interface EventEntry {
@@ -459,12 +466,17 @@ export class SessionSampler {
       const sampleTs = Math.trunc(this.#now());
       const selfGuidLower = snap.guid.toLowerCase();
       const partyGuids = Array.isArray(snap.partyGuids) ? snap.partyGuids.filter((g): g is string => typeof g === "string" && g.length > 0) : [];
-      const partyGuidSet = new Set(partyGuids.map((g) => g.toLowerCase()));
+      const petGuids = Array.isArray(snap.petGuids) ? snap.petGuids.filter((g): g is string => typeof g === "string" && g.length > 0) : [];
+      // Pets count for combat-log kill attribution, never as players in the group roster.
+      const attributionGuidSet = new Set([...partyGuids, ...petGuids].map((g) => g.toLowerCase()));
       const kills: RecordedKill[] = [];
       for (const k of rawPartyKills) {
         const killerLower = k.killerGuid.toLowerCase();
         const self = killerLower !== "" && killerLower === selfGuidLower;
-        const member = self || (killerLower !== "" && partyGuidSet.has(killerLower)) || (k.sourceFlags & COMBATLOG_AFFILIATION_GROUP) !== 0;
+        const member =
+          self ||
+          (killerLower !== "" && attributionGuidSet.has(killerLower)) ||
+          (k.sourceFlags & COMBATLOG_AFFILIATION_GROUP) !== 0;
         if (!member) continue;
         const key = this.#killDedupKey(k.victimGuid, k.entry);
         if (this.#recordedKillKeys.has(key)) continue;

@@ -478,10 +478,18 @@ export function scoreSessionDir(
   let goalBossKilledAtMs: number | null = null;
   const killedBossEntries = new Set<number>();
   const dungeonBossSet = new Set(evalDef.dungeon?.bosses.map((b) => b.entry) ?? []);
-  const partyMemberGuids = new Set<string>();
-  if (typeof session.character?.guid === "string" && session.character.guid) {
-    partyMemberGuids.add(session.character.guid.toLowerCase());
-  }
+  const selfGuid =
+    typeof session.character?.guid === "string" && session.character.guid
+      ? session.character.guid.toLowerCase()
+      : "";
+  let currentGroupMembers = new Set<string>();
+  const replaceGroupMembers = (members: unknown) => {
+    currentGroupMembers = new Set(
+      (Array.isArray(members) ? members : [])
+        .filter((m): m is string => typeof m === "string" && m.length > 0)
+        .map((m) => m.toLowerCase()),
+    );
+  };
   const completedQuestIds = new Set<number>();
   const zones = new Set<number>();
   const areas = new Set<number>();
@@ -575,21 +583,30 @@ export function scoreSessionDir(
     if (r.kind === "key" && r.state && typeof r.state === "object") {
       const st = r.state as Record<string, unknown>;
       if (evalDef.dungeon && st.map === evalDef.dungeon.instanceMap) markInstance(ts);
-      const grp = st.group as { members?: unknown } | null | undefined;
-      if (grp && Array.isArray(grp.members)) {
-        for (const m of grp.members) {
-          if (typeof m === "string" && m) partyMemberGuids.add(m.toLowerCase());
+      if ("group" in st) {
+        const grp = st.group as { members?: unknown } | null | undefined;
+        if (grp === null) {
+          currentGroupMembers = new Set();
+        } else if (grp && typeof grp === "object" && Array.isArray(grp.members)) {
+          replaceGroupMembers(grp.members);
         }
       }
     }
+    if (r.kind === "group") {
+      if (r.event === "left") {
+        currentGroupMembers = new Set();
+      } else if (r.event === "joined" || r.event === "changed") {
+        replaceGroupMembers(r.members);
+      }
+    }
     if (r.kind === "kill") {
-      // Match WrathBench `killEndMet` attribution: require explicit group credit (`member === true`),
-      // or for legacy rows lacking `member`, require `self === true` or a known party member killer.
+      // Match WrathBench `killEndMet` attribution: explicit `member` takes strict precedence;
+      // legacy rows lacking `member` credit `self === true`, own `selfGuid`, or a current group member.
       const killerGuid = typeof r.killerGuid === "string" ? r.killerGuid.toLowerCase() : "";
       const credited =
         typeof r.member === "boolean"
           ? r.member === true
-          : r.self === true || (killerGuid !== "" && partyMemberGuids.has(killerGuid));
+          : r.self === true || (killerGuid !== "" && (killerGuid === selfGuid || currentGroupMembers.has(killerGuid)));
       if (credited) {
         const entry = typeof r.entry === "number" && r.entry > 0 ? r.entry : creatureEntryFromGuid(r.victimGuid);
         if (entry !== null) markBossKill(entry, ts);

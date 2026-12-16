@@ -53,17 +53,22 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
       ctx.evalDef.dungeon.bosses.find((b) => b.entry === ctx.evalDef.dungeon!.goalBossEntry)?.name ??
       ctx.evalDef.targetNpc.name;
     const mandatory = s.quests.filter((q) => !q.bonus);
-    const doneBosses = s.quests.filter((q) => q.done).map((q) => q.title);
+    const doneMandatory = mandatory.filter((q) => q.done).map((q) => q.title);
+    const doneOptional = s.quests.filter((q) => q.bonus && q.done).map((q) => q.title);
     const remainingBosses = mandatory.filter((q) => !q.done).map((q) => q.title);
     const roleLine = ctx.party
       ? `- Role: ${ctx.party.role.toUpperCase()} (${ctx.party.member}, party of ${ctx.party.size})`
       : null;
+    const bossSummary = [
+      ...doneMandatory,
+      ...(doneOptional.length ? doneOptional.map((n) => `${n} [optional]`) : []),
+    ];
     return [
       `Status check (${remMin.toFixed(1)} min remaining) — ${ctx.evalDef.title}:`,
       ...(roleLine ? [roleLine] : []),
       `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
       `- Entered ${ctx.evalDef.title} (map ${ctx.evalDef.dungeon.instanceMap}): ${s.metrics.enteredInstance ? "yes" : "no"}`,
-      `- Bosses defeated: ${doneBosses.length}/${mandatory.length}${doneBosses.length ? ` (${doneBosses.join(", ")})` : ""}`,
+      `- Bosses defeated: ${doneMandatory.length}/${mandatory.length}${bossSummary.length ? ` (${bossSummary.join(", ")})` : ""}`,
       ...(remainingBosses.length ? [`- Remaining bosses: ${remainingBosses.join(", ")}`] : []),
       `- ${goalBoss} defeated: ${s.metrics.goalBossKilled ? "yes" : "no"}`,
       `Continue coordinating with your party in /p and working through ${ctx.evalDef.title} until ${goalBoss} is defeated.`,

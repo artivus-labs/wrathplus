@@ -174,14 +174,18 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
       zonesVisited: [1581],
       areasVisited: [1581],
       enteredInstance: true,
-      killedBossEntries: [644],
+      killedBossEntries: [644, 643, 642, 1763, 646, 647, 645], // 6 mandatory + optional Cookie; VanCleef still alive!
       goalBossKilled: false,
     });
     const dmNudge = formatNudge(baseCtx(DEADMINES, dmScore, { id: "p1", member: "tank", role: "tank", size: 5 }), 10 * 60_000);
     expect(dmNudge).toContain("The Deadmines");
     expect(dmNudge).toContain("TANK");
+    expect(dmNudge).toContain("Bosses defeated: 6/7");
+    expect(dmNudge).toContain("Cookie [optional]");
+    expect(dmNudge).toContain("Remaining bosses: Edwin VanCleef");
     expect(dmNudge).toContain("Rhahk'Zor");
     expect(dmNudge).toContain("Edwin VanCleef");
+    expect(dmNudge).not.toContain("7/7");
     expect(dmNudge).not.toContain("Northshire");
     expect(dmNudge).not.toContain("Goldshire");
     expect(dmNudge).not.toContain("Marshal Dughan");

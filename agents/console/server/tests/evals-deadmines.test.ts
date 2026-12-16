@@ -217,5 +217,48 @@ describe("deadmines@1 definition and scorer", () => {
     expect(legacy.score.passed).toBe(false);
     expect(legacy.score.metrics.enteredInstance).toBe(false);
     expect(legacy.score.metrics.killedBossEntries).toEqual([644]);
+
+    // P2 regression 1: keyframe with 0x5, then keyframe with group: null, then legacy kill by 0x5 -> MUST NOT pass
+    const leftViaKeyDir = makeTmp();
+    writeSession(
+      leftViaKeyDir,
+      t0,
+      t0 + 15 * 60_000,
+      [{ ts: t0, kind: "key", map: 36, x: -16, y: -383, z: 62, o: 0, data: { level: 20, xp: 0, money: 30000 } }],
+      [
+        { ts: t0, kind: "key", state: { map: 36, group: { members: ["0x4", "0x5"], count: 2, foreign: 0 } } },
+        { ts: t0 + 2 * 60_000, kind: "key", state: { map: 36, group: null } },
+        { ts: t0 + 5 * 60_000, kind: "kill", killerGuid: "0x5", victimGuid: "0xF13000027F000001", entry: 639, self: false },
+      ],
+    );
+    const leftViaKey = scoreSessionDir(leftViaKeyDir, { evalId: DEADMINES_EVAL_ID });
+    expect(leftViaKey.score.passed).toBe(false);
+    expect(leftViaKey.score.metrics.killedBossEntries).toEqual([]);
+
+    // P2 regression 2: group joined/changed/left milestones update active roster accurately, and member:false overrides roster
+    const groupMilestonesDir = makeTmp();
+    writeSession(
+      groupMilestonesDir,
+      t0,
+      t0 + 20 * 60_000,
+      [{ ts: t0, kind: "key", map: 36, x: -16, y: -383, z: 62, o: 0, data: { level: 20, xp: 0, money: 30000 } }],
+      [
+        { ts: t0 + 1_000, kind: "group", event: "joined", members: ["0x5"] },
+        { ts: t0 + 2_000, kind: "kill", killerGuid: "0x5", victimGuid: "0xF130000284000001", entry: 644, self: false },
+        // Explicit member: false must NOT be credited even though 0x5 is currently in the group!
+        { ts: t0 + 3_000, kind: "kill", killerGuid: "0x5", victimGuid: "0xF130000286000001", entry: 646, self: false, member: false },
+        { ts: t0 + 4_000, kind: "group", event: "changed", members: ["0x6"] },
+        // 0x5 is no longer in the group -> rejected; 0x6 is in the group -> credited!
+        { ts: t0 + 5_000, kind: "kill", killerGuid: "0x5", victimGuid: "0xF130000287000001", entry: 647, self: false },
+        { ts: t0 + 6_000, kind: "kill", killerGuid: "0x6", victimGuid: "0xF13000027F000001", entry: 639, self: false },
+        { ts: t0 + 7_000, kind: "group", event: "left", members: [] },
+        // 0x6 left -> rejected, while scrubbed foreign-teammate kill with explicit member:true still credits!
+        { ts: t0 + 8_000, kind: "kill", killerGuid: "0x6", victimGuid: "0xF130000283000001", entry: 643, self: false },
+        { ts: t0 + 9_000, kind: "kill", killerGuid: "", victimGuid: "0xF130000282000001", entry: 642, self: false, member: true },
+      ],
+    );
+    const groupMilestones = scoreSessionDir(groupMilestonesDir, { evalId: DEADMINES_EVAL_ID });
+    expect(groupMilestones.score.passed).toBe(true);
+    expect(groupMilestones.score.metrics.killedBossEntries).toEqual([639, 642, 644]);
   });
 });

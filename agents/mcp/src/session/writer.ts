@@ -28,7 +28,7 @@ import {
   type TraceState,
   type TraceTarget,
 } from "./format.ts";
-import { ForeignPlayerGate, parseGuid } from "./gate.ts";
+import { ForeignPlayerGate, isPlayerGuid, parseGuid } from "./gate.ts";
 import { SegmentWriter } from "./segments.ts";
 
 /** Credited creature kill observed from combat log (`PARTY_KILL`) or shared party evidence. */
@@ -76,6 +76,8 @@ export interface SessionWriterOptions {
   id?: string;
   /** Secrets redacted from every JSONL line. */
   secrets?: readonly string[];
+  /** Explicit sibling/deployment player GUIDs permitted alongside self (never foreign players). */
+  ownGuids?: readonly string[];
   stack?: { version: string; commit?: string };
   world?: string;
   owner?: string;
@@ -247,6 +249,7 @@ export class SessionWriter {
       this.#boundGuid = parseGuid(this.#session.character.guid);
       this.#gate.setSelf(this.#session.character.guid, this.#session.character.name);
     }
+    for (const g of options.ownGuids ?? []) this.#gate.noteOwn(g);
 
     this.#trace = new SegmentWriter({
       dir: this.dir,
@@ -268,7 +271,11 @@ export class SessionWriter {
       dir: this.dir,
       stream: "events",
       secrets,
-      makeKey: (ts) => ({ ts, kind: "key", state: { ...this.#eventsState } }),
+      makeKey: (ts) => ({
+        ts,
+        kind: "key",
+        state: { ...this.#eventsState, group: this.#sanitizeGroup(this.#eventsState.group) },
+      }),
     });
     this.#calls = new SegmentWriter({
       dir: this.dir,
@@ -397,7 +404,7 @@ export class SessionWriter {
     }
 
     // 4. Derive milestone rows for `events`.
-    if (sample.group !== undefined) this.#eventsState.group = sample.group;
+    if (sample.group !== undefined) this.#eventsState.group = this.#sanitizeGroup(sample.group);
     this.#emitEvents(ts, prevState, nextState, sample.qdone, sample.kills);
 
     this.#observedTs = ts;
@@ -444,18 +451,56 @@ export class SessionWriter {
   recordKills(kills: RecordedKill[]): void {
     if (this.#closed || kills.length === 0) return;
     const now = Math.trunc(this.#now());
-    for (const k of kills) {
-      this.#events.write({
-        ts: typeof k.ts === "number" && Number.isFinite(k.ts) ? Math.trunc(k.ts) : now,
-        kind: "kill",
-        killerGuid: k.killerGuid,
-        victimGuid: k.victimGuid,
-        ...(typeof k.entry === "number" && k.entry > 0 ? { entry: k.entry } : {}),
-        self: k.self,
-        member: k.member,
-        ...(k.shared ? { shared: true } : {}),
-      });
+    for (const k of kills) this.#writeKill(k, now);
+  }
+
+  /** Filter group snapshots through ForeignPlayerGate: keep only self/owned player GUIDs,
+   *  count foreign players without persisting their identities, and exclude non-player GUIDs (pets). */
+  #sanitizeGroup(group: EventsState["group"]): EventsState["group"] {
+    if (!group) return null;
+    const kept: string[] = [];
+    const seen = new Set<bigint>();
+    let foreign = typeof group.foreign === "number" && group.foreign > 0 ? Math.trunc(group.foreign) : 0;
+    for (const raw of group.members ?? []) {
+      if (typeof raw !== "string" || !isPlayerGuid(raw)) continue;
+      const parsed = parseGuid(raw);
+      if (parsed === null || seen.has(parsed)) continue;
+      seen.add(parsed);
+      if (this.#gate.isForeignGuid(raw)) {
+        foreign++;
+      } else {
+        kept.push(raw);
+      }
     }
+    const leaderGuid =
+      typeof group.leaderGuid === "string" && isPlayerGuid(group.leaderGuid) && !this.#gate.isForeignGuid(group.leaderGuid)
+        ? group.leaderGuid
+        : undefined;
+    const count = kept.length + foreign;
+    if (count === 0) return null;
+    return {
+      ...(group.groupGuid ? { groupGuid: group.groupGuid } : {}),
+      ...(leaderGuid ? { leaderGuid } : {}),
+      members: kept,
+      foreign,
+      count,
+    };
+  }
+
+  /** Write one kill event after scrubbing any foreign player GUID through ForeignPlayerGate. */
+  #writeKill(k: RecordedKill, fallbackTs: number): void {
+    const killerGuid = k.killerGuid && !this.#gate.isForeignGuid(k.killerGuid) ? k.killerGuid : "";
+    const victimGuid = k.victimGuid && !this.#gate.isForeignGuid(k.victimGuid) ? k.victimGuid : "";
+    this.#events.write({
+      ts: typeof k.ts === "number" && Number.isFinite(k.ts) ? Math.trunc(k.ts) : fallbackTs,
+      kind: "kill",
+      killerGuid,
+      victimGuid,
+      ...(typeof k.entry === "number" && k.entry > 0 ? { entry: k.entry } : {}),
+      self: k.self,
+      member: k.member,
+      ...(k.shared ? { shared: true } : {}),
+    });
   }
 
   /** Finalize the session: compress all segments, stamp `ended`, write `manifest.json`. */
@@ -552,18 +597,7 @@ export class SessionWriter {
       }
     }
     if (kills) {
-      for (const k of kills) {
-        this.#events.write({
-          ts: typeof k.ts === "number" && Number.isFinite(k.ts) ? Math.trunc(k.ts) : ts,
-          kind: "kill",
-          killerGuid: k.killerGuid,
-          victimGuid: k.victimGuid,
-          ...(typeof k.entry === "number" && k.entry > 0 ? { entry: k.entry } : {}),
-          self: k.self,
-          member: k.member,
-          ...(k.shared ? { shared: true } : {}),
-        });
-      }
+      for (const k of kills) this.#writeKill(k, ts);
     }
   }
 
