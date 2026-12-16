@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -13,7 +13,7 @@ import {
 } from "../../console/server/evals.ts";
 import { buildEvalMcpEnv, formatNudge } from "../src/evals/drivers/shared.ts";
 import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
-import { runPartyEval, selectPartyMembers, type SpawnedClient } from "../src/evals/party.ts";
+import { prepareMemberClientHome, runPartyEval, selectPartyMembers, type SpawnedClient } from "../src/evals/party.ts";
 import { runEval } from "../src/evals/runner.ts";
 import type { DriverContext, EvalDriver } from "../src/evals/types.ts";
 
@@ -573,5 +573,17 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     } finally {
       readyServer.stop(true);
     }
+  });
+
+  test("prepareMemberClientHome writes Plus profile config for headless and headed clients when plus=true", () => {
+    const plusDir = join(makeTmp(), "tank");
+    const plusRes = prepareMemberClientHome(plusDir, { plus: true });
+    expect(readFileSync(plusRes.tokenFile, "utf8")).toBe(plusRes.token);
+    expect(readFileSync(join(plusDir, "config.toml"), "utf8")).toBe('[experience]\nprofile = "plus"\n');
+
+    const classicDir = join(makeTmp(), "healer");
+    const classicRes = prepareMemberClientHome(classicDir, { plus: false });
+    expect(readFileSync(classicRes.tokenFile, "utf8")).toBe(classicRes.token);
+    expect(existsSync(join(classicDir, "config.toml"))).toBe(false);
   });
 });

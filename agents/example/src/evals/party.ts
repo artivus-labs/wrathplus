@@ -37,7 +37,7 @@ export interface RunPartyEvalOptions {
   basePort?: number;
   /** Member names (e.g. `["tank", "healer"]`) to run windowed instead of `WOW_HEADLESS=1`. */
   headedMembers?: readonly string[];
-  /** Enable `[experience] profile = "plus"` in headed clients' `config.toml`. */
+  /** Enable `[experience] profile = "plus"` in launched clients' `config.toml` (headless and headed). */
   plus?: boolean;
   /** Optional subset of members to launch (defaults to all 5 Deadmines members). */
   memberFilter?: readonly string[];
@@ -262,6 +262,22 @@ async function waitForClientInWorld(
   throw new Error(`timed out waiting for ${client.spec.character} (${client.url}) to enter world`);
 }
 
+/** Prepare a member client's isolated `WRATHPLUS_HOME` directory (token file + optional Plus profile). */
+export function prepareMemberClientHome(
+  homeDir: string,
+  options: { plus?: boolean },
+): { token: string; tokenFile: string } {
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  const token = randomBytes(24).toString("hex");
+  const tokenFile = join(homeDir, "token");
+  writeFileSync(tokenFile, token, { mode: 0o600 });
+
+  if (options.plus) {
+    writeFileSync(join(homeDir, "config.toml"), '[experience]\nprofile = "plus"\n', { mode: 0o600 });
+  }
+  return { token, tokenFile };
+}
+
 function spawnMemberClient(
   spec: PartyMemberSpec,
   port: number,
@@ -271,14 +287,7 @@ function spawnMemberClient(
   contract: string | null,
 ): SpawnedClient {
   const homeDir = join(partyClientsRoot, spec.member);
-  mkdirSync(homeDir, { recursive: true, mode: 0o700 });
-  const token = randomBytes(24).toString("hex");
-  const tokenFile = join(homeDir, "token");
-  writeFileSync(tokenFile, token, { mode: 0o600 });
-
-  if (headed && options.plus) {
-    writeFileSync(join(homeDir, "config.toml"), '[experience]\nprofile = "plus"\n', { mode: 0o600 });
-  }
+  const { token, tokenFile } = prepareMemberClientHome(homeDir, { plus: options.plus });
 
   const password = options.passwordFor ? options.passwordFor(spec.account) : spec.account;
   const pwEnvKey = `WP_PARTY_PW_${spec.member.toUpperCase()}`;
