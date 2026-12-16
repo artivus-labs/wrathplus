@@ -31,7 +31,8 @@
 --                        when a fight is lost and the run can be survived; after `flee_for`
 --                        seconds with a mob still at our heels it turns and fights it out.
 --                        The run is over out of combat, or with nothing on us for `flee_clear`
---                        seconds (a pet holding the mob keeps us in combat); Combat.stop ends it.
+--                        seconds (a pet holding the mob keeps us in combat); Combat.stop_flee()
+--                        calls a run off (Combat.stop() ends only an active fight).
 --                        Running with Combat.defend = false and a walk of your own leaves you
 --                        hit in the back all the way: use this instead.
 --   Combat.loot          (default true) loot a kill as a player would, money and every item,
@@ -251,6 +252,11 @@ end
 
 function C.stop()
   if C.active then done("stopped") end
+end
+
+-- Explicitly end an active flee (separate from `Combat.stop()` so action teardown on
+-- `ACTION_FAILED` never cancels a survival run).
+function C.stop_flee()
   if C.fleeing then
     C.fleeing, C.state = nil, nil
     if AgentStop then AgentStop() end

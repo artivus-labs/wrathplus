@@ -390,8 +390,10 @@ fn a_lost_fight_is_left_with_a_snare_and_defence_does_not_drag_it_back() {
     script.tick(0.25);
     assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");
     assert_eq!(text(&script, "return heard('FLED')"), "FLED 6");
-    // Combat.stop ends a run too.
+    // Combat.stop leaves a flee alone; Combat.stop_flee ends the run.
     script.run("Combat.flee('again') Combat.stop()").unwrap();
+    assert_ne!(text(&script, "return tostring(Combat.fleeing)"), "nil");
+    script.run("Combat.stop_flee()").unwrap();
     assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");
 }
 

@@ -242,3 +242,37 @@ fn while_it_runs_from_a_fight_the_goal_runner_starts_nothing() {
         ""
     );
 }
+
+#[test]
+fn a_grind_fight_that_flees_is_not_cancelled_by_action_teardown() {
+    let mut script = goals();
+    script.run("units = { wolf } Goals.on = true").unwrap();
+    ticks(&mut script, 0.5);
+    assert_eq!(text(&script, "return doing()"), "goal:grind");
+    assert_eq!(text(&script, "return Combat.active"), "0xW");
+
+    // The fight is lost and transitions into a flee: `grind.done` observes the failed outcome
+    // and Goals runs `grind.stop()` (`Combat.stop()`) on `INTENT_DONE`. The flee must survive.
+    script
+        .run("wolf.in_combat, wolf.target, combat = true, '0xME', true Combat.flee('losing')")
+        .unwrap();
+    ticks(&mut script, 0.5);
+    assert_eq!(text(&script, "return doing()"), "idle");
+    assert_eq!(text(&script, "return tostring(Combat.active)"), "nil");
+    assert_eq!(text(&script, "return Combat.state"), "fleeing");
+    assert_ne!(
+        text(&script, "return tostring(Combat.fleeing)"),
+        "nil",
+        "grind.stop() calling Combat.stop() must not cancel an active flee"
+    );
+
+    // Once combat drops while the mob still chases, Goals.state reports the ongoing flee.
+    script.run("combat = false").unwrap();
+    ticks(&mut script, 0.5);
+    assert_eq!(text(&script, "return Goals.state"), "fleeing");
+
+    // An explicit Combat.stop_flee() still calls the run off when a planner wants to.
+    script.run("Combat.stop_flee()").unwrap();
+    assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");
+    assert_eq!(text(&script, "return tostring(Combat.state)"), "nil");
+}
