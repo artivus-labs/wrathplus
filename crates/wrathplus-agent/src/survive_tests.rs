@@ -309,13 +309,14 @@ fn losing_and_low_it_drinks_the_potion_it_carries() {
     script
         .run(
             "coyote = mob('0xC', 'Coyote', 11, 2, 0, { in_combat = true, target = '0xME' }) \
-             units = { coyote } combat = true bag = { 'Minor Healing Potion' } \
+             units = { coyote } combat = true bag = { 'Minor Healing Potion', 'Minor Healing Potion' } \
              usable.Hamstring = false \
              Combat.engage('0xC')",
         )
         .unwrap();
     // 20 a second in, 5 out: we last 12 s, it lasts 40. Too much to outrun without a snare
-    // (14 s at our heels), so it fights on, and at 40% drinks.
+    // (14 s at our heels), so it fights on, and at 40% drinks one, not a second while the first's
+    // cooldown is still on its way.
     fight(&mut script, 7, 20.0, 5.0, "coyote");
     assert_eq!(text(&script, "return did('use')"), "");
     assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");

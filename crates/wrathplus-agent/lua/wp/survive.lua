@@ -282,12 +282,18 @@ function S.count(spell)
   return n
 end
 
+-- When a heal item was last used: its cooldown starts only once the server's answer lands, so
+-- until then the bags still read it ready and another use would only be refused.
+local healed_at = -math.huge
+
 -- Drink a healthstone, else a healing potion. Returns what was used.
 function S.heal_item()
+  if now() - healed_at < 2 then return nil end
   local bag, slot, item = S.item(nil, "Healthstone")
   if not bag then bag, slot, item = S.item("Healing Potion") end
   if not bag then return nil end
   UseContainerItem(bag, slot)
+  healed_at = now()
   note("used " .. tostring(item))
   return item
 end
