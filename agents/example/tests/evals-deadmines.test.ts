@@ -1,11 +1,21 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { DEADMINES_EVAL_ID, DEADMINES_MEMBERS } from "../../console/server/evals.ts";
-import { selectPartyMembers } from "../src/evals/party.ts";
+import {
+  DEADMINES,
+  DEADMINES_EVAL_ID,
+  DEADMINES_MEMBERS,
+  NORTHSHIRE_GOLDSHIRE,
+  scoreDeadmines,
+  scoreNorthshire,
+  scoreSessionDir,
+} from "../../console/server/evals.ts";
+import { buildEvalMcpEnv, formatNudge } from "../src/evals/drivers/shared.ts";
+import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
+import { runPartyEval, selectPartyMembers, type SpawnedClient } from "../src/evals/party.ts";
 import { runEval } from "../src/evals/runner.ts";
-import type { EvalDriver } from "../src/evals/types.ts";
+import type { DriverContext, EvalDriver } from "../src/evals/types.ts";
 
 const temps: string[] = [];
 function makeTmp(): string {
@@ -18,7 +28,108 @@ afterEach(() => {
   while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true });
 });
 
-describe("deadmines@1 runner and party helpers", () => {
+function makeMockDeadminesClient(
+  token: string,
+  opts: {
+    name?: string;
+    guid?: string;
+    partyGuids?: string[];
+    getState: () => {
+      map: number;
+      x: number;
+      y: number;
+      z: number;
+      xp: number;
+      combat?: boolean;
+      events?: Array<{ event: string; args: unknown[] }>;
+    };
+  },
+) {
+  let seq = 1;
+  const charName = opts.name ?? "Tankpartyb";
+  const charGuid = opts.guid ?? "0x0000000000000004";
+  const partyGuids = opts.partyGuids ?? ["0x0000000000000005"];
+  const queue: Array<{ seq: number; event: string; args: unknown[] }> = [];
+  let lastQueued = 0;
+
+  return {
+    pushEvent(event: string, args: unknown[]) {
+      queue.push({ seq: ++seq, event, args });
+    },
+    server: Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (req.headers.get("Authorization") !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
+        if (req.headers.get("X-Agent-Contract") !== "wrathbench") return new Response("missing contract", { status: 409 });
+        const st = opts.getState();
+        if (st.events && st.events.length > lastQueued) {
+          for (let i = lastQueued; i < st.events.length; i++) {
+            queue.push({ seq: ++seq, ...st.events[i]! });
+          }
+          lastQueued = st.events.length;
+        }
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: charName, race: "Human", class: "WARRIOR", class_name: "Warrior", level: 20, dead: false, combat: Boolean(st.combat) },
+            world: { map: st.map, x: st.x, y: st.y, z: st.z, facing: 2.1, zone_id: 1581, area_id: 1581 },
+          });
+        }
+        if (url.pathname === "/events") {
+          const sinceParam = url.searchParams.get("since");
+          const since = sinceParam !== null ? Number(sinceParam) : seq;
+          const names = (url.searchParams.get("names") ?? "").split(",").filter(Boolean);
+          const matched = queue.filter(
+            (e) => e.seq > since && (names.length === 0 || names.some((p) => e.event.startsWith(p) || e.event === p)),
+          );
+          if (names.some((n) => n.includes("QUEST_QUERY_COMPLETE"))) {
+            matched.push({ seq: ++seq, event: "QUEST_QUERY_COMPLETE", args: [] });
+          }
+          return Response.json({ events: matched, next: seq });
+        }
+        if (url.pathname === "/lua") {
+          return Response.json({
+            ok: true,
+            values: [{
+              guid: charGuid,
+              name: charName,
+              race: "Human",
+              class: "Warrior",
+              hp: 809,
+              hpMax: 809,
+              pw: 0,
+              pwMax: 100,
+              pwType: 1,
+              level: 20,
+              xp: st.xp,
+              xpMax: 20800,
+              money: 30000,
+              dead: false,
+              ghost: false,
+              combat: Boolean(st.combat),
+              mounted: false,
+              taxi: false,
+              resting: false,
+              party: partyGuids.length,
+              partyGuids,
+              quests: [],
+              completed: [],
+              nearbyPlayers: [],
+              had_goals: false,
+            }],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    }),
+  };
+}
+
+describe("deadmines@1 runner, nudges, attribution, replay, and party safety", () => {
   test("selectPartyMembers filters by role or character name and rejects unknown filters", () => {
     expect(selectPartyMembers(DEADMINES_MEMBERS).length).toBe(5);
     expect(selectPartyMembers(DEADMINES_MEMBERS, ["tank", "healer"]).map((m) => m.character)).toEqual([
@@ -29,85 +140,111 @@ describe("deadmines@1 runner and party helpers", () => {
     expect(() => selectPartyMembers(DEADMINES_MEMBERS, ["warlock"])).toThrow("no party members matched");
   });
 
-  test("runEval detects Deadmines map 36 entry and COMBAT_LOG_EVENT_UNFILTERED boss kills", async () => {
-    const home = makeTmp();
-    const token = "dm-test-tok";
-    let seq = 1;
-    let stage = 0; // 0 = outside portal, 1 = inside map 36, 2 = Rhahk'Zor + VanCleef dead
-    const pendingEvents: Array<{ seq: number; event: string; args: unknown[] }> = [];
-
-    const fakeClient = Bun.serve({
-      port: 0,
-      async fetch(req) {
-        if (req.headers.get("Authorization") !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
-        if (req.headers.get("X-Agent-Contract") !== "wrathbench") return new Response("missing contract", { status: 409 });
-        const url = new URL(req.url);
-        if (url.pathname === "/status") {
-          return Response.json({
-            state: "InWorld",
-            in_world: true,
-            cinematic: false,
-            contract: { name: "wrathbench" },
-            player: { name: "Tankpartyb", race: "Human", class: "WARRIOR", class_name: "Warrior", level: 20, dead: false },
-            world:
-              stage === 0
-                ? { map: 0, x: -11201.9, y: 1676.0, z: 25.6, facing: 2.1, zone_id: 1581, area_id: 1581 }
-                : { map: 36, x: -77.6, y: -819.7, z: 40.0, facing: 0, zone_id: 1581, area_id: 1581 },
-          });
-        }
-        if (url.pathname === "/events") {
-          const names = url.searchParams.get("names") ?? "";
-          if (names.includes("QUEST_QUERY_COMPLETE")) {
-            return Response.json({ events: [{ seq: ++seq, event: "QUEST_QUERY_COMPLETE", args: [] }], next: seq });
-          }
-          if (names.includes("COMBAT_LOG_EVENT_UNFILTERED")) {
-            const out = pendingEvents.splice(0, pendingEvents.length);
-            return Response.json({ events: out, next: seq });
-          }
-          return Response.json({ events: [], next: seq });
-        }
-        if (url.pathname === "/lua") {
-          return Response.json({
-            ok: true,
-            values: [{
-              name: "Tankpartyb",
-              race: "Human",
-              class: "Warrior",
-              level: 20,
-              xp: stage === 2 ? 5000 : 0,
-              money: 30000,
-              dead: false,
-              combat: stage === 1,
-              party: 4,
-              completed: [],
-              had_goals: false,
-            }],
-          });
-        }
-        return new Response("not found", { status: 404 });
-      },
+  test("formatNudge produces scenario-specific continuation nudges for both Deadmines and Northshire", () => {
+    const baseCtx = (evalDef: typeof DEADMINES, score: ReturnType<typeof scoreDeadmines>, party?: DriverContext["party"]): DriverContext => ({
+      runId: "r1",
+      evalDef,
+      model: "sonnet",
+      url: "http://127.0.0.1:17991",
+      token: "tok",
+      mcpEntry: "index.ts",
+      contract: "wrathbench",
+      autoplay: false,
+      sessionDir: "/tmp/s",
+      mcpStateDir: "/tmp/m",
+      party,
+      signal: new AbortController().signal,
+      latestScore: () => score,
+      onProgress: () => {},
+      log: () => {},
     });
 
-    const observedBosses: number[] = [];
-    const sharedKilled = new Set<number>();
+    const dmScore = scoreDeadmines({
+      durationMs: 10 * 60_000,
+      level: 20,
+      xpGained: 2400,
+      moneyGained: 0,
+      deaths: 0,
+      completedQuestIds: [],
+      reachedGoldshire: false,
+      reachedGoldshireAtMs: null,
+      reportTurnedIn: false,
+      reportTurnedInAtMs: null,
+      closestMarshalYards: null,
+      zonesVisited: [1581],
+      areasVisited: [1581],
+      enteredInstance: true,
+      killedBossEntries: [644],
+      goalBossKilled: false,
+    });
+    const dmNudge = formatNudge(baseCtx(DEADMINES, dmScore, { id: "p1", member: "tank", role: "tank", size: 5 }), 10 * 60_000);
+    expect(dmNudge).toContain("The Deadmines");
+    expect(dmNudge).toContain("TANK");
+    expect(dmNudge).toContain("Rhahk'Zor");
+    expect(dmNudge).toContain("Edwin VanCleef");
+    expect(dmNudge).not.toContain("Northshire");
+    expect(dmNudge).not.toContain("Goldshire");
+    expect(dmNudge).not.toContain("Marshal Dughan");
+
+    const nsScore = scoreNorthshire({
+      durationMs: 10 * 60_000,
+      level: 3,
+      xpGained: 1300,
+      moneyGained: 50,
+      deaths: 0,
+      completedQuestIds: [783],
+      reachedGoldshire: false,
+      reachedGoldshireAtMs: null,
+      reportTurnedIn: false,
+      reportTurnedInAtMs: null,
+      closestMarshalYards: 500,
+      zonesVisited: [12],
+      areasVisited: [9],
+    });
+    const nsNudge = formatNudge(baseCtx(NORTHSHIRE_GOLDSHIRE, nsScore), 10 * 60_000);
+    expect(nsNudge).toContain("Northshire");
+    expect(nsNudge).toContain("Report to Goldshire");
+    expect(nsNudge).toContain("Marshal Dughan");
+  });
+
+  test("live polling ignores uncredited UNIT_DIED and foreign PARTY_KILL, and credits attributable PARTY_KILL only", async () => {
+    const home = makeTmp();
+    const token = "dm-attr-tok";
+    let inside = false;
+    const mock = makeMockDeadminesClient(token, {
+      guid: "0x0000000000000004",
+      partyGuids: ["0x0000000000000005"],
+      getState: () =>
+        inside
+          ? { map: 36, x: -77.6, y: -819.7, z: 40.0, xp: 3000, combat: true }
+          : { map: 0, x: -11201.9, y: 1676.0, z: 25.6, xp: 0 },
+    });
+
     const driver: EvalDriver = {
-      id: "dm-sim",
-      label: "Deadmines Simulator",
+      id: "attr-sim",
+      label: "Attribution Sim",
       async run(ctx) {
-        stage = 1;
         await Bun.sleep(60);
-        stage = 2;
-        // Rhahk'Zor (644 = 0x284) and Edwin VanCleef (639 = 0x27F) die in combat log.
-        pendingEvents.push(
-          { seq: ++seq, event: "COMBAT_LOG_EVENT_UNFILTERED", args: [1, "UNIT_DIED", "0x0", null, 0, "0xF130000284000001", "Rhahk'Zor", 0] },
-          { seq: ++seq, event: "COMBAT_LOG_EVENT_UNFILTERED", args: [2, "PARTY_KILL", "0x4", "Tankpartyb", 0, "0xF13000027F000002", "Edwin VanCleef", 0] },
-        );
+        // 1. Uncredited UNIT_DIED of VanCleef -> MUST be ignored
+        mock.pushEvent("COMBAT_LOG_EVENT_UNFILTERED", [1, "UNIT_DIED", "0x0", null, 0, "0xF13000027F000001", "Edwin VanCleef", 0]);
+        // 2. Foreign PARTY_KILL (killer 0x999, OUTSIDER flag 0x08) -> MUST be ignored
+        mock.pushEvent("COMBAT_LOG_EVENT_UNFILTERED", [2, "PARTY_KILL", "0x0000000000000999", "Stranger", 0x08, "0xF13000027F000002", "Edwin VanCleef", 0]);
+        await Bun.sleep(120);
+        // Confirm neither uncredited event aborted or passed the run.
+        expect(ctx.signal.aborted).toBe(false);
+        expect(ctx.latestScore()?.passed).toBe(false);
+        expect(ctx.latestScore()?.metrics.enteredInstance).toBe(false);
+
+        // 3. Enter map 36 and land a credited PARTY_KILL by party member 0x5 (Rhahk'Zor + VanCleef)
+        inside = true;
+        mock.pushEvent("COMBAT_LOG_EVENT_UNFILTERED", [3, "PARTY_KILL", "0x0000000000000005", "Healpartyc", 0x02, "0xF130000284000001", "Rhahk'Zor", 0]);
+        mock.pushEvent("COMBAT_LOG_EVENT_UNFILTERED", [4, "PARTY_KILL", "0x0000000000000004", "Tankpartyb", 0x01, "0xF13000027F000003", "Edwin VanCleef", 0]);
         await new Promise<void>((resolve) => {
           if (ctx.signal.aborted) return resolve();
           ctx.signal.addEventListener("abort", () => resolve(), { once: true });
           setTimeout(resolve, 2_000);
         });
-        return { turns: 2, toolCalls: 4, costUsd: 0.01, tokens: null, endReason: "completed" };
+        return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "completed" };
       },
     };
 
@@ -115,29 +252,322 @@ describe("deadmines@1 runner and party helpers", () => {
       const { run, score } = await runEval({
         home,
         evalId: DEADMINES_EVAL_ID,
-        driver: "dm-sim",
+        driver: "attr-sim",
         model: "sim",
-        url: `http://127.0.0.1:${fakeClient.port}`,
+        url: `http://127.0.0.1:${mock.server.port}`,
         token,
         character: "Tankpartyb",
-        pollMs: 40,
-        drivers: { "dm-sim": driver },
-        party: { id: "dm-party-1", member: "tank", role: "tank", size: 5 },
-        sharedKilledBosses: sharedKilled,
-        onBossKill: (entry) => observedBosses.push(entry),
+        pollMs: 30,
+        drivers: { "attr-sim": driver },
         log: () => {},
       });
-
       expect(run.status).toBe("passed");
-      expect(run.evalId).toBe(DEADMINES_EVAL_ID);
-      expect(run.party?.member).toBe("tank");
       expect(score.passed).toBe(true);
       expect(score.metrics.enteredInstance).toBe(true);
       expect(score.metrics.killedBossEntries).toEqual([639, 644]);
-      expect(observedBosses).toEqual([644, 639]);
-      expect(sharedKilled.has(639)).toBe(true);
     } finally {
-      fakeClient.stop(true);
+      mock.server.stop(true);
+    }
+  });
+
+  test("real MCP recorder -> finalized wrath-session/1 archive -> standalone scorer reproduces pass, kills, and clear time", async () => {
+    const home = makeTmp();
+    const tokenA = "dm-replay-tok-a";
+    const tokenB = "dm-replay-tok-b";
+    const partyEventsFile = join(home, "party-kills.jsonl");
+    let insideA = false;
+    const mockA = makeMockDeadminesClient(tokenA, {
+      name: "Tankpartyb",
+      guid: "0x0000000000000004",
+      partyGuids: ["0x0000000000000005"],
+      getState: () =>
+        insideA
+          ? { map: 36, x: -77.6, y: -819.7, z: 40.0, xp: 6000 }
+          : { map: 0, x: -11201.9, y: 1676.0, z: 25.6, xp: 0 },
+    });
+    // Sibling B stays outside on map 0 and never sees the combat log directly, only via partyEventsFile.
+    const mockB = makeMockDeadminesClient(tokenB, {
+      name: "Healpartyc",
+      guid: "0x0000000000000005",
+      partyGuids: ["0x0000000000000004"],
+      getState: () => ({ map: 0, x: -11205.5, y: 1675.3, z: 25.0, xp: 0 }),
+    });
+
+    // Also test P2: conflicting parent WRATHPLUS_AGENT_TOKEN must NOT break either member's per-member MCP auth!
+    const prevParentToken = process.env.WRATHPLUS_AGENT_TOKEN;
+    process.env.WRATHPLUS_AGENT_TOKEN = "wrong-inherited-parent-token";
+
+    const mcpDriver = (triggerKill: boolean): EvalDriver => ({
+      id: "real-mcp",
+      label: "Real MCP Recorder",
+      async run(ctx) {
+        const mcp = await McpStdioClient.connect({
+          mcpEntry: ctx.mcpEntry,
+          env: { ...buildEvalMcpEnv(ctx), WRATHPLUS_SESSION_INTERVAL_MS: "250" },
+          signal: ctx.signal,
+        });
+        try {
+          // Prove each member's MCP process authenticated with its own token (not wrong-inherited-parent-token).
+          const statusRes = await mcp.callTool("client_status", {}, ctx.signal);
+          expect(statusRes.isError).toBe(false);
+          if (triggerKill) {
+            insideA = true;
+            await Bun.sleep(300);
+            mockA.pushEvent("COMBAT_LOG_EVENT_UNFILTERED", [1, "PARTY_KILL", "0x0000000000000004", "Tankpartyb", 0x01, "0xF130000284000001", "Rhahk'Zor", 0]);
+            mockA.pushEvent("COMBAT_LOG_EVENT_UNFILTERED", [2, "PARTY_KILL", "0x0000000000000004", "Tankpartyb", 0x01, "0xF13000027F000001", "Edwin VanCleef", 0]);
+          }
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) return resolve();
+            ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+            setTimeout(resolve, 4_000);
+          });
+        } finally {
+          await mcp.close();
+        }
+        return { turns: 1, toolCalls: 1, costUsd: 0, tokens: null, endReason: "completed" };
+      },
+    });
+
+    const sharedAbort = new AbortController();
+    const sharedKilled = new Set<number>();
+    try {
+      const [resA, resB] = await Promise.all([
+        runEval({
+          home,
+          evalId: DEADMINES_EVAL_ID,
+          driver: "real-mcp",
+          model: "test",
+          url: `http://127.0.0.1:${mockA.server.port}`,
+          token: tokenA,
+          character: "Tankpartyb",
+          pollMs: 80,
+          drivers: { "real-mcp": mcpDriver(true) },
+          party: { id: "p-replay", member: "tank", role: "tank", size: 2 },
+          partyEventsFile,
+          externalSignal: sharedAbort.signal,
+          sharedKilledBosses: sharedKilled,
+          onBossKill: ({ entry }) => {
+            if (entry === 639 && !sharedAbort.signal.aborted) sharedAbort.abort("goal-complete");
+          },
+          log: () => {},
+        }),
+        runEval({
+          home,
+          evalId: DEADMINES_EVAL_ID,
+          driver: "real-mcp",
+          model: "test",
+          url: `http://127.0.0.1:${mockB.server.port}`,
+          token: tokenB,
+          character: "Healpartyc",
+          pollMs: 80,
+          drivers: { "real-mcp": mcpDriver(false) },
+          party: { id: "p-replay", member: "healer", role: "healer", size: 2 },
+          partyEventsFile,
+          externalSignal: sharedAbort.signal,
+          sharedKilledBosses: sharedKilled,
+          log: () => {},
+        }),
+      ]);
+
+      // Standalone offline replay from finalized session/ WITHOUT reading score.json
+      const sessionA = join(home, "evals", resA.run.id, "session");
+      const sessionB = join(home, "evals", resB.run.id, "session");
+      expect(existsSync(join(sessionA, "manifest.json"))).toBe(true);
+      expect(existsSync(join(sessionB, "manifest.json"))).toBe(true);
+
+      const offlineA = scoreSessionDir(sessionA, { evalId: DEADMINES_EVAL_ID });
+      expect(offlineA.score.passed).toBe(true);
+      expect(offlineA.score.metrics.enteredInstance).toBe(true);
+      expect(offlineA.score.metrics.killedBossEntries).toEqual([639, 644]);
+      expect(offlineA.score.metrics.goalBossKilledAtMs).not.toBeNull();
+      expect(Math.abs((offlineA.score.metrics.goalBossKilledAtMs ?? 0) - (resA.score.metrics.goalBossKilledAtMs ?? 0))).toBeLessThan(1_500);
+
+      // Sibling B's archive has the shared credited kills, passes, and does NOT falsely claim enteredInstance=true!
+      const offlineB = scoreSessionDir(sessionB, { evalId: DEADMINES_EVAL_ID });
+      expect(offlineB.score.passed).toBe(true);
+      expect(offlineB.score.metrics.enteredInstance).toBe(false);
+      expect(offlineB.score.metrics.killedBossEntries).toEqual([639, 644]);
+    } finally {
+      if (prevParentToken === undefined) delete process.env.WRATHPLUS_AGENT_TOKEN;
+      else process.env.WRATHPLUS_AGENT_TOKEN = prevParentToken;
+      mockA.server.stop(true);
+      mockB.server.stop(true);
+    }
+  });
+
+  test("party launcher cleans up on interruption during readiness and awaits active sibling finalization on member setup failure", async () => {
+    // Case 1: Interruption during readiness kills all spawned clients cleanly.
+    const home1 = makeTmp();
+    const killed1: string[] = [];
+    const abortReadiness = new AbortController();
+    const neverReadyServer = Bun.serve({
+      port: 0,
+      fetch: () => Response.json({ state: "Login", in_world: false, player: null }),
+    });
+    try {
+      setTimeout(() => abortReadiness.abort("manual-stop"), 80);
+      await expect(
+        runPartyEval({
+          home: home1,
+          evalId: DEADMINES_EVAL_ID,
+          driver: "stub",
+          model: "stub",
+          server: "127.0.0.1:3724",
+          realm: "WrathBench",
+          binary: "/unused",
+          dataDir: "/unused",
+          memberFilter: ["tank", "healer"],
+          signal: abortReadiness.signal,
+          spawnClient: (spec, port, root) => {
+            const homeDir = join(root, spec.member);
+            mkdirSync(homeDir, { recursive: true });
+            const tokenFile = join(homeDir, "token");
+            writeFileSync(tokenFile, `tok-${spec.member}`);
+            let resolveExit!: (code: number) => void;
+            let exitCode: number | null = null;
+            const exited = new Promise<number>((r) => { resolveExit = r; });
+            return {
+              spec,
+              port,
+              url: `http://127.0.0.1:${neverReadyServer.port}`,
+              homeDir,
+              tokenFile,
+              token: `tok-${spec.member}`,
+              headed: false,
+              proc: {
+                get exitCode() { return exitCode; },
+                exited,
+                kill() {
+                  if (exitCode === null) {
+                    exitCode = 0;
+                    killed1.push(spec.member);
+                    resolveExit(0);
+                  }
+                },
+              },
+            };
+          },
+          log: () => {},
+        }),
+      ).rejects.toThrow("cancelled");
+      expect(killed1.sort()).toEqual(["healer", "tank"]);
+    } finally {
+      neverReadyServer.stop(true);
+    }
+
+    // Case 2: Rejected member aborts sibling AND awaits sibling finalization BEFORE killing clients or deleting token dir.
+    const home2 = makeTmp();
+    const timeline: string[] = [];
+    const readyServer = Bun.serve({
+      port: 0,
+      fetch: () => Response.json({ state: "InWorld", in_world: true, player: { name: "Test" } }),
+    });
+    try {
+      await expect(
+        runPartyEval({
+          home: home2,
+          evalId: DEADMINES_EVAL_ID,
+          driver: "stub",
+          model: "stub",
+          server: "127.0.0.1:3724",
+          realm: "WrathBench",
+          binary: "/unused",
+          dataDir: "/unused",
+          memberFilter: ["tank", "healer"],
+          spawnClient: (spec, port, root): SpawnedClient => {
+            const homeDir = join(root, spec.member);
+            mkdirSync(homeDir, { recursive: true });
+            const tokenFile = join(homeDir, "token");
+            writeFileSync(tokenFile, `tok-${spec.member}`);
+            let resolveExit!: (code: number) => void;
+            let exitCode: number | null = null;
+            const exited = new Promise<number>((r) => { resolveExit = r; });
+            return {
+              spec,
+              port,
+              url: `http://127.0.0.1:${readyServer.port}`,
+              homeDir,
+              tokenFile,
+              token: `tok-${spec.member}`,
+              headed: false,
+              proc: {
+                get exitCode() { return exitCode; },
+                exited,
+                kill() {
+                  if (exitCode === null) {
+                    exitCode = 0;
+                    timeline.push(`kill:${spec.member}`);
+                    resolveExit(0);
+                  }
+                },
+              },
+            };
+          },
+          runMemberEval: async (opts) => {
+            const m = opts.party!.member;
+            if (m === "tank") {
+              await Bun.sleep(20);
+              timeline.push("reject:tank");
+              throw new Error("tank precondition failed");
+            }
+            // Active sibling waits for abort, then performs async finalization while tokenFile must still exist.
+            await new Promise<void>((resolve) => {
+              if (opts.externalSignal?.aborted) return resolve();
+              opts.externalSignal?.addEventListener("abort", () => resolve(), { once: true });
+              setTimeout(resolve, 2_000);
+            });
+            timeline.push("healer:aborted");
+            await Bun.sleep(60);
+            expect(existsSync(opts.tokenFile!)).toBe(true);
+            timeline.push("healer:finalized");
+            return {
+              run: {
+                id: "r-healer",
+                evalId: DEADMINES_EVAL_ID,
+                lane: "wrathplus",
+                driver: "stub",
+                model: "stub",
+                contract: "wrathbench",
+                status: "stopped",
+                endReason: "member-failed",
+                startedAt: new Date().toISOString(),
+                endedAt: new Date().toISOString(),
+                maxDurationMs: 60_000,
+                character: { name: "Healpartyc", race: "Dwarf", class: "Priest" },
+                agentId: "PARTY2",
+                turns: 0,
+                toolCalls: 0,
+                costUsd: 0,
+                tokens: null,
+                hasSession: false,
+              },
+              score: scoreDeadmines({
+                durationMs: 100,
+                level: 20,
+                xpGained: 0,
+                moneyGained: 0,
+                deaths: 0,
+                completedQuestIds: [],
+                reachedGoldshire: false,
+                reachedGoldshireAtMs: null,
+                reportTurnedIn: false,
+                reportTurnedInAtMs: null,
+                closestMarshalYards: null,
+                zonesVisited: [],
+                areasVisited: [],
+              }),
+            };
+          },
+          log: () => {},
+        }),
+      ).rejects.toThrow("tank precondition failed");
+
+      const finalizedIdx = timeline.indexOf("healer:finalized");
+      const firstKillIdx = timeline.findIndex((e) => e.startsWith("kill:"));
+      expect(finalizedIdx).toBeGreaterThan(-1);
+      expect(firstKillIdx).toBeGreaterThan(finalizedIdx);
+    } finally {
+      readyServer.stop(true);
     }
   });
 });

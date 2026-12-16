@@ -391,10 +391,11 @@ export function scoreNorthshire(metrics: EvalMetrics, now = new Date()): EvalSco
   };
 }
 
-/** Score any registered eval by ID. */
+/** Score any registered eval by ID. Throws on an unknown eval ID instead of falling back silently. */
 export function scoreEval(evalId: string, metrics: EvalMetrics, now = new Date()): EvalScore {
   if (evalId === DEADMINES_EVAL_ID) return scoreDeadmines(metrics, now);
-  return scoreNorthshire(metrics, now);
+  if (evalId === NORTHSHIRE_EVAL_ID) return scoreNorthshire(metrics, now);
+  throw new Error(`unknown eval "${evalId}"`);
 }
 
 // --------------------------------------------------------- wrath-session/1 scorer
@@ -443,13 +444,14 @@ export function scoreSessionDir(
   options: { maxTs?: number; evalId?: string } = {},
 ): { score: EvalScore; toolCalls: number; character: EvalRunRecord["character"] } {
   const evalId = options.evalId ?? NORTHSHIRE_EVAL_ID;
-  const evalDef = getEval(evalId) ?? NORTHSHIRE_GOLDSHIRE;
+  const evalDef = getEval(evalId);
+  if (!evalDef) throw new Error(`unknown eval "${evalId}"`);
   const sessionPath = join(sessionDir, "session.json");
   if (!existsSync(sessionPath)) throw new Error(`not a wrath-session/1 directory (missing session.json): ${sessionDir}`);
   const session = JSON.parse(readFileSync(sessionPath, "utf8")) as {
     started: number;
     ended: number | null;
-    character: { name?: string | null; race?: number | null; class?: number | null } | null;
+    character: { guid?: string | null; name?: string | null; race?: number | null; class?: number | null } | null;
   };
   const started = session.started;
   const maxTs = options.maxTs;
@@ -476,6 +478,10 @@ export function scoreSessionDir(
   let goalBossKilledAtMs: number | null = null;
   const killedBossEntries = new Set<number>();
   const dungeonBossSet = new Set(evalDef.dungeon?.bosses.map((b) => b.entry) ?? []);
+  const partyMemberGuids = new Set<string>();
+  if (typeof session.character?.guid === "string" && session.character.guid) {
+    partyMemberGuids.add(session.character.guid.toLowerCase());
+  }
   const completedQuestIds = new Set<number>();
   const zones = new Set<number>();
   const areas = new Set<number>();
@@ -491,7 +497,6 @@ export function scoreSessionDir(
   const markBossKill = (entry: number, ts: number) => {
     if (!dungeonBossSet.has(entry)) return;
     killedBossEntries.add(entry);
-    markInstance(ts);
     if (entry === evalDef.dungeon?.goalBossEntry) {
       const rel = Math.max(0, ts - started);
       goalBossKilled = true;
@@ -570,8 +575,26 @@ export function scoreSessionDir(
     if (r.kind === "key" && r.state && typeof r.state === "object") {
       const st = r.state as Record<string, unknown>;
       if (evalDef.dungeon && st.map === evalDef.dungeon.instanceMap) markInstance(ts);
+      const grp = st.group as { members?: unknown } | null | undefined;
+      if (grp && Array.isArray(grp.members)) {
+        for (const m of grp.members) {
+          if (typeof m === "string" && m) partyMemberGuids.add(m.toLowerCase());
+        }
+      }
     }
-    if (r.kind === "kill" && typeof r.entry === "number") markBossKill(r.entry, ts);
+    if (r.kind === "kill") {
+      // Match WrathBench `killEndMet` attribution: require explicit group credit (`member === true`),
+      // or for legacy rows lacking `member`, require `self === true` or a known party member killer.
+      const killerGuid = typeof r.killerGuid === "string" ? r.killerGuid.toLowerCase() : "";
+      const credited =
+        typeof r.member === "boolean"
+          ? r.member === true
+          : r.self === true || (killerGuid !== "" && partyMemberGuids.has(killerGuid));
+      if (credited) {
+        const entry = typeof r.entry === "number" && r.entry > 0 ? r.entry : creatureEntryFromGuid(r.victimGuid);
+        if (entry !== null) markBossKill(entry, ts);
+      }
+    }
     if (r.kind === "death") deaths++;
     if (r.kind === "quest" && typeof r.id === "number") markQuest(r.id, ts);
     if (r.kind === "zone" && typeof r.to === "number") zones.add(r.to);

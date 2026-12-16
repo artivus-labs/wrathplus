@@ -3,7 +3,7 @@
 // wall-clock and gameplay-progress watchdogs, and persists live + final scores for the Console.
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   creatureEntryFromGuid,
@@ -77,14 +77,18 @@ export interface RunEvalOptions {
   promptOverride?: string;
   /** Optional party metadata attached to `run.json` when running as part of a multi-agent party eval. */
   party?: EvalRunRecord["party"];
+  /** Optional shared party events JSONL file where credited kills are persisted for replay. */
+  partyEventsFile?: string;
   /** Optional external abort signal (e.g. shared party stop when a teammate defeats the final boss). */
   externalSignal?: AbortSignal;
   /** Optional shared boss-kill set synchronized across a multi-agent party run. */
   sharedKilledBosses?: Set<number>;
-  /** Optional callback fired when this client observes a dungeon boss kill. */
-  onBossKill?: (entry: number, name: string, observedMs: number) => void;
+  /** Optional callback fired when this client observes a credited dungeon boss kill. */
+  onBossKill?: (kill: { entry: number; name: string; observedMs: number; killerGuid: string; victimGuid: string }) => void;
   log?: (line: string) => void;
 }
+
+const COMBATLOG_AFFILIATION_GROUP = 0x01 | 0x02 | 0x04;
 
 function buildPollLua(queryQuests: boolean, enforceNoAutoplay: boolean): string {
   return `
@@ -98,7 +102,22 @@ if GetQuestsCompleted then
     table.sort(completed)
   end
 end
+local partyGuids = {}
+if UnitGUID then
+  for i = 1, 4 do
+    local g = UnitGUID("party" .. i)
+    if g then partyGuids[#partyGuids + 1] = g end
+  end
+  local nraid = GetNumRaidMembers and GetNumRaidMembers() or 0
+  for i = 1, nraid do
+    local g = UnitGUID("raid" .. i)
+    if g then partyGuids[#partyGuids + 1] = g end
+  end
+  local pg = UnitGUID("pet")
+  if pg then partyGuids[#partyGuids + 1] = pg end
+end
 return {
+  guid = UnitGUID and UnitGUID("player") or nil,
   name = UnitName("player"),
   race = select(2, UnitRace("player")) or select(1, UnitRace("player")),
   class = select(2, UnitClass("player")) or select(1, UnitClass("player")),
@@ -108,6 +127,7 @@ return {
   dead = UnitIsDeadOrGhost("player") and true or false,
   combat = UnitAffectingCombat and (UnitAffectingCombat("player") and true or false) or false,
   party = GetNumPartyMembers and GetNumPartyMembers() or 0,
+  partyGuids = partyGuids,
   completed = completed,
   had_goals = had_goals,
 }`;
@@ -124,6 +144,7 @@ interface ClientStatus {
 }
 
 interface PollSnapshot {
+  guid?: string | null;
   name?: string;
   race?: string;
   class?: string;
@@ -133,6 +154,7 @@ interface PollSnapshot {
   dead?: boolean;
   combat?: boolean;
   party?: number;
+  partyGuids?: string[];
   completed?: number[];
   had_goals?: boolean;
 }
@@ -753,6 +775,12 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         }
 
         if (evalDef.dungeon) {
+          const selfGuidLower = typeof snap?.guid === "string" && snap.guid ? snap.guid.toLowerCase() : "";
+          const partyGuidSet = new Set(
+            (Array.isArray(snap?.partyGuids) ? snap.partyGuids : [])
+              .filter((g): g is string => typeof g === "string" && g.length > 0)
+              .map((g) => g.toLowerCase()),
+          );
           try {
             const q = combatLogCursor !== undefined ? `since=${combatLogCursor}&` : "";
             const clRes = await clientGet(
@@ -769,16 +797,37 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
               };
               if (typeof clBody.next === "number") combatLogCursor = clBody.next;
               for (const ev of clBody.events ?? []) {
-                const sub = ev.args?.[1];
-                if (sub !== "UNIT_DIED" && sub !== "PARTY_KILL") continue;
-                const entry = creatureEntryFromGuid(ev.args?.[5]);
+                // Only credit attributable PARTY_KILL events (never uncredited UNIT_DIED from foreign kills).
+                if (ev.args?.[1] !== "PARTY_KILL") continue;
+                const killerGuid = typeof ev.args?.[2] === "string" ? ev.args[2] : "";
+                const sourceFlags = typeof ev.args?.[4] === "number" ? ev.args[4] : 0;
+                const victimGuid = typeof ev.args?.[5] === "string" ? ev.args[5] : "";
+                const entry = creatureEntryFromGuid(victimGuid);
                 if (entry === null || !dungeonBossByEntry.has(entry)) continue;
+                const killerLower = killerGuid.toLowerCase();
+                const isSelf = selfGuidLower !== "" && killerLower === selfGuidLower;
+                const isMember =
+                  isSelf ||
+                  (killerLower !== "" && partyGuidSet.has(killerLower)) ||
+                  (sourceFlags & COMBATLOG_AFFILIATION_GROUP) !== 0;
+                if (!isMember) continue;
                 if (!killedBossEntries.has(entry)) {
                   killedBossEntries.add(entry);
                   const bossName = dungeonBossByEntry.get(entry) ?? `Boss #${entry}`;
                   lastGameplayActivityMs = observedMs;
                   recordLog(`[eval] boss defeated: ${bossName} (#${entry})`);
-                  options.onBossKill?.(entry, bossName, observedMs);
+                  if (options.partyEventsFile) {
+                    try {
+                      appendFileSync(
+                        options.partyEventsFile,
+                        `${JSON.stringify({ ts: observedMs, killerGuid, victimGuid, entry, name: bossName, member: true })}\n`,
+                        { mode: 0o600 },
+                      );
+                    } catch {
+                      // Best-effort party event sync.
+                    }
+                  }
+                  options.onBossKill?.({ entry, name: bossName, observedMs, killerGuid, victimGuid });
                 }
               }
             }
@@ -788,10 +837,6 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           if (killedBossEntries.has(evalDef.dungeon.goalBossEntry) && !goalBossKilled) {
             goalBossKilled = true;
             goalBossKilledAtMs = Math.max(0, observedMs - startedMs);
-            if (!enteredInstance) {
-              enteredInstance = true;
-              enteredInstanceAtMs = goalBossKilledAtMs;
-            }
             const goalName = dungeonBossByEntry.get(evalDef.dungeon.goalBossEntry) ?? "Final Boss";
             recordLog(`[eval] GOAL COMPLETED: ${goalName} defeated at ${(goalBossKilledAtMs / 60_000).toFixed(1)} min!`);
             triggerStop("goal-complete");
@@ -936,6 +981,8 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           autoplay,
           sessionDir,
           mcpStateDir,
+          partyEventsFile: options.partyEventsFile,
+          party: options.party,
           maxTurns: options.maxTurns,
           signal: abortController.signal,
           latestScore: () => latestScore,

@@ -223,7 +223,8 @@ function round1(n: number): number {
 export function scoreDeadmines(metrics: EvalMetrics, now = new Date()): EvalScore {
   const killedSet = new Set(metrics.killedBossEntries ?? []);
   const goalBossKilled = Boolean(metrics.goalBossKilled || killedSet.has(DEADMINES_GOAL_BOSS_ENTRY));
-  const enteredInstance = Boolean(metrics.enteredInstance || goalBossKilled || killedSet.size > 0);
+  // Never infer a member's own instance entry from a kill (e.g. a shared teammate kill while outside).
+  const enteredInstance = Boolean(metrics.enteredInstance);
 
   // Surface the 8 dungeon bosses in `score.quests` so the Console checklist renders boss progress cleanly.
   const bossesChecklist: EvalQuestStatus[] = DEADMINES_BOSSES.map((b) => ({

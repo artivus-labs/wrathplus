@@ -147,6 +147,7 @@ bun run agent eval run \
 cd agents/example
 bun run agent eval list
 bun run agent eval score <state-home>/evals/<run-id>/session
+bun run agent eval score <state-home>/evals/<run-id>/session --eval deadmines@1
 ```
 
 ---

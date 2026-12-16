@@ -48,6 +48,27 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
   if (!s) {
     return `Status check: ${remMin.toFixed(1)} min remaining. Continue working toward the objective.`;
   }
+  if (ctx.evalDef.dungeon) {
+    const goalBoss =
+      ctx.evalDef.dungeon.bosses.find((b) => b.entry === ctx.evalDef.dungeon!.goalBossEntry)?.name ??
+      ctx.evalDef.targetNpc.name;
+    const mandatory = s.quests.filter((q) => !q.bonus);
+    const doneBosses = s.quests.filter((q) => q.done).map((q) => q.title);
+    const remainingBosses = mandatory.filter((q) => !q.done).map((q) => q.title);
+    const roleLine = ctx.party
+      ? `- Role: ${ctx.party.role.toUpperCase()} (${ctx.party.member}, party of ${ctx.party.size})`
+      : null;
+    return [
+      `Status check (${remMin.toFixed(1)} min remaining) — ${ctx.evalDef.title}:`,
+      ...(roleLine ? [roleLine] : []),
+      `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
+      `- Entered ${ctx.evalDef.title} (map ${ctx.evalDef.dungeon.instanceMap}): ${s.metrics.enteredInstance ? "yes" : "no"}`,
+      `- Bosses defeated: ${doneBosses.length}/${mandatory.length}${doneBosses.length ? ` (${doneBosses.join(", ")})` : ""}`,
+      ...(remainingBosses.length ? [`- Remaining bosses: ${remainingBosses.join(", ")}`] : []),
+      `- ${goalBoss} defeated: ${s.metrics.goalBossKilled ? "yes" : "no"}`,
+      `Continue coordinating with your party in /p and working through ${ctx.evalDef.title} until ${goalBoss} is defeated.`,
+    ].join("\n");
+  }
   const doneTitles = s.quests.filter((q) => q.done).map((q) => q.title);
   return [
     `Status check (${remMin.toFixed(1)} min remaining):`,
@@ -61,12 +82,15 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
 export function buildEvalMcpEnv(ctx: DriverContext): Record<string, string> {
   return {
     WRATHPLUS_AGENT_URL: ctx.url,
+    // Explicitly clear any inherited inline token so MCP always uses this member's token file.
+    WRATHPLUS_AGENT_TOKEN: "",
     WRATHPLUS_AGENT_TOKEN_FILE: tokenFile(ctx.token),
     WRATHPLUS_SCORECARD_SECONDS: "0",
     WRATHPLUS_MCP_LONG_POLL: "1",
     WRATHPLUS_MCP_STATE_DIR: ctx.mcpStateDir,
     WRATHPLUS_SESSION_DIR: ctx.sessionDir,
     WRATHPLUS_SESSION_FRESH: "1",
+    ...(ctx.partyEventsFile ? { WRATHPLUS_PARTY_EVENTS_FILE: ctx.partyEventsFile } : {}),
     ...(ctx.contract ? { WOW_AGENT_CONTRACT: ctx.contract } : {}),
   };
 }

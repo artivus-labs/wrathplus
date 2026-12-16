@@ -15,7 +15,8 @@ import {
   type EvalScore,
   type PartyMemberSpec,
 } from "../../../console/server/evals.ts";
-import { runEval } from "./runner.ts";
+import { abortableSleep } from "./drivers/shared.ts";
+import { runEval, type RunEvalOptions } from "./runner.ts";
 import type { EvalRunnerSummary } from "./types.ts";
 
 export interface RunPartyEvalOptions {
@@ -54,6 +55,21 @@ export interface RunPartyEvalOptions {
   maxTurns?: number;
   /** Password lookup per account (defaults to account name, matching WrathBench bootstrap). */
   passwordFor?: (account: string) => string;
+  /** Optional external cancellation signal (e.g. parent orchestrator or tests). */
+  signal?: AbortSignal;
+  /** Readiness timeout per client in ms (default 45_000). */
+  readinessTimeoutMs?: number;
+  /** Optional client spawner override (testing). */
+  spawnClient?: (
+    spec: PartyMemberSpec,
+    port: number,
+    partyClientsRoot: string,
+    options: RunPartyEvalOptions,
+    headed: boolean,
+    contract: string | null,
+  ) => SpawnedClient;
+  /** Optional member eval runner override (testing). */
+  runMemberEval?: (opts: RunEvalOptions) => Promise<EvalRunnerSummary>;
   log?: (line: string) => void;
 }
 
@@ -83,7 +99,13 @@ export interface PartyEvalSummary {
   }>;
 }
 
-interface SpawnedClient {
+export interface SpawnedClientProc {
+  readonly exitCode: number | null;
+  readonly exited: Promise<number>;
+  kill(signal?: number | NodeJS.Signals): void;
+}
+
+export interface SpawnedClient {
   spec: PartyMemberSpec;
   port: number;
   url: string;
@@ -91,7 +113,7 @@ interface SpawnedClient {
   tokenFile: string;
   token: string;
   headed: boolean;
-  proc: Bun.Subprocess;
+  proc: SpawnedClientProc;
 }
 
 function makePartyId(evalId: string, driver: string, model: string): string {
@@ -202,28 +224,40 @@ export async function stageDeadminesParty(
   }
 }
 
-async function waitForClientInWorld(client: SpawnedClient, contract: string | null, timeoutMs = 45_000): Promise<void> {
+async function waitForClientInWorld(
+  client: SpawnedClient,
+  contract: string | null,
+  timeoutMs = 45_000,
+  signal?: AbortSignal,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (signal?.aborted) {
+      throw new Error(`cancelled waiting for ${client.spec.character} (${String(signal.reason ?? "aborted")})`);
+    }
     if (client.proc.exitCode !== null) {
       throw new Error(`client for ${client.spec.character} exited early with code ${client.proc.exitCode}`);
     }
     try {
+      const reqSig = signal ? AbortSignal.any([signal, AbortSignal.timeout(3_000)]) : AbortSignal.timeout(3_000);
       const res = await fetch(`${client.url}/status`, {
         headers: {
           Authorization: `Bearer ${client.token}`,
           ...(contract ? { "X-Agent-Contract": contract } : {}),
         },
-        signal: AbortSignal.timeout(3_000),
+        signal: reqSig,
       });
       if (res.ok) {
         const body = (await res.json()) as { in_world?: boolean; player?: { name?: string } | null };
         if (body.in_world && body.player) return;
       }
     } catch {
+      if (signal?.aborted) {
+        throw new Error(`cancelled waiting for ${client.spec.character} (${String(signal.reason ?? "aborted")})`);
+      }
       // Starting up.
     }
-    await Bun.sleep(500);
+    await abortableSleep(500, signal);
   }
   throw new Error(`timed out waiting for ${client.spec.character} (${client.url}) to enter world`);
 }
@@ -308,11 +342,13 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
   if (!evalDef || !evalDef.dungeon) {
     throw new Error(`eval "${evalId}" is not a dungeon/party eval (expected ${DEADMINES_EVAL_ID})`);
   }
-  if (!existsSync(options.binary)) {
-    throw new Error(`wrathplus binary not found at ${options.binary}`);
-  }
-  if (!existsSync(options.dataDir)) {
-    throw new Error(`WoW Data directory not found at ${options.dataDir}`);
+  if (!options.spawnClient) {
+    if (!existsSync(options.binary)) {
+      throw new Error(`wrathplus binary not found at ${options.binary}`);
+    }
+    if (!existsSync(options.dataDir)) {
+      throw new Error(`WoW Data directory not found at ${options.dataDir}`);
+    }
   }
 
   const log = options.log ?? ((line) => console.log(line));
@@ -332,42 +368,70 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
 
   const partyClientsRoot = join(evalsDir(options.home), "party-clients", partyId);
   mkdirSync(partyClientsRoot, { recursive: true, mode: 0o700 });
+  const partyEventsFile = join(partyClientsRoot, "party-kills.jsonl");
   const spawned: SpawnedClient[] = [];
 
+  // Install cancellation BEFORE spawning any client so SIGINT/SIGTERM during readiness always cleans up.
+  const sharedAbort = new AbortController();
+  const onSig = () => {
+    log("[party] interrupted by signal — stopping all members");
+    if (!sharedAbort.signal.aborted) sharedAbort.abort("manual-stop");
+  };
+  const onExternalAbort = () => {
+    if (!sharedAbort.signal.aborted) sharedAbort.abort(options.signal?.reason ?? "manual-stop");
+  };
+  process.once("SIGINT", onSig);
+  process.once("SIGTERM", onSig);
+  if (options.signal) {
+    if (options.signal.aborted) onExternalAbort();
+    else options.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const spawnFn = options.spawnClient ?? spawnMemberClient;
+  const runMemberFn = options.runMemberEval ?? runEval;
+  const readinessTimeoutMs = options.readinessTimeoutMs ?? 45_000;
+
   try {
+    if (sharedAbort.signal.aborted) {
+      throw new Error(`party launch cancelled (${String(sharedAbort.signal.reason ?? "aborted")})`);
+    }
     log(
       `[party] launching ${members.length} WrathPlus client(s) for ${partyId} ` +
         `(server=${options.server}, realm=${options.realm}, headed=[${[...headedSet].join(",") || "none"}]${options.plus ? ", plus" : ""})`,
     );
     for (let i = 0; i < members.length; i++) {
+      if (sharedAbort.signal.aborted) {
+        throw new Error(`party launch cancelled (${String(sharedAbort.signal.reason ?? "aborted")})`);
+      }
       const spec = members[i]!;
       const headed = headedSet.has(spec.member.toLowerCase()) || headedSet.has("all");
-      const client = spawnMemberClient(spec, basePort + i, partyClientsRoot, options, headed, contract);
+      const client = spawnFn(spec, basePort + i, partyClientsRoot, options, headed, contract);
       spawned.push(client);
     }
 
-    await Promise.all(
+    const readySettled = await Promise.allSettled(
       spawned.map(async (c) => {
-        await waitForClientInWorld(c, contract);
-        log(`[party] ready in world: ${c.spec.character} (${c.spec.member}, ${c.headed ? "headed" : "headless"}, ${c.url})`);
+        try {
+          await waitForClientInWorld(c, contract, readinessTimeoutMs, sharedAbort.signal);
+          log(`[party] ready in world: ${c.spec.character} (${c.spec.member}, ${c.headed ? "headed" : "headless"}, ${c.url})`);
+        } catch (err) {
+          if (!sharedAbort.signal.aborted) sharedAbort.abort("readiness-failed");
+          throw err;
+        }
       }),
     );
+    const firstReadyError = readySettled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (firstReadyError) throw firstReadyError.reason;
 
-    const sharedAbort = new AbortController();
     const sharedKilledBosses = new Set<number>();
-    const onSig = () => {
-      log("[party] interrupted by signal — stopping all members");
-      if (!sharedAbort.signal.aborted) sharedAbort.abort("manual-stop");
-    };
-    process.once("SIGINT", onSig);
-    process.once("SIGTERM", onSig);
 
-    let results: Array<{ client: SpawnedClient; summary: EvalRunnerSummary }>;
-    try {
-      results = await Promise.all(
-        spawned.map(async (client) => {
+    // Use allSettled + shared abort on any member failure so every started sibling finishes
+    // finalization (MCP close, session flush, ownership release) BEFORE clients are torn down.
+    const settled = await Promise.allSettled(
+      spawned.map(async (client) => {
+        try {
           const promptOverride = buildDeadminesPrompt(client.spec, members);
-          const summary = await runEval({
+          const summary = await runMemberFn({
             home: options.home,
             evalId,
             driver: options.driver,
@@ -386,9 +450,10 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             character: client.spec.character,
             promptOverride,
             party: { id: partyId, member: client.spec.member, role: client.spec.role, size: members.length },
+            partyEventsFile,
             externalSignal: sharedAbort.signal,
             sharedKilledBosses,
-            onBossKill: (entry, name) => {
+            onBossKill: ({ entry, name }) => {
               log(`[party] ${client.spec.character} observed boss kill: ${name} (#${entry})`);
               if (entry === evalDef.dungeon!.goalBossEntry && !sharedAbort.signal.aborted) {
                 log(`[party] VICTORY: ${name} defeated — stopping all party members cleanly!`);
@@ -398,12 +463,16 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             log: (line) => log(`[${client.spec.member}] ${line}`),
           });
           return { client, summary };
-        }),
-      );
-    } finally {
-      process.off("SIGINT", onSig);
-      process.off("SIGTERM", onSig);
-    }
+        } catch (err) {
+          if (!sharedAbort.signal.aborted) sharedAbort.abort("member-failed");
+          throw err;
+        }
+      }),
+    );
+
+    const firstMemberError = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (firstMemberError) throw firstMemberError.reason;
+    const results = settled.map((r) => (r as PromiseFulfilledResult<{ client: SpawnedClient; summary: EvalRunnerSummary }>).value);
 
     const endedAt = new Date().toISOString();
     const passed = results.some((r) => r.summary.score.passed) || sharedKilledBosses.has(evalDef.dungeon.goalBossEntry);
@@ -440,6 +509,9 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     });
     return summary;
   } finally {
+    process.off("SIGINT", onSig);
+    process.off("SIGTERM", onSig);
+    options.signal?.removeEventListener("abort", onExternalAbort);
     for (const c of spawned) {
       try {
         c.proc.kill("SIGTERM");

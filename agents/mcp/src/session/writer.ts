@@ -31,6 +31,18 @@ import {
 import { ForeignPlayerGate, parseGuid } from "./gate.ts";
 import { SegmentWriter } from "./segments.ts";
 
+/** Credited creature kill observed from combat log (`PARTY_KILL`) or shared party evidence. */
+export interface RecordedKill {
+  /** Timestamp of the kill (ms since epoch); defaults to the sample timestamp. */
+  ts?: number;
+  killerGuid: string;
+  victimGuid: string;
+  entry?: number;
+  self: boolean;
+  member: boolean;
+  shared?: boolean;
+}
+
 /** Position + state + sheet snapshot observed from the WrathPlus client. */
 export interface SessionSample {
   ts: number;
@@ -43,8 +55,12 @@ export interface SessionSample {
   pos?: { map: number; x: number; y: number; z: number; o: number } | null;
   state: Partial<TraceState>;
   sheet?: Partial<TraceSheet>;
+  /** Current party/raid member GUIDs (for group keyframes and kill attribution). */
+  group?: EventsState["group"];
   /** Server-confirmed quest ids turned in since the previous observation (not baseline). */
   qdone?: number[];
+  /** Credited creature kills observed since the previous observation. */
+  kills?: RecordedKill[];
   /** Lines the character itself said since the previous observation. */
   chat?: [TraceChatKind, string][];
   /** Event stream stats for live.json. */
@@ -381,7 +397,8 @@ export class SessionWriter {
     }
 
     // 4. Derive milestone rows for `events`.
-    this.#emitEvents(ts, prevState, nextState, sample.qdone);
+    if (sample.group !== undefined) this.#eventsState.group = sample.group;
+    this.#emitEvents(ts, prevState, nextState, sample.qdone, sample.kills);
 
     this.#observedTs = ts;
     if (sample.stream !== undefined) this.#lastStream = sample.stream;
@@ -423,6 +440,24 @@ export class SessionWriter {
     this.#openCalls.delete(id);
   }
 
+  /** Directly record credited kill events (e.g. flushing shared party kills before close). */
+  recordKills(kills: RecordedKill[]): void {
+    if (this.#closed || kills.length === 0) return;
+    const now = Math.trunc(this.#now());
+    for (const k of kills) {
+      this.#events.write({
+        ts: typeof k.ts === "number" && Number.isFinite(k.ts) ? Math.trunc(k.ts) : now,
+        kind: "kill",
+        killerGuid: k.killerGuid,
+        victimGuid: k.victimGuid,
+        ...(typeof k.entry === "number" && k.entry > 0 ? { entry: k.entry } : {}),
+        self: k.self,
+        member: k.member,
+        ...(k.shared ? { shared: true } : {}),
+      });
+    }
+  }
+
   /** Finalize the session: compress all segments, stamp `ended`, write `manifest.json`. */
   close(now = this.#now()): ManifestFile {
     const endTs = Math.max(Math.trunc(now), this.#session.started);
@@ -447,7 +482,7 @@ export class SessionWriter {
     return manifest;
   }
 
-  #emitEvents(ts: number, prev: TraceState, next: TraceState, qdone?: number[]): void {
+  #emitEvents(ts: number, prev: TraceState, next: TraceState, qdone?: number[], kills?: RecordedKill[]): void {
     if (next.zone !== null && next.zone !== this.#eventsState.zone) {
       const from = this.#eventsState.zone;
       this.#eventsState.zone = next.zone;
@@ -514,6 +549,20 @@ export class SessionWriter {
     if (qdone) {
       for (const id of qdone) {
         if (Number.isInteger(id) && id > 0) this.#events.write({ ts, kind: "quest", id });
+      }
+    }
+    if (kills) {
+      for (const k of kills) {
+        this.#events.write({
+          ts: typeof k.ts === "number" && Number.isFinite(k.ts) ? Math.trunc(k.ts) : ts,
+          kind: "kill",
+          killerGuid: k.killerGuid,
+          victimGuid: k.victimGuid,
+          ...(typeof k.entry === "number" && k.entry > 0 ? { entry: k.entry } : {}),
+          self: k.self,
+          member: k.member,
+          ...(k.shared ? { shared: true } : {}),
+        });
       }
     }
   }
