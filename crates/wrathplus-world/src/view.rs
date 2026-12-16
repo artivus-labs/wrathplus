@@ -73,10 +73,10 @@ pub struct ViewDistance {
     pub nearclip: f32,
 }
 
-/// The settable range of [`ViewDistance::farclip`]: the reference's `farclip` clamp,
-/// `[0x81021c]` = 177 to `[0x80fed8]` = 777 in its validate callback `0x688d40`; shared by the
-/// CVar apply, the options row and `$WOW_FARCLIP`.
-pub const FARCLIP_RANGE: std::ops::RangeInclusive<f32> = 177.0..=777.0;
+/// The settable range of [`ViewDistance::farclip`]: build-12340's `VideoOptionsPanels.lua`
+/// `OPTIONS_FARCLIP_MIN = 177` to `OPTIONS_FARCLIP_MAX = 1277`; shared by the CVar apply, the
+/// options slider and `$WOW_FARCLIP`.
+pub const FARCLIP_RANGE: std::ops::RangeInclusive<f32> = 177.0..=1277.0;
 
 /// The settable range of [`ViewDistance::nearclip`]: the bounds in the reference's `nearclip`
 /// change callback `0x688d90`, `[0x8029d0]` = 0.01 and `[0x808300]` = 0.33.

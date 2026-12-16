@@ -19,7 +19,8 @@ impl ModernLighting {
     }
 }
 
-/// Occupies only previously zero spare lanes. Classic is a byte-identical no-op.
+/// Occupies only previously zero spare lanes (plus optional clear-weather Plus fog span extension
+/// bounded by `farclip`). Classic is a byte-identical no-op.
 /// Also packs the shadow opt-in into row 12.w; all disabled lanes stay untouched.
 /// Height is relative to the eye, avoiding a sea-level assumption on elevated continents.
 pub(crate) fn pack_fog(rows: &mut [[f32; 4]; 21], policy: ModernLighting, eye_y: f32) {
@@ -27,6 +28,16 @@ pub(crate) fn pack_fog(rows: &mut [[f32; 4]; 21], policy: ModernLighting, eye_y:
         rows[12][3] = 1.0;
     }
     if policy.fog {
+        // Under Plus, let clear outdoor vistas take advantage of higher `farclip` (up to 1277 yd)
+        // while always keeping `fog_end <= farclip` so surfaces still converge cleanly to WDL.
+        // Storms (`fog_start < 0`) and dense/cave/underwater fog (`fog_end < 250`) stay untouched.
+        let (start, end, farclip) = (rows[5][0], rows[5][1], rows[5][3]);
+        if farclip > end && start >= 0.0 && end >= 250.0 {
+            let start_frac = start / end;
+            let plus_end = (end * 1.75).min(farclip);
+            rows[5][0] = start_frac * plus_end;
+            rows[5][1] = plus_end;
+        }
         rows[5][2] = 1.0;
         rows[19][2] = eye_y - 12.0;
         rows[19][3] = 0.008;
@@ -195,5 +206,40 @@ mod tests {
                 .unwrap();
         assert!(effect.contains("if (wow_params.fog.y > 0.5)"));
         assert!(effect.contains("RAIN_FOG_GREY"));
+    }
+
+    #[test]
+    fn plus_fog_extends_clear_vistas_within_farclip_and_preserves_storms_and_dense_fog() {
+        let plus = ModernLighting {
+            fog: true,
+            ..default()
+        };
+        // Clear outdoor zone (e.g. fog 125..500) with Wrath Ultra farclip 1277 -> extends 1.75x to 875.
+        let mut clear = [[0.0; 4]; 21];
+        clear[5] = [125.0, 500.0, 0.0, 1277.0];
+        pack_fog(&mut clear, plus, 100.0);
+        assert!((clear[5][1] - 875.0).abs() < 1e-3);
+        assert!((clear[5][0] - 218.75).abs() < 1e-3);
+        assert!(clear[5][1] <= clear[5][3], "never exceeds farclip wall");
+
+        // Capped at farclip when 1.75x would exceed it.
+        let mut capped = [[0.0; 4]; 21];
+        capped[5] = [200.0, 900.0, 0.0, 1277.0];
+        pack_fog(&mut capped, plus, 100.0);
+        assert!((capped[5][1] - 1277.0).abs() < 1e-3);
+
+        // Storm veil (negative start) stays untouched.
+        let mut storm = [[0.0; 4]; 21];
+        storm[5] = [-139.0, 278.0, 0.0, 1277.0];
+        pack_fog(&mut storm, plus, 100.0);
+        assert_eq!(storm[5][0], -139.0);
+        assert_eq!(storm[5][1], 278.0);
+
+        // Dense/underwater fog (< 250 yd) stays untouched.
+        let mut underwater = [[0.0; 4]; 21];
+        underwater[5] = [10.0, 120.0, 0.0, 1277.0];
+        pack_fog(&mut underwater, plus, 100.0);
+        assert_eq!(underwater[5][0], 10.0);
+        assert_eq!(underwater[5][1], 120.0);
     }
 }

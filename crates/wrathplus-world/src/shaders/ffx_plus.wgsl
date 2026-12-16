@@ -20,9 +20,11 @@ struct FfxCombine {
 
 
 // Plus filters operate in linear light, never on UI or booth targets.
+// Clamp gamma input to [0, 1] like stock 8-bit saturation so stacked additive spell bursts in the
+// Rgba16Float target do not explode through pow(c, 2.4) into solid blown-out bloom discs.
 fn decode_sample(uv: vec2<f32>) -> vec4<f32> {
     let c = textureSample(in_tex, in_samp, uv);
-    return vec4<f32>(srgb_to_linear(max(c.rgb, vec3<f32>(0.0))), c.a);
+    return vec4<f32>(srgb_to_linear(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), c.a);
 }
 
 @fragment
@@ -111,7 +113,7 @@ fn filmic(c: vec3<f32>) -> vec3<f32> {
 
 fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     let scene = textureSample(in_tex, in_samp, uv);
-    let source = srgb_to_linear(max(scene.rgb, vec3<f32>(0.0)));
+    let source = srgb_to_linear(clamp(scene.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     let blur = max(textureSample(blur_tex, in_samp, uv).rgb, vec3<f32>(0.0));
     var colour = mix(source, blur, ffx.lane.z);
 #ifdef PLUS_BLOOM

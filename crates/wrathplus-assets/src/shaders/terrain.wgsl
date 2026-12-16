@@ -224,18 +224,22 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
 
     var primary = in.primary;
     var sun_visibility = 1.0;
+    var raw_sun_visibility = 1.0;
     let plus_shadows = wow_light.sh_c16.w > 0.5
         && (mesh[in.instance_index].flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
     if (plus_shadows) {
         let view_z = (view.view_from_world * in.world_position).z;
         for (var i = 0u; i < lights.n_directional_lights; i += 1u) {
             if ((lights.directional_lights[i].flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-                sun_visibility *= fetch_directional_shadow(i, in.world_position, normalize(in.world_normal), view_z);
+                raw_sun_visibility *= fetch_directional_shadow(i, in.world_position, normalize(in.world_normal), view_z);
             }
         }
         // Smooth fade near the 220 yd cascade horizon so distant shadows never pop off abruptly.
         let shadow_fade = clamp((220.0 - (-view_z)) / 35.0, 0.0, 1.0);
-        sun_visibility = mix(1.0, sun_visibility, shadow_fade);
+        raw_sun_visibility = mix(1.0, raw_sun_visibility, shadow_fade);
+        // Retain sky-hemisphere bounce fill inside canopy/building shadows so shaded woods and
+        // ground stay readable and faithful to WoW's authored ambient balance.
+        sun_visibility = mix(0.42, 1.0, raw_sun_visibility);
         primary = clamp(in.non_sun + in.sun * sun_visibility, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
@@ -263,12 +267,12 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     // Under Plus shadows, avoid double-darkening ground already darkened by dynamic sun_visibility.
     var mcsh_factor = 0.3 * shadow_lit + 0.7;
     if (plus_shadows) {
-        mcsh_factor = mix(1.0, mcsh_factor, sun_visibility);
+        mcsh_factor = mix(1.0, mcsh_factor, raw_sun_visibility);
     }
     let diffuse_term = color * primary * mcsh_factor;
     var spec_term = in.specular * specmask * shadow_lit;
     if (plus_shadows) {
-        spec_term *= sun_visibility;
+        spec_term *= raw_sun_visibility;
     }
     var tuned = clamp(diffuse_term + spec_term, vec3<f32>(0.0), vec3<f32>(1.0));
 
