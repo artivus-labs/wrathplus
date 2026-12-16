@@ -144,10 +144,10 @@ pub struct Player {
     /// rest is sent on its own ([`crate::player::movement_net::stream_self_movement`]) before the next
     /// facing change can carry it as a move.
     pub last_pos: [f32; 3],
-    /// Set by `check_area_triggers` when `pos` enters an unlatched `AreaTrigger.dbc` volume ahead
-    /// of `last_pos`: requests an immediate `MSG_MOVE_HEARTBEAT` on the next movement tick so the
-    /// server's stored position is inside the volume before `CMSG_AREATRIGGER` goes out.
-    pub trigger_heartbeat: bool,
+    /// The exact position floats last genuinely transmitted on the wire in a movement packet
+    /// (`send_move!`, `park_mover`, or `transport_worldport`), excluding speed/knockback ACK
+    /// bookkeeping whose writer echoes its previously stored pose instead of the current `pos`.
+    pub last_wire_pos: [f32; 3],
     /// A stand state committed locally, sent or from `SMSG_STANDSTATE_UPDATE`, whose echo into
     /// `UNIT_FIELD_BYTES_1` has not landed: the reference's predicted cache `[player+0x1d68]`
     /// (`0x6127b0`).
@@ -399,6 +399,14 @@ impl Player {
 }
 
 impl Player {}
+
+/// One-shot flag set by `check_area_triggers` (`WorldStage::Stream`) when the local position
+/// enters an unlatched `AreaTrigger.dbc` volume ahead of [`Player::last_wire_pos`], and consumed
+/// by `player::control` (`WorldStage::Input`) on the next frame to emit an immediate
+/// `MSG_MOVE_HEARTBEAT`. Kept as a separate resource so `check_area_triggers` only needs
+/// `Res<Player>` and does not contend with other `WorldStage::Stream` readers of [`Player`].
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AreaTriggerHeartbeatFlush(pub bool);
 
 /// The player's attachment to a transport's frame ([`Player::ride`]).
 #[derive(PartialEq)]

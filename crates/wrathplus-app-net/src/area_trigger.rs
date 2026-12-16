@@ -13,15 +13,15 @@
 //! only go out every 500 ms (~3.5 yd at run speed), sending `CMSG_AREATRIGGER` the instant the
 //! local position crosses the boundary lets the server reject the claim against the stale
 //! pre-heartbeat position while our latch stays armed forever. We therefore require the server's
-//! last reported position (`Player::last_pos`) to be inside the volume too; when only the local
-//! position has crossed, we ask the movement stream for an immediate heartbeat and fire on the
-//! next frame once `last_pos` is synced.
+//! last genuinely transmitted movement pose (`Player::last_wire_pos`) to be inside the volume too;
+//! when only the local position has crossed, we ask the movement stream for an immediate heartbeat
+//! and fire on the next frame once `last_wire_pos` is synced.
 
 use bevy::prelude::*;
 use wrathplus_assets::coords::bevy_to_wow;
 use wrathplus_formats::AreaTriggerCatalog;
 
-use crate::app_core::player::Player;
+use crate::app_core::player::{AreaTriggerHeartbeatFlush, Player};
 use crate::net::{ClientCommand, NetCommands};
 use wrathplus_assets::{AssetSet, LockRecover, WorldAssets};
 use wrathplus_world::schedule::WorldStage;
@@ -87,6 +87,7 @@ pub struct AreaTriggerPlugin;
 impl Plugin for AreaTriggerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<InsideTrigger>()
+            .init_resource::<AreaTriggerHeartbeatFlush>()
             .add_systems(Startup, load_area_triggers.after(AssetSet::Open))
             // After Input has moved the avatar, so the position tested is the one the movement
             // stream reports, which the server re-checks the claim against.
@@ -115,8 +116,9 @@ fn load_area_triggers(mut commands: Commands, assets: Option<Res<WorldAssets>>) 
 fn check_area_triggers(
     triggers: Option<Res<AreaTriggers>>,
     map: Option<Res<CurrentMap>>,
-    mut player: ResMut<Player>,
+    player: Res<Player>,
     mut inside: ResMut<InsideTrigger>,
+    mut trigger_flush: ResMut<AreaTriggerHeartbeatFlush>,
     net: Res<NetCommands>,
 ) {
     let (Some(triggers), Some(map)) = (triggers, map) else {
@@ -133,10 +135,10 @@ fn check_area_triggers(
         return;
     }
     let here = bevy_to_wow(player.pos);
-    match inside.step(&triggers.0, map.0, here, player.last_pos) {
+    match inside.step(&triggers.0, map.0, here, player.last_wire_pos) {
         TriggerAction::None => {}
         TriggerAction::FlushPosition => {
-            player.trigger_heartbeat = true;
+            trigger_flush.0 = true;
         }
         TriggerAction::Fire(trigger_id) => {
             let _ = net.0.send(ClientCommand::AreaTrigger { trigger_id });

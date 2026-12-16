@@ -227,6 +227,11 @@ impl Plugin for PlayerPlugin {
                 if let Some(mut player) = world.get_resource_mut::<Player>() {
                     *player = Player::default();
                 }
+                if let Some(mut flush) =
+                    world.get_resource_mut::<crate::app_core::player::AreaTriggerHeartbeatFlush>()
+                {
+                    flush.0 = false;
+                }
             });
         net::register(app);
         follow::plugin(app);

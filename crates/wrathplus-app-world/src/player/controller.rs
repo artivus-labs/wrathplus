@@ -81,8 +81,9 @@ pub(super) fn control(
         Res<scoped_view::ScopedView>,
         // The loading cover blanks input at the source; a gesture in flight is unwound below.
         Res<crate::loading_screen::LoadingScreen>,
-        // `IsFalling`'s bit, published for the StaticPopup host; `Option` for harnesses.
+        // `IsFalling` + one-shot AreaTrigger heartbeat flush (`Option` for harnesses).
         Option<ResMut<super::Falling>>,
+        Option<ResMut<crate::app_core::player::AreaTriggerHeartbeatFlush>>,
     ),
     mut commands: Commands,
     mut player: ResMut<Player>,
@@ -130,7 +131,7 @@ pub(super) fn control(
     let self_guid = speed_capsule.7 .0;
     let scoped = &speed_capsule.8;
     let covered = speed_capsule.9.covering();
-    let mut falling = speed_capsule.10;
+    let (mut falling, mut trigger_flush) = (speed_capsule.10, speed_capsule.11);
     // Far sight turns the auto-follow off: our facing is not "behind" for a body we only watch.
     let follow_cfg = camera::FollowConfig {
         style: if view_subject.remote.is_some() {
@@ -875,18 +876,17 @@ pub(super) fn control(
             net.14 .0 = true;
         }
 
-        // Stream the movement: a `MSG_MOVE_*` per axis transition, the jump and fall edges and a
-        // 500 ms heartbeat, which vmangos relays to nearby players.
         let wire_transport = movement_net::wire_transport(&player);
-        movement_net::stream_self_movement(
+        let flush_trigger = trigger_flush
+            .as_deref_mut()
+            .is_some_and(|f| std::mem::take(&mut f.0));
+        movement_net::stream_self_movement_flushing(
             &net.0 .0,
             &mut player,
             move_flags_now,
             swim_pitch,
             movement_net::ArcEdges {
                 jumped,
-                // Wire launches send no `MSG_MOVE_JUMP`: the hover grant's jump sends nothing
-                // (`0x61a620`) and a knockback sends its ack instead.
                 wire_launch: knocked || wire_jump,
                 air_nudged,
                 landed,
@@ -894,9 +894,9 @@ pub(super) fn control(
             },
             now,
             &speed_acks,
-            // Acked only if flown: under root the reference drops the record unacked (`0x615c71`).
             knockback.filter(|_| knocked),
             wire_transport,
+            flush_trigger,
         );
         // The skipped rest, for the mover we drive (`0x6e9b20`). Labelled: `0x717d90`'s transport
         // and `[mover+0x7cc] & 0x200` gates, the paused-mover branch (`0x6f13e0`) and the movement
