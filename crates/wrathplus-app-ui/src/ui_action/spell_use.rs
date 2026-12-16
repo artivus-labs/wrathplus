@@ -370,7 +370,7 @@ fn item_views(i: &ItemInputs<'_, '_, '_>) -> HashMap<u32, ItemUseView> {
             ItemUseView {
                 usable,
                 not_enough_mana,
-                cooldown: cooldown(i, spell, entry, d),
+                cooldown: cooldown(i, spell, entry, category, d),
                 enchant_spell: enchant,
                 charges: [charges(held.get(&entry)), charges(banked.get(&entry))],
             },
@@ -388,7 +388,7 @@ fn item_views(i: &ItemInputs<'_, '_, '_>) -> HashMap<u32, ItemUseView> {
             continue;
         };
         let d = i.spells.catalog.get(u.spell_id);
-        if let Some(cd) = cooldown(i, Some(u.spell_id), entry, d) {
+        if let Some(cd) = cooldown(i, Some(u.spell_id), entry, u.category, d) {
             out.insert(
                 entry,
                 ItemUseView {
@@ -406,9 +406,10 @@ fn cooldown(
     i: &ItemInputs<'_, '_, '_>,
     spell: Option<u32>,
     entry: u32,
+    category: u32,
     d: Option<&SpellDisplay>,
 ) -> Option<(i64, u32, bool)> {
-    let info = i.cooldowns.info(spell?, entry, d, i.now);
+    let info = i.cooldowns.item_info(spell?, entry, category, d, i.now);
     info.ui_triple(i.clock.anchor, i.clock.ui_now)
 }
 

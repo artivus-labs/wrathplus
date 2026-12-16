@@ -471,6 +471,17 @@ impl Items {
         self.templates.get(entry)
     }
 
+    /// The cooldown category the cached item gives its use spell `spell_id`, 0 for none: it
+    /// stands in for the spell's own in a cooldown query (`0x807a16`).
+    pub fn use_category(&self, entry: u32, spell_id: u32) -> u32 {
+        let use_spell = self
+            .template_cached(entry)
+            .and_then(|t| t.use_spell.as_ref());
+        use_spell
+            .filter(|u| u.spell_id == spell_id)
+            .map_or(0, |u| u.category)
+    }
+
     /// Record a template answer (`SMSG_ITEM_QUERY_SINGLE_RESPONSE`); `None` = unknown entry.
     pub fn insert_template(&mut self, entry: u32, info: Option<ItemInfo>) {
         if info.is_some() {

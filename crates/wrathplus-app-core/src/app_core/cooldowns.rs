@@ -515,6 +515,44 @@ impl Cooldowns {
         spell: Option<&SpellDisplay>,
         now: Instant,
     ) -> CooldownInfo {
+        self.info_in(spell_id, item_entry, 0, spell, now)
+    }
+
+    /// [`Self::info`] for an item's use spell: the item's own category, when it has one,
+    /// replaces the spell's in the query (`0x807a16`), so a potion whose spell names none still
+    /// reads the potion cooldown.
+    pub fn item_info(
+        &self,
+        spell_id: u32,
+        item_entry: u32,
+        item_category: u32,
+        spell: Option<&SpellDisplay>,
+        now: Instant,
+    ) -> CooldownInfo {
+        self.info_in(spell_id, item_entry, item_category, spell, now)
+    }
+
+    /// [`Self::not_ready`] over [`Self::item_info`]: an item press's query.
+    pub fn item_not_ready(
+        &self,
+        spell_id: u32,
+        item_entry: u32,
+        item_category: u32,
+        spell: Option<&SpellDisplay>,
+        now: Instant,
+    ) -> bool {
+        let info = self.info_in(spell_id, item_entry, item_category, spell, now);
+        info.remaining_ms > 0
+    }
+
+    fn info_in(
+        &self,
+        spell_id: u32,
+        item_entry: u32,
+        item_category: u32,
+        spell: Option<&SpellDisplay>,
+        now: Instant,
+    ) -> CooldownInfo {
         let mut best = CooldownInfo {
             start: now,
             remaining_ms: 0,
@@ -524,7 +562,10 @@ impl Cooldowns {
         if spell.is_some_and(|s| s.cooldown_query_excluded()) {
             return best;
         }
-        let category = spell.map_or(0, |s| s.category);
+        let category = match item_category {
+            0 => spell.map_or(0, |s| s.category),
+            c => c,
+        };
         let start_recovery_category = spell.map_or(0, |s| s.start_recovery_category);
         let mut consider = |timer: &Timer, remaining: Duration, enabled: bool| {
             let remaining_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;

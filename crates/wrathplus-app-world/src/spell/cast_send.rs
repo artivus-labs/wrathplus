@@ -539,11 +539,11 @@ fn send_spell_cast(
     // a spell press queries (spell, 0) and refuses NOT_READY. The GCD rides the same query,
     // matched on `StartRecoveryCategory`. Local, because the server's NOT_READY fail clears the
     // running GCD.
-    let queried_item = match commit {
-        CastCommit::Item { entry, .. } => entry,
-        CastCommit::Spell | CastCommit::Pet { .. } => 0,
+    let (queried_item, category) = match commit {
+        CastCommit::Item { entry, .. } => (entry, items.use_category(entry, spell_id)),
+        CastCommit::Spell | CastCommit::Pet { .. } => (0, 0),
     };
-    if cooldowns.not_ready(spell_id, queried_item, def, now) {
+    if cooldowns.item_not_ready(spell_id, queried_item, category, def, now) {
         debug!("ui_action: cast {spell_id} refused locally — not ready (the validator's rung 1)");
         // The one packet a local refusal sends (`0x609576–0x60960f`, spell leg only): a running
         // repeat with AttributesEx3 0x400000 (wand Shoot) gets `CMSG_CANCEL_CAST`, then the local

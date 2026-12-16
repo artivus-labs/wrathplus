@@ -392,20 +392,12 @@ fn resolve_self_res(
     })
 }
 
-/// The sickness a spirit-healer res applies at `level`, per vmangos `Player::ResurrectPlayer`:
-/// none below 11, `level - 10` minutes through 19, 10 minutes from 20. Worded with `GENERIC_MIN`,
-/// the minute arm of the reference's formatter (`0x51a3a0` into `0x52fa50`).
-///
-/// Deviation: the minutes come from the server's table, not from spell 15007's `Spell.dbc`
-/// duration, because the aura the server applies is what the dialog must warn about.
+/// `GetResSicknessDuration` (`0x6118c0`): spell 15007's `SpellDuration.dbc` row at `level` (minus 10
+/// minutes, plus one a level, capped at 10; `ChrRaces.dbc` names 15007 for every
+/// race), nil under a second, worded by `0x61a9e0` with `INT_GENERAL_DURATION`, rounding up.
 fn sickness_duration(level: u32, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let minutes = match level {
-        0..=10 => return None,
-        11..=19 => level - 10,
-        _ => 10,
-    };
-    // `GetText(token, nil, ordinal)`'s plural pick, through the shared primitive.
-    let template = wrathplus_ui::strings::plural("GENERIC_MIN", Some(minutes), get)?;
+    let minutes = level.saturating_sub(10).min(10);
+    let template = get("INT_GENERAL_DURATION_MIN").filter(|_| minutes > 0)?;
     Some(wrathplus_ui::strings::fill(
         &template,
         &[wrathplus_ui::strings::Arg::D(i64::from(minutes))],

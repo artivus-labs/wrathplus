@@ -197,3 +197,15 @@ fn retrieve_corpse_declines_a_pending_offer_first() {
         [ClientCommand::ReclaimCorpse { corpse: 0xC0 }]
     ));
 }
+
+#[test]
+fn sickness_reads_the_general_duration_string_from_level_eleven() {
+    let get = |key: &str| (key == "INT_GENERAL_DURATION_MIN").then(|| "%d m".to_string());
+    let at = |level| sickness_duration(level, &get);
+    assert_eq!((at(10), at(11).as_deref()), (None, Some("1 m")));
+    assert_eq!(
+        (at(19).as_deref(), at(80).as_deref()),
+        (Some("9 m"), Some("10 m"))
+    );
+    assert_eq!(sickness_duration(20, &|_| None), None);
+}
