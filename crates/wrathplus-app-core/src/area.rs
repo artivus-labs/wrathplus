@@ -8,8 +8,8 @@
 //! - The zone is the leaf's single-hop parent (AreaTable field 2, itself when 0).
 //! - The indoor bit is the faces-only down-ray (`0x6a87f0`): the surface below is a WMO face whose
 //!   group lacks MOGP `0x8` EXTERIOR.
-//! - Indoor naming (`0x67e670`): while indoors in the same group the whole updater is skipped
-//!   (`[0x868608]`, `[0x86860c]`). On a change, the whole-WMO row (`0x69d830`) overrides the zone
+//! - Indoor naming (`0x78ec70`): while indoors in the same area and group the whole updater is
+//!   skipped (`0x78eca3`, `[0xadf318]`, `[0xadf324]`). On a change, the whole-WMO row (`0x69d830`) overrides the zone
 //!   slot and nulls the subzone when its name is non-empty and differs from the subzone; an
 //!   unnamed row resolves through its `AreaTableID`, a missing row never overrides. Then the
 //!   group's own row (`0x69d8f0`) refills the subzone. Both are exact-key lookups.
@@ -70,9 +70,11 @@ struct ZoneCache {
     zone_text: String,
     subzone_text: String,
     minimap_text: String,
-    /// `[0x868608]`.
+    /// The indoor bit (`[0xcd85ec]`).
     indoor: bool,
-    /// The previous hit group (`[0x86860c]`, keyed as the module doc's deviation says).
+    /// The previous indoor pass's area (`[0xadf318]`) and group (`[0xadf324]`, keyed as the module
+    /// doc's deviation says).
+    leaf: u32,
     wmo_id: u32,
     wmo_group: u32,
 }
@@ -138,10 +140,7 @@ fn feed_zone_events(
     if let Some((k, group, default)) = world.area_interior_rows() {
         // The client keys `[groupRec+0x7c]`, nonzero-gated; see the module doc's deviation.
         wmo_group = k.group_area_id;
-        if cache.indoor
-            && k.group_area_id != 0
-            && (cache.wmo_id, cache.wmo_group) == (k.wmo_id, wmo_group)
-        {
+        if indoor_unchanged(cache, leaf, k.wmo_id, wmo_group) {
             return;
         }
         cache.wmo_id = k.wmo_id;
@@ -250,7 +249,16 @@ fn feed_zone_events(
     cache.subzone_text = signal.subzone_text;
     cache.minimap_text = minimap_text;
     cache.indoor = signal.indoor;
+    cache.leaf = leaf;
     cache.wmo_group = wmo_group;
+}
+
+/// `0x78eca3`'s skip: the same area and the same group as the last indoor pass. The area counts
+/// because ours can be held from before a teleport while the indoor claim is already new.
+fn indoor_unchanged(cache: &ZoneCache, leaf: u32, wmo_id: u32, group: u32) -> bool {
+    cache.indoor
+        && group != 0
+        && (cache.leaf, cache.wmo_id, cache.wmo_group) == (leaf, wmo_id, group)
 }
 
 /// AreaTable flags `GetZonePVPInfo 0x51ba50` tests, in its order (AzerothCore `AreaFlags`).
@@ -472,6 +480,22 @@ mod tests {
         assert_eq!(
             elect_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
             None
+        );
+
+        // A same-map hearth into an inn: the first indoor pass read the area held from before the
+        // teleport (Thousand Needles, 400). The same room under the inn's area resolves again.
+        let c = ZoneCache {
+            indoor: true,
+            leaf: 400,
+            wmo_id: 7,
+            wmo_group: 3,
+            ..cache(Some(400), "Splintertree Post", "")
+        };
+        assert!(indoor_unchanged(&c, 400, 7, 3));
+        assert!(!indoor_unchanged(&c, 431, 7, 3));
+        assert_eq!(
+            elect_event(&c, &sig(331, "Ashenvale", "Splintertree Post", true)),
+            Some("ZONE_CHANGED_NEW_AREA")
         );
     }
 
