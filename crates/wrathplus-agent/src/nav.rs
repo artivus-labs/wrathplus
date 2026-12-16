@@ -99,6 +99,8 @@ pub(crate) struct Walk {
     pushing: Option<f64>,
     /// Where click-to-move last gained ground and when, for [`walker::stalled`].
     gained: Option<([f32; 3], f64)>,
+    /// A new walk whose first corner is not clicked yet ([`walker::step`]).
+    fresh: bool,
 }
 
 /// One of `AgentPath`'s answers from the realm, kept for the calls that read it.
@@ -492,7 +494,7 @@ fn renew(lua: &mlua::Lua, walk: &mut Walk, then_interact: Option<u64>, ticket: u
     if walk.pushing.take().is_some() {
         let _ = lua.load(PUSH_END).exec();
     }
-    walk.stop = false;
+    (walk.stop, walk.fresh) = (false, true);
     walk.corner = None;
     walk.retried = false;
     walk.replans = 0;

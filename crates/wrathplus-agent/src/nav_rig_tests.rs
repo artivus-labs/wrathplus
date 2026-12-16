@@ -47,6 +47,9 @@ impl Mover for Feet {
         }
         true
     }
+    fn halt(&mut self) {
+        self.busy = false;
+    }
     fn keys(&mut self, chunk: &str) -> bool {
         if self.vm {
             self.keys

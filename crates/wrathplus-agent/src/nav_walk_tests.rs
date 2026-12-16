@@ -85,9 +85,13 @@ fn a_stopped_or_replaced_walk_ignores_the_route_it_no_longer_wants() {
     let mut rig = Rig::in_world();
     rig.lua.load("AgentMoveTo(150, 260, 31)").exec().unwrap();
     rig.realm(&[]);
+    rig.walk();
+    // A click still running ends with the stop, not at its corner.
+    rig.feet.busy = true;
     rig.lua.load("AgentStop()").exec().unwrap();
     rig.walk();
     assert_eq!(rig.status(), "stopped");
+    assert!(!rig.feet.busy);
     rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,10"]);
     rig.walk();
     assert_eq!(rig.status(), "stopped");
@@ -105,6 +109,8 @@ fn a_stopped_or_replaced_walk_ignores_the_route_it_no_longer_wants() {
         ["P 3 - 100.0 200.0 30.0 160.0 260.0 31.0"]
     );
     assert_eq!(rig.status(), "routing");
+    // Its route clicks at once, over a click the walk before it left running.
+    rig.feet.busy = true;
     rig.realm(&["r 3 1 1 c 1000,2000,300 600,600,10"]);
     rig.walk();
     assert_eq!(rig.feet.clicks, [[160.0, 260.0, 31.0]]);

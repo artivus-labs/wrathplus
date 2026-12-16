@@ -438,4 +438,9 @@ impl AutoMove<'_, '_> {
     pub fn rooted(&self) -> bool {
         self.player.modes.rooted
     }
+
+    /// End the click-to-move walk in flight, as the player's own movement key does.
+    pub fn halt(&mut self) {
+        self.approach.stop();
+    }
 }
