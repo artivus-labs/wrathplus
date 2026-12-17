@@ -12,7 +12,7 @@ import {
   scoreSessionDir,
 } from "../../console/server/evals.ts";
 import { createClaudeDriver, type ClaudeQueryFn } from "../src/evals/drivers/claude.ts";
-import { abortCodeFromEndReason, buildEvalMcpEnv, createNudgeBackoff, formatNudge } from "../src/evals/drivers/shared.ts";
+import { abortCodeFromEndReason, buildEvalMcpEnv, createBudgetAllocator, createNudgeBackoff, formatNudge } from "../src/evals/drivers/shared.ts";
 import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
 import { prepareMemberClientHome, runPartyEval, selectPartyMembers, type SpawnedClient } from "../src/evals/party.ts";
 import { runEval } from "../src/evals/runner.ts";
@@ -1541,6 +1541,120 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
       } finally {
         srvE.stop(true);
       }
+    }
+
+    // Part F: Query-local reset followed by two cumulative successes must pair verifiedSessionCost
+    // with the current transcript baseline (`total`), not the run-wide accumulator (`costUsd`).
+    // Also verify sub-minimum dust balance ($0.00004) declines lease instead of rounding above available.
+    const tinyAlloc = createBudgetAllocator(0.00004, 1);
+    expect(tinyAlloc.acquire()).toBeNull();
+
+    const srvF = makeMockClient("Tankpartyb");
+    const seenBudgetsF: Array<number | undefined> = [];
+    let callF = 0;
+    const queryResetThenCumulative: ClaudeQueryFn = ({ options }) => {
+      seenBudgetsF.push(options?.maxBudgetUsd);
+      callF++;
+      const n = callF;
+      return (async function* () {
+        if (n === 1) {
+          yield {
+            type: "assistant",
+            session_id: "sess-reset",
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__client_status" }], usage: { input_tokens: 400, output_tokens: 10 } },
+          } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-reset",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.4,
+            usage: { input_tokens: 400, output_tokens: 10 },
+            modelUsage: { "claude-sonnet": { inputTokens: 400, outputTokens: 10, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.4 } },
+          } as unknown as Parameters<typeof Object>[0];
+        } else if (n === 2) {
+          // Query-local reset (500 < 400 + 500): charges full $0.50 -> run total $0.90, transcript baseline $0.50 / 500 tok.
+          yield {
+            type: "assistant",
+            session_id: "sess-reset",
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }], usage: { input_tokens: 500, output_tokens: 10 } },
+          } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-reset",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.5,
+            usage: { input_tokens: 500, output_tokens: 10 },
+            modelUsage: { "claude-sonnet": { inputTokens: 500, outputTokens: 10, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.5 } },
+          } as unknown as Parameters<typeof Object>[0];
+        } else if (n === 3) {
+          // Cumulative restored (600 >= 500 + 100): delta $0.10 -> run total $1.00, transcript baseline MUST stay $0.60 (not $1.00).
+          yield {
+            type: "assistant",
+            session_id: "sess-reset",
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }], usage: { input_tokens: 100, output_tokens: 10 } },
+          } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-reset",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.6,
+            usage: { input_tokens: 100, output_tokens: 10 },
+            modelUsage: { "claude-sonnet": { inputTokens: 600, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.6 } },
+          } as unknown as Parameters<typeof Object>[0];
+        } else if (n === 4) {
+          // Second cumulative success (1000 >= 600 + 400): delta $0.40 ($1.00 - $0.60) -> run total $1.40, leaving $0.10 for Q5.
+          yield {
+            type: "assistant",
+            session_id: "sess-reset",
+            message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }], usage: { input_tokens: 400, output_tokens: 10 } },
+          } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-reset",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 1.0,
+            usage: { input_tokens: 400, output_tokens: 10 },
+            modelUsage: { "claude-sonnet": { inputTokens: 1000, outputTokens: 30, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 1.0 } },
+          } as unknown as Parameters<typeof Object>[0];
+        } else {
+          // Q5 receives the exact remaining $0.10 lease and stops on error_max_budget_usd.
+          yield {
+            type: "result",
+            session_id: "sess-reset",
+            subtype: "error_max_budget_usd",
+            is_error: true,
+            total_cost_usd: 1.1,
+            usage: { input_tokens: 50, output_tokens: 5 },
+            modelUsage: { "claude-sonnet": { inputTokens: 1050, outputTokens: 35, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 1.1 } },
+          } as unknown as Parameters<typeof Object>[0];
+        }
+      })();
+    };
+
+    try {
+      const resF = await runEval({
+        home: makeTmp(),
+        evalId: DEADMINES_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        url: `http://127.0.0.1:${srvF.port}`,
+        token: "tok-f",
+        character: "Tankpartyb",
+        allowExisting: true,
+        maxCostUsd: 1.5,
+        pollMs: 500,
+        drivers: { claude: createClaudeDriver({ queryFn: queryResetThenCumulative, nudgeBaseMs: 5, nudgeMaxMs: 5 }) },
+        log: () => {},
+      });
+      expect(seenBudgetsF).toEqual([1.5, 1.1, 0.6, 0.5, 0.1]);
+      expect(resF.run.costUsd).toBe(1.5);
+      expect(resF.run.endReason).toBe("max-cost");
+    } finally {
+      srvF.stop(true);
     }
   });
 });

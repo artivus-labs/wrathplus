@@ -178,15 +178,14 @@ export function createBudgetAllocator(
       return Math.max(0, totalUsd - spentUsd);
     },
     acquire(): BudgetLease | null {
-      const available = totalUsd - spentUsd - reservedUsd;
-      if (available <= EPS) return null;
+      const cleanAvailable = Math.round((totalUsd - spentUsd - reservedUsd) * 1e6) / 1e6;
+      const MIN_LEASE = 0.0001;
+      if (cleanAvailable < MIN_LEASE) return null;
       const unleasedSlots = Math.max(1, slots - activeLeases);
-      const rawSlice = available / unleasedSlots;
-      const roundedSlice =
-        unleasedSlots === 1
-          ? Math.round(rawSlice * 10_000) / 10_000
-          : Math.floor((rawSlice + 1e-9) * 10_000) / 10_000;
-      const actualReservation = Math.max(0.0001, Math.min(Math.round(available * 10_000) / 10_000, roundedSlice));
+      const rawSlice = cleanAvailable / unleasedSlots;
+      const roundedSlice = Math.floor((rawSlice + 1e-9) * 10_000) / 10_000;
+      const actualReservation = Math.min(cleanAvailable, roundedSlice);
+      if (actualReservation < MIN_LEASE) return null;
       reservedUsd += actualReservation;
       activeLeases++;
       let released = false;

@@ -279,7 +279,7 @@ export function createClaudeDriver(driverOpts: ClaudeDriverOptions = {}): EvalDr
                 }
                 if (reportedModelTokens && !flooredBudgetError) {
                   verifiedSessionTokens = reportedModelTokens;
-                  verifiedSessionCost = carriedForward ? Math.max(total, costUsd) : total;
+                  verifiedSessionCost = total;
                 } else {
                   verifiedSessionTokens = null;
                   verifiedSessionCost = 0;
