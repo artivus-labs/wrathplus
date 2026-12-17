@@ -443,4 +443,14 @@ impl AutoMove<'_, '_> {
     pub fn rooted(&self) -> bool {
         self.player.modes.rooted
     }
+
+    /// Flight granted (`SMSG_MOVE_SET_CAN_FLY`): flying mounts and Icecrown's Spectral Gryphon.
+    pub fn can_fly(&self) -> bool {
+        self.player.modes.can_fly
+    }
+
+    /// Currently airborne in 3D flight (`MOVEMENTFLAG_FLYING`).
+    pub fn flying(&self) -> bool {
+        self.player.flying
+    }
 }

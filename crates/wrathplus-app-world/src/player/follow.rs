@@ -230,6 +230,8 @@ pub(super) fn steer_follow(
     input: FollowInput,
 ) {
     player.auto_forward = false;
+    player.auto_ascend = false;
+    player.auto_descend = false;
     if follow.guid.is_none() {
         return;
     }

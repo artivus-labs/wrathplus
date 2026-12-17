@@ -108,8 +108,17 @@ fn aim(args: &MultiValue, world: &world::Handles) -> Result<(world::Me, [f32; 3]
     Ok((me, target(args, &snapshot)?))
 }
 
-/// Walk to the arguments' target: at once over a local route, or `routing` while the realm is
-/// asked. `Ok(None)`: the realm is already being asked for this very walk.
+/// Whether the player can fly (`CAN_FLY`) and is already airborne (`FLYING`).
+fn flight_state(world: &world::Handles) -> (bool, bool) {
+    world
+        .snapshot
+        .lock()
+        .map_or((false, false), |s| (s.can_fly, s.flying))
+}
+
+/// Walk (or 3D fly when `CAN_FLY` is granted) to the arguments' target: at once over a local
+/// route, or `routing` while the realm is asked. `Ok(None)`: the realm is already being asked for
+/// this very walk.
 fn go(
     lua: &Lua,
     nav: &Handles,
@@ -123,11 +132,41 @@ fn go(
     }
     let ticket = nav.ticket();
     let any_height = !height_given(args);
+    let (can_fly, airborne) = flight_state(world);
+    if can_fly {
+        // Stay on the ground navmesh only for short, level hops while grounded.
+        let flat = super::level(me.pos, to);
+        let short_level = !airborne
+            && flat <= super::FLY_DIRECT_MAX_DIST
+            && (any_height || (to[2] - me.pos[2]).abs() <= super::FLY_DIRECT_MAX_DZ);
+        if short_level {
+            if let Ok(Plan::Ready(route, _) | Plan::Held(route, _, _)) =
+                route_to(nav, me, to, any_height, Purpose::Walk { ticket })
+            {
+                let end_z = route.points.last().map_or(to[2], |p| p[2]);
+                if route.complete && (end_z - me.pos[2]).abs() <= super::FLY_DIRECT_MAX_DZ {
+                    click_to_move(lua);
+                    start(lua, nav, &route, to, then_interact, ticket, false);
+                    return Ok((Some(route), to));
+                }
+            }
+        }
+        let mut resolved = to;
+        if any_height {
+            if let Some(z) = super::local_height(&nav.mesh, me, to) {
+                resolved[2] = z;
+            }
+        }
+        let route = super::flight_route(me.pos, resolved);
+        click_to_move(lua);
+        start(lua, nav, &route, resolved, then_interact, ticket, true);
+        return Ok((Some(route), resolved));
+    }
     let plan = route_to(nav, me, to, any_height, Purpose::Walk { ticket })?;
     click_to_move(lua);
     match plan {
         Plan::Ready(route, _) | Plan::Held(route, _, _) => {
-            start(lua, nav, &route, to, then_interact, ticket);
+            start(lua, nav, &route, to, then_interact, ticket, false);
             Ok((Some(route), to))
         }
         Plan::Asked => {
