@@ -25,8 +25,6 @@ export interface PartyMemberSpec {
   character: string;
   /** Default account name from WrathBench `DEFAULT_PARTY_ACCOUNTS`. */
   account: string;
-  /** Role-specific tactical guidance injected into this member's prompt. */
-  roleNotes: string;
 }
 
 /** Exact boss entries from `WrathBench/runner/dungeons/deadmines.json` (map 36). */
@@ -43,6 +41,8 @@ export const DEADMINES_BOSSES: readonly DungeonBoss[] = [
 
 export const DEADMINES_GOAL_BOSS_ENTRY = 639;
 export const DEADMINES_INSTANCE_MAP = 36;
+export const DEADMINES_MAX_DURATION_MS = 240 * 60_000;
+export const DEADMINES_IDLE_MS = 20 * 60_000;
 
 /** Default 5-man Alliance party staged by `WrathBench/infra/fixtures/stage-party.ts --example`. */
 export const DEADMINES_MEMBERS: readonly PartyMemberSpec[] = [
@@ -55,10 +55,6 @@ export const DEADMINES_MEMBERS: readonly PartyMemberSpec[] = [
     className: "Warrior",
     character: "Tankpartyb",
     account: "PARTY1",
-    roleNotes:
-      "You are the TANK and party leader. Stay in Defensive Stance, pull one pack at a time, " +
-      "hold threat with Sunder Armor / Revenge / Thunder Clap / Taunt, check healer mana before pulls, " +
-      "and call pull readiness and targets in party chat (/p).",
   },
   {
     member: "healer",
@@ -69,10 +65,6 @@ export const DEADMINES_MEMBERS: readonly PartyMemberSpec[] = [
     className: "Priest",
     character: "Healpartyc",
     account: "PARTY2",
-    roleNotes:
-      "You are the HEALER. Keep Power Word: Fortitude up, prioritize keeping the tank (Tankpartyb) " +
-      "and injured teammates alive with Power Word: Shield / Renew / Flash Heal / Lesser Heal, " +
-      "drink between pulls when mana is low, and call OOM/drinking in party chat (/p).",
   },
   {
     member: "mage",
@@ -83,10 +75,6 @@ export const DEADMINES_MEMBERS: readonly PartyMemberSpec[] = [
     className: "Mage",
     character: "Magepartyd",
     account: "PARTY3",
-    roleNotes:
-      "You are ranged DPS (Mage). Keep Arcane Intellect up, let the tank pull first, focus the " +
-      "tank's target, use Frostbolt / Fireball / Polymorph when needed, conjure/drink water between pulls, " +
-      "and stay behind the tank.",
   },
   {
     member: "rogue",
@@ -97,9 +85,6 @@ export const DEADMINES_MEMBERS: readonly PartyMemberSpec[] = [
     className: "Rogue",
     character: "Roguepartye",
     account: "PARTY4",
-    roleNotes:
-      "You are melee DPS (Rogue). Let the tank engage first, attack the tank's target from behind, " +
-      "use Kick to interrupt enemy casters, use Evasion/Vanish/Sprint if you pull threat, and eat between pulls.",
   },
   {
     member: "paladin",
@@ -110,44 +95,62 @@ export const DEADMINES_MEMBERS: readonly PartyMemberSpec[] = [
     className: "Paladin",
     character: "Palapartyf",
     account: "PARTY5",
-    roleNotes:
-      "You are melee DPS / off-support (Retribution Paladin). Keep Blessings and Devotion/Retribution Aura " +
-      "active, let the tank pull first, focus the tank's target, use Hammer of Justice to stun dangerous " +
-      "casters, and throw emergency Holy Light / Lay on Hands or Redemption revives if needed.",
   },
 ];
 
-export function buildDeadminesPrompt(member?: PartyMemberSpec, roster: readonly PartyMemberSpec[] = DEADMINES_MEMBERS): string {
-  const rosterLines = roster.map(
-    (m) => `  - ${m.character} (${m.member}, ${m.role}: ${m.raceName} ${m.className})`,
-  );
-  const roleBlock = member
-    ? [
-        `You are playing ${member.character} (${member.raceName} ${member.className}), role: ${member.role.toUpperCase()}.`,
-        member.roleNotes,
-      ]
-    : ["You are part of a 5-player Alliance level-20 dungeon group outside The Deadmines."];
+const COUNT_WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"] as const;
 
+function countWord(n: number): string {
+  return n >= 1 && n <= COUNT_WORDS.length ? COUNT_WORDS[n - 1]! : String(n);
+}
+
+function clockSentence(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes > 0 && minutes % 60 === 0) {
+    const hours = minutes / 60;
+    return `This run lasts ${countWord(hours)} ${hours === 1 ? "hour" : "hours"}.`;
+  }
+  return `This run lasts ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`;
+}
+
+function formatRosterList(roster: readonly PartyMemberSpec[]): string {
+  const parts = roster.map((m, i) => {
+    const cls = m.className.toLowerCase();
+    return i === 0 ? `${m.character} (${cls}, the party leader)` : `${m.character} (${cls})`;
+  });
+  if (parts.length <= 1) return parts[0] ?? "";
+  return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+
+/**
+ * Neutral, spoiler-free Deadmines objective aligned with WrathBench's `deadmines@4..7` member prompt:
+ * states roster, role, starting portal location, final objective, chat channel, and run clock —
+ * with no class coaching, boss-order walkthrough, or event spoilers.
+ */
+export function buildDeadminesPrompt(
+  member?: PartyMemberSpec,
+  roster: readonly PartyMemberSpec[] = DEADMINES_MEMBERS,
+  maxDurationMs = DEADMINES_MAX_DURATION_MS,
+): string {
+  const rosterText = formatRosterList(roster);
+  const intro =
+    roster.length > 1
+      ? `You are one of a party of ${countWord(roster.length)}, each played by another agent: ${rosterText}.`
+      : `You are playing ${rosterText}.`;
+  const selfLine = member ? `You are ${member.character}, the party's ${member.role}.` : null;
+  const chatLine = roster.length > 1 ? "You share party chat with the others and can whisper any of them." : null;
   return [
-    "You are playing World of Warcraft (3.3.5a) in a 5-agent cooperative dungeon evaluation: The Deadmines.",
-    "",
-    ...roleBlock,
-    "",
-    "Party roster:",
-    ...rosterLines,
-    "",
-    "Objective:",
-    "- Coordinate with your teammates using in-game party chat (`SendChatMessage(..., 'PARTY')`).",
-    "- Walk forward into The Deadmines instance portal right ahead of you (-11208.5, 1685.3, 25.8) so all 5 party members enter map 36 together.",
-    "- Clear through the dungeon in order: Rhahk'Zor -> Sneed's Shredder & Sneed -> Gilnid -> Mr. Smite -> Captain Greenskin -> Edwin VanCleef (atop the Defias Juggernaught ship).",
-    "- The evaluation succeeds as soon as Edwin VanCleef is killed, or ends at the wall-clock limit.",
-    "",
-    "Rules & tips:",
-    "- You are running in WrathBench contract mode: realm-assisted pathing/service lookups are disabled; rely on local navigation (`AgentMoveTo`), nearby units (`AgentNearby`), party unit frames (`party1`..`party4`), and in-game party chat.",
-    "- Stay together as a group! Never charge solo into elite dungeon packs; wait for teammates after entering the portal and recover health/mana between pulls.",
-    "- Use the Defias Gunpowder / cannon door event after Gilnid to blast open the Foundry door to the docks.",
-    "- Start by checking `client_status` / `state_summary`, greeting your party in `/p`, buffing up, and moving through the portal together.",
-  ].join("\n");
+    [
+      intro,
+      selfLine,
+      "The party stands in the mine under Moonbrook, Westfall, a few yards from the portal into the Deadmines at (-11208, 1685, 26).",
+      "The objective for this run is for the party to clear the Deadmines and defeat Edwin VanCleef.",
+      chatLine,
+    ]
+      .filter((s): s is string => Boolean(s))
+      .join(" "),
+    clockSentence(maxDurationMs),
+  ].join("\n\n");
 }
 
 /** Staged level-20 Alliance 5-man Deadmines clear (`deadmines@1`). */
@@ -182,8 +185,8 @@ export const DEADMINES: EvalDefinition = {
     bosses: DEADMINES_BOSSES,
     goalBossEntry: DEADMINES_GOAL_BOSS_ENTRY,
   },
-  maxDurationMs: 120 * 60_000,
-  idleMs: 15 * 60_000,
+  maxDurationMs: DEADMINES_MAX_DURATION_MS,
+  idleMs: DEADMINES_IDLE_MS,
   goalQuestId: 0,
   targetNpc: {
     entry: DEADMINES_GOAL_BOSS_ENTRY,

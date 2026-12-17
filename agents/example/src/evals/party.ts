@@ -764,7 +764,11 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
         watchdogTasks.push(watchdogTask);
 
         try {
-          const promptOverride = buildDeadminesPrompt(client.spec, members);
+          const promptOverride = buildDeadminesPrompt(
+            client.spec,
+            members,
+            options.maxDurationMs ?? evalDef.maxDurationMs,
+          );
           const summary = await runMemberFn({
             home: options.home,
             evalId,
