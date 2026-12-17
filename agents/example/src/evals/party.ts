@@ -4,7 +4,18 @@
 // runs all drivers concurrently with shared boss-kill / victory sync, and cleans up on exit.
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import {
   buildDeadminesPrompt,
@@ -338,7 +349,11 @@ const CLIENT_LOG_RE = /^client(?:\.restart-(\d+))?\.log$/;
 
 /** Preserve every member's `client*.log` files into `logsDir` (mode 0600) before temporary token dirs are wiped.
  *  Never copies bearer tokens, `config.toml`, or symlinks. */
-export function preservePartyClientLogs(spawned: readonly SpawnedClient[], logsDir: string): string[] {
+export function preservePartyClientLogs(
+  spawned: readonly SpawnedClient[],
+  logsDir: string,
+  warn?: (line: string) => void,
+): string[] {
   const saved: string[] = [];
   let dirCreated = false;
   for (const client of spawned) {
@@ -346,7 +361,10 @@ export function preservePartyClientLogs(spawned: readonly SpawnedClient[], logsD
     let entries: string[];
     try {
       entries = readdirSync(client.homeDir);
-    } catch {
+    } catch (err) {
+      warn?.(
+        `[party] warning: could not list client logs for ${client.spec.member}: ${err instanceof Error ? err.message : String(err)}`,
+      );
       continue;
     }
     const matches = entries
@@ -370,8 +388,10 @@ export function preservePartyClientLogs(spawned: readonly SpawnedClient[], logsD
         copyFileSync(src, dst);
         chmodSync(dst, 0o600);
         saved.push(dst);
-      } catch {
-        // Best-effort log preservation.
+      } catch (err) {
+        warn?.(
+          `[party] warning: could not preserve ${client.spec.member}/${name}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
   }
@@ -446,11 +466,18 @@ function spawnMemberClient(
   }
 
   const logPath = join(homeDir, clientLogNameForAttempt(existing?.attempt ?? 1));
-  const proc = Bun.spawn(args, {
-    env,
-    stdout: Bun.file(logPath),
-    stderr: Bun.file(logPath),
-  });
+  const logFd = openSync(logPath, "w", 0o600);
+  chmodSync(logPath, 0o600);
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(args, {
+      env,
+      stdout: logFd,
+      stderr: logFd,
+    });
+  } finally {
+    closeSync(logFd);
+  }
 
   return {
     spec,
@@ -475,6 +502,7 @@ async function keepPartyClient(
   readinessTimeoutMs: number,
   signal: AbortSignal,
   log: (line: string) => void,
+  onTerminalFailure: (reason: string) => void,
 ): Promise<void> {
   const maxRestarts = options.maxClientRestarts ?? 5;
   if (maxRestarts <= 0) return;
@@ -499,8 +527,9 @@ async function keepPartyClient(
     if (restarts >= maxRestarts) {
       log(
         `[party] ${client.spec.character} (${client.spec.member}) ${exited ? "exited" : "dropped to Login"} ` +
-          `after ${maxRestarts} restart(s); stopping reconnect attempts`,
+          `after ${maxRestarts} restart(s) — stopping party`,
       );
+      onTerminalFailure("client-reconnect-exhausted");
       return;
     }
 
@@ -529,6 +558,13 @@ async function keepPartyClient(
         `[party] reconnect spawn ${restarts}/${maxRestarts} for ${client.spec.character} (${client.spec.member}) failed: ` +
           `${err instanceof Error ? err.message : String(err)}`,
       );
+      if (restarts >= maxRestarts) {
+        log(
+          `[party] ${client.spec.character} (${client.spec.member}) exhausted ${maxRestarts} restart(s) — stopping party`,
+        );
+        onTerminalFailure("client-reconnect-exhausted");
+        return;
+      }
       continue;
     }
 
@@ -544,10 +580,12 @@ async function keepPartyClient(
           `${err instanceof Error ? err.message : String(err)}`,
       );
       await stopClientProc(client.proc);
+      if (signal.aborted) return;
       if (restarts >= maxRestarts) {
         log(
-          `[party] ${client.spec.character} (${client.spec.member}) exhausted ${maxRestarts} restart(s); stopping reconnect attempts`,
+          `[party] ${client.spec.character} (${client.spec.member}) exhausted ${maxRestarts} restart(s) — stopping party`,
         );
+        onTerminalFailure("client-reconnect-exhausted");
         return;
       }
     }
@@ -702,6 +740,9 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
         if (sharedAbort.signal.aborted) abortMemberWatchdog();
         else sharedAbort.signal.addEventListener("abort", abortMemberWatchdog, { once: true });
 
+        const onWatchdogFailure = (reason: string) => {
+          if (!sharedAbort.signal.aborted) sharedAbort.abort(reason);
+        };
         const watchdogTask = keepPartyClient(
           client,
           contract,
@@ -711,7 +752,15 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
           readinessTimeoutMs,
           memberWatchdogAbort.signal,
           log,
-        ).catch(() => {});
+          onWatchdogFailure,
+        ).catch((err) => {
+          if (memberWatchdogAbort.signal.aborted) return;
+          log(
+            `[party] client watchdog error for ${client.spec.character} (${client.spec.member}): ` +
+              `${err instanceof Error ? err.message : String(err)} — stopping party`,
+          );
+          onWatchdogFailure("client-watchdog-error");
+        });
         watchdogTasks.push(watchdogTask);
 
         try {
@@ -818,7 +867,7 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     await Promise.allSettled(watchdogTasks);
     await Promise.all(spawned.map((c) => stopClientProc(c.proc)));
     // Preserve member client*.log files (never bearer tokens) before wiping temporary client dirs.
-    const savedLogs = preservePartyClientLogs(spawned, partyLogsDir);
+    const savedLogs = preservePartyClientLogs(spawned, partyLogsDir, log);
     if (savedLogs.length > 0) {
       log(`[party] saved ${savedLogs.length} client log(s) to ${partyLogsDir}`);
     }

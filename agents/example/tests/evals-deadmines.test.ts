@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -1843,140 +1843,327 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     }
   });
 
-  test("party watchdog caps restarts after repeated crashes/failures and cleans up wedged replacements", async () => {
-    const home = makeTmp();
-    let inWorld = true;
-    const srv = Bun.serve({
+  test("party watchdog aborts all active members via externalSignal on exhausted reconnects, finalizes before teardown, and preserves logs", async () => {
+    const makeSummary = (
+      opts: Parameters<NonNullable<Parameters<typeof runPartyEval>[0]["runMemberEval"]>>[0],
+      id: string,
+      name: string,
+    ) => ({
+      run: {
+        id,
+        evalId: DEADMINES_EVAL_ID,
+        lane: "wrathplus" as const,
+        driver: opts.driver,
+        model: opts.model,
+        contract: "wrathbench",
+        autoplay: false,
+        standard: true,
+        status: "failed" as const,
+        endReason: String(opts.externalSignal?.reason ?? "completed"),
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        maxDurationMs: 60_000,
+        agentId: opts.agentId ?? "PARTY1",
+        character: { name, race: "Human", class: "WARRIOR" },
+        turns: 2,
+        toolCalls: 2,
+        costUsd: 0,
+        tokens: { input: 0, output: 0, cacheRead: 0 },
+        hasSession: false,
+      },
+      score: scoreDeadmines(
+        {
+          durationMs: 1000,
+          level: 20,
+          xpGained: 0,
+          moneyGained: 0,
+          deaths: 0,
+          completedQuestIds: [],
+          reachedGoldshire: false,
+          reachedGoldshireAtMs: null,
+          reportTurnedIn: false,
+          reportTurnedInAtMs: null,
+          closestMarshalYards: null,
+          zonesVisited: [1581],
+          areasVisited: [1581],
+          enteredInstance: true,
+          enteredInstanceAtMs: 100,
+          killedBossEntries: [],
+          goalBossKilled: false,
+        },
+        new Date(),
+      ),
+      summaryPath: join(opts.home, "evals", id, "run.json"),
+    });
+
+    const waitAbort = (sig?: AbortSignal): Promise<void> =>
+      new Promise((resolve) => {
+        if (!sig || sig.aborted) return resolve();
+        sig.addEventListener("abort", () => resolve(), { once: true });
+      });
+
+    for (const scenario of ["timeout", "drop-after-success", "spawn-throw", "watchdog-error"] as const) {
+      const home = makeTmp();
+      let healerMode: "in_world" | "login" = "in_world";
+      const tankSrv = Bun.serve({
+        port: 0,
+        fetch(req) {
+          if (new URL(req.url).pathname === "/status") {
+            return Response.json({ state: "InWorld", in_world: true, ui_ready: true, player: { name: "Tankpartyb", level: 20 } });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const healerSrv = Bun.serve({
+        port: 0,
+        fetch(req) {
+          if (new URL(req.url).pathname === "/status") {
+            return healerMode === "in_world"
+              ? Response.json({ state: "InWorld", in_world: true, ui_ready: true, player: { name: "Healpartyc", level: 20 } })
+              : Response.json({ state: "Login", in_world: false, ui_ready: true, player: null });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      const events: string[] = [];
+      let healerSpawns = 0;
+      let healerReconnected = false;
+      let healerKilledBeforeFinalize = false;
+      let tankKilledBeforeFinalize = false;
+      let triggerWatchdogError = false;
+      const finalized = new Set<string>();
+      const seenReasons: Record<string, unknown> = {};
+
+      try {
+        const summary = await runPartyEval({
+          home,
+          driver: "stub",
+          model: "stub",
+          server: "127.0.0.1:3724",
+          realm: "WrathBench",
+          binary: "/bin/true",
+          dataDir: "/tmp",
+          memberFilter: ["tank", "healer"],
+          reconnectPollMs: 25,
+          readinessTimeoutMs: 120,
+          maxClientRestarts: 1,
+          log: (line) => {
+            if (line.includes("reconnected in world: Healpartyc")) healerReconnected = true;
+          },
+          spawnClient: (spec, port, partyClientsRoot, opts, headed, _contract, existing): SpawnedClient => {
+            const isHealer = spec.member === "healer";
+            if (isHealer) {
+              healerSpawns++;
+              if (scenario === "spawn-throw" && existing) {
+                throw new Error("simulated spawn ENOENT");
+              }
+              if (scenario === "drop-after-success" && existing) {
+                healerMode = "in_world";
+              }
+            }
+            const homeDir = existing?.homeDir ?? join(partyClientsRoot, spec.member);
+            const { token, tokenFile } = prepareMemberClientHome(homeDir, { plus: opts.plus, token: existing?.token });
+            const attempt = existing?.attempt ?? 1;
+            writeFileSync(join(homeDir, clientLogNameForAttempt(attempt)), `${spec.member}-attempt-${attempt}\n`, { mode: 0o600 });
+
+            let resolveExit!: (code: number) => void;
+            const exited = new Promise<number>((r) => {
+              resolveExit = r;
+            });
+            let _exitCode: number | null = null;
+            const proc: SpawnedClient["proc"] = {
+              get exitCode() {
+                if (scenario === "watchdog-error" && isHealer && triggerWatchdogError) {
+                  triggerWatchdogError = false;
+                  throw new Error("simulated unexpected watchdog failure");
+                }
+                return _exitCode;
+              },
+              signalCode: null as NodeJS.Signals | null,
+              exited,
+              kill() {
+                if (spec.member === "tank" && !finalized.has("tank")) tankKilledBeforeFinalize = true;
+                if (spec.member === "healer" && attempt === 1 && !finalized.has("healer") && scenario === "timeout") {
+                  // Expected: watchdog stops old healer proc to respawn, NOT final teardown.
+                  healerKilledBeforeFinalize = true;
+                }
+                events.push(`kill:${spec.member}:${attempt}`);
+                if (_exitCode === null) {
+                  _exitCode = 0;
+                  resolveExit(0);
+                }
+              },
+            };
+            const srvPort = isHealer ? healerSrv.port! : tankSrv.port!;
+            return { spec, port, url: `http://127.0.0.1:${srvPort}`, homeDir, tokenFile, token, headed, proc };
+          },
+          runMemberEval: async (opts) => {
+            const member = opts.party!.member;
+            if (member === "healer") {
+              if (scenario === "watchdog-error") {
+                triggerWatchdogError = true;
+              } else {
+                // Drop healer to Login once member evals are running.
+                healerMode = "login";
+              }
+              if (scenario === "drop-after-success") {
+                const deadline = Date.now() + 2_000;
+                while (!healerReconnected && Date.now() < deadline) await Bun.sleep(15);
+                expect(healerReconnected).toBe(true);
+                // Drop a second time after exhausting the single allowed restart.
+                healerMode = "login";
+              }
+            }
+            // Wait strictly on externalSignal (no log polling) — must be aborted by watchdog!
+            await waitAbort(opts.externalSignal);
+            seenReasons[member] = opts.externalSignal?.reason;
+            // Simulate delayed member finalization (session flush / MCP close).
+            await Bun.sleep(40);
+            finalized.add(member);
+            events.push(`finalized:${member}`);
+            return makeSummary(opts, `run-${scenario}-${member}`, opts.character ?? member);
+          },
+        });
+
+        const expectedReason = scenario === "watchdog-error" ? "client-watchdog-error" : "client-reconnect-exhausted";
+        expect(seenReasons.tank).toBe(expectedReason);
+        expect(seenReasons.healer).toBe(expectedReason);
+        expect(finalized.has("tank")).toBe(true);
+        expect(finalized.has("healer")).toBe(true);
+        // Active sibling's client must NEVER be killed before both members finish finalization.
+        expect(tankKilledBeforeFinalize).toBe(false);
+        expect(events.indexOf("finalized:tank")).toBeLessThan(events.indexOf("kill:tank:1"));
+        expect(events.indexOf("finalized:healer")).toBeLessThan(events.indexOf("kill:tank:1"));
+        if (scenario === "timeout") expect(healerKilledBeforeFinalize).toBe(true);
+        expect(healerSpawns).toBe(scenario === "watchdog-error" ? 1 : 2);
+
+        // Logs for both members survive after teardown; token dirs are wiped.
+        const savedDir = join(home, "evals", "party-logs", summary.partyId);
+        expect(existsSync(join(savedDir, "tank.log"))).toBe(true);
+        expect(existsSync(join(savedDir, "healer.log"))).toBe(true);
+        if (scenario !== "spawn-throw" && scenario !== "watchdog-error") {
+          expect(existsSync(join(savedDir, "healer.restart-1.log"))).toBe(true);
+        }
+        expect(existsSync(join(home, "evals", "party-clients", summary.partyId))).toBe(false);
+      } finally {
+        tankSrv.stop(true);
+        healerSrv.stop(true);
+      }
+    }
+
+    // Intentional disable (`maxClientRestarts: 0`) must remain nonfatal even if client drops to Login.
+    const homeDisabled = makeTmp();
+    let disabledMode: "in_world" | "login" = "in_world";
+    const disabledSrv = Bun.serve({
       port: 0,
       fetch(req) {
-        const url = new URL(req.url);
-        if (url.pathname === "/status") {
-          return inWorld
-            ? Response.json({ state: "InWorld", in_world: true, ui_ready: true, player: { name: "Healpartyc", level: 20 } })
+        if (new URL(req.url).pathname === "/status") {
+          return disabledMode === "in_world"
+            ? Response.json({ state: "InWorld", in_world: true, ui_ready: true, player: { name: "Tankpartyb", level: 20 } })
             : Response.json({ state: "Login", in_world: false, ui_ready: true, player: null });
         }
         return new Response("not found", { status: 404 });
       },
     });
-
-    const killedCount = { value: 0 };
-    let spawnCount = 0;
-    let crashFirstProc!: () => void;
-    const logs: string[] = [];
-
     try {
+      let abortedDuringDisabled = false;
       await runPartyEval({
-        home,
+        home: homeDisabled,
         driver: "stub",
         model: "stub",
         server: "127.0.0.1:3724",
         realm: "WrathBench",
         binary: "/bin/true",
         dataDir: "/tmp",
-        memberFilter: ["healer"],
-        basePort: srv.port,
-        reconnectPollMs: 25,
-        readinessTimeoutMs: 120,
-        maxClientRestarts: 2,
-        log: (line) => logs.push(line),
-        spawnClient: (spec, port, partyClientsRoot, opts, headed, _contract, existing): SpawnedClient => {
-          spawnCount++;
-          const attempt = existing?.attempt ?? 1;
-          const homeDir = existing?.homeDir ?? join(partyClientsRoot, spec.member);
-          const { token, tokenFile } = prepareMemberClientHome(homeDir, { plus: opts.plus, token: existing?.token });
+        memberFilter: ["tank"],
+        reconnectPollMs: 20,
+        maxClientRestarts: 0,
+        log: () => {},
+        spawnClient: (spec, port, partyClientsRoot, opts, headed): SpawnedClient => {
+          const homeDir = join(partyClientsRoot, spec.member);
+          const prep = prepareMemberClientHome(homeDir, { plus: opts.plus });
           let resolveExit!: (code: number) => void;
           const exited = new Promise<number>((r) => {
             resolveExit = r;
           });
-          const proc = {
-            exitCode: null as number | null,
-            signalCode: null as NodeJS.Signals | null,
-            exited,
-            kill() {
-              killedCount.value++;
-              if (this.exitCode === null) {
-                this.exitCode = 0;
-                resolveExit(0);
-              }
+          let disabledExitCode: number | null = null;
+          return {
+            spec,
+            port,
+            url: `http://127.0.0.1:${disabledSrv.port!}`,
+            homeDir,
+            tokenFile: prep.tokenFile,
+            token: prep.token,
+            headed,
+            proc: {
+              get exitCode() {
+                return disabledExitCode;
+              },
+              signalCode: null as NodeJS.Signals | null,
+              exited,
+              kill() {
+                if (disabledExitCode === null) {
+                  disabledExitCode = 0;
+                  resolveExit(0);
+                }
+              },
             },
           };
-          if (attempt === 1) {
-            crashFirstProc = () => {
-              proc.exitCode = 1;
-              resolveExit(1);
-            };
-          }
-          return { spec, port, url: `http://127.0.0.1:${srv.port}`, homeDir, tokenFile, token, headed, proc };
         },
         runMemberEval: async (opts) => {
-          // Crash initial process and keep server stuck at Login so both restart attempts time out.
-          inWorld = false;
-          crashFirstProc();
-          const deadline = Date.now() + 3_000;
-          while (!logs.some((l) => l.includes("exhausted 2 restart(s)")) && Date.now() < deadline) {
-            await Bun.sleep(20);
-          }
-          return {
-            run: {
-              id: "run-healer-cap",
-              evalId: DEADMINES_EVAL_ID,
-              lane: "wrathplus",
-              driver: opts.driver,
-              model: opts.model,
-              contract: "wrathbench",
-              autoplay: false,
-              standard: true,
-              status: "failed",
-              endReason: "idle-limit",
-              startedAt: new Date().toISOString(),
-              endedAt: new Date().toISOString(),
-              maxDurationMs: 60_000,
-              agentId: opts.agentId ?? "PARTY2",
-              character: { name: "Healpartyc", race: "Dwarf", class: "PRIEST" },
-              turns: 2,
-              toolCalls: 2,
-              costUsd: 0,
-              tokens: { input: 0, output: 0, cacheRead: 0 },
-              hasSession: false,
-            },
-            score: scoreDeadmines(
-              {
-                durationMs: 1000,
-                level: 20,
-                xpGained: 0,
-                moneyGained: 0,
-                deaths: 1,
-                completedQuestIds: [],
-                reachedGoldshire: false,
-                reachedGoldshireAtMs: null,
-                reportTurnedIn: false,
-                reportTurnedInAtMs: null,
-                closestMarshalYards: null,
-                zonesVisited: [1581],
-                areasVisited: [1581],
-                enteredInstance: true,
-                enteredInstanceAtMs: 100,
-                killedBossEntries: [],
-                goalBossKilled: false,
-              },
-              new Date(),
-            ),
-            summaryPath: join(home, "evals", "run-healer-cap", "run.json"),
-          };
+          disabledMode = "login";
+          await Bun.sleep(80);
+          abortedDuringDisabled = Boolean(opts.externalSignal?.aborted);
+          return makeSummary(opts, "run-disabled-tank", "Tankpartyb");
         },
       });
-
-      // 1 initial spawn + 2 bounded restart attempts (never exceeds maxClientRestarts).
-      expect(spawnCount).toBe(3);
-      expect(logs.some((l) => l.includes("exhausted 2 restart(s)"))).toBe(true);
-      // Both timed-out replacement processes were terminated so no port stays wedged.
-      expect(killedCount.value).toBeGreaterThanOrEqual(2);
+      expect(abortedDuringDisabled).toBe(false);
     } finally {
-      srv.stop(true);
+      disabledSrv.stop(true);
     }
   });
 
-  test("preservePartyClientLogs copies only regular client*.log files (skips tokens, config, symlinks) and runs on readiness failure", async () => {
+  test("real spawnMemberClient shares one mode-0600 FD across stdout and stderr so disconnect stderr is never overwritten", async () => {
+    const tmp = makeTmp();
+    const home = makeTmp();
+    const fakeBin = join(tmp, "fake-wrathplus.sh");
+    writeFileSync(
+      fakeBin,
+      "#!/bin/sh\necho disconnect-reason >&2\necho final-stdout-marker\nexit 1\n",
+      { mode: 0o700 },
+    );
+    chmodSync(fakeBin, 0o700);
+
+    const logs: string[] = [];
+    await expect(
+      runPartyEval({
+        home,
+        driver: "stub",
+        model: "stub",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: fakeBin,
+        dataDir: tmp,
+        memberFilter: ["tank"],
+        readinessTimeoutMs: 3_000,
+        log: (line) => logs.push(line),
+      }),
+    ).rejects.toThrow(/exited early/);
+
+    const partyLogsRoot = join(home, "evals", "party-logs");
+    const partyDirs = readdirSync(partyLogsRoot);
+    expect(partyDirs.length).toBe(1);
+    const savedLog = join(partyLogsRoot, partyDirs[0]!, "tank.log");
+    expect(existsSync(savedLog)).toBe(true);
+    expect(statSync(savedLog).mode & 0o777).toBe(0o600);
+    const content = readFileSync(savedLog, "utf8");
+    expect(content).toContain("disconnect-reason");
+    expect(content).toContain("final-stdout-marker");
+    expect(existsSync(join(home, "evals", "party-clients", partyDirs[0]!))).toBe(false);
+  });
+
+  test("preservePartyClientLogs copies only regular client*.log files, warns on copy failures without leaking tokens, and runs on readiness failure", async () => {
     const tmp = makeTmp();
     const memberHome = join(tmp, "member-home");
     const { token, tokenFile } = prepareMemberClientHome(memberHome, { plus: true, token: "fixed-bearer-token-0123456789abcdef" });
@@ -1991,25 +2178,31 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     symlinkSync(secretFile, join(memberHome, "client.restart-1.log"));
 
     const outDir = join(tmp, "preserved");
-    const saved = preservePartyClientLogs(
-      [
-        {
-          spec: DEADMINES_MEMBERS[1]!,
-          port: 17992,
-          url: "http://127.0.0.1:17992",
-          homeDir: memberHome,
-          tokenFile,
-          token,
-          headed: false,
-          proc: { exitCode: 1, exited: Promise.resolve(1), kill() {} },
-        },
-      ],
-      outDir,
-    );
+    const clientStub: SpawnedClient = {
+      spec: DEADMINES_MEMBERS[1]!,
+      port: 17992,
+      url: "http://127.0.0.1:17992",
+      homeDir: memberHome,
+      tokenFile,
+      token,
+      headed: false,
+      proc: { exitCode: 1, exited: Promise.resolve(1), kill() {} },
+    };
+    const saved = preservePartyClientLogs([clientStub], outDir);
     expect(saved.map((p) => p.split("/").pop())).toEqual(["healer.log", "healer.restart-2.log", "healer.restart-10.log"]);
     expect(existsSync(join(outDir, "healer.restart-1.log"))).toBe(false);
     expect(existsSync(join(outDir, "token"))).toBe(false);
     expect(existsSync(join(outDir, "config.toml"))).toBe(false);
+
+    // Copy failure emits a warning without leaking bearer tokens.
+    const blockedPath = join(tmp, "file-blocking-dir");
+    writeFileSync(blockedPath, "not-a-dir", { mode: 0o600 });
+    const warnings: string[] = [];
+    const failedSaved = preservePartyClientLogs([clientStub], blockedPath, (line) => warnings.push(line));
+    expect(failedSaved).toEqual([]);
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(warnings.some((w) => w.includes("healer/client.log"))).toBe(true);
+    expect(warnings.every((w) => !w.includes(token))).toBe(true);
 
     // Also verify readiness failure still preserves client.log while wiping party-clients/.
     const home = makeTmp();
