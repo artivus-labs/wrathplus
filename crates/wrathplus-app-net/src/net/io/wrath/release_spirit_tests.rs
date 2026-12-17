@@ -25,18 +25,20 @@ const ORDERS: &[(u16, &[u8])] = &[
 
 fn send_order(
     authority: &MovementAuthorityHandle,
-    order: PendingAuthorityOrder,
+    stamped: StampedAuthorityOrder,
     sent: &mut Vec<(u32, Vec<u8>)>,
 ) -> Result<UnsetAckResult> {
     let send = |opcode, body: &[u8]| {
         sent.push((opcode, body.to_vec()));
         Ok(())
     };
-    match order {
+    match stamped.order {
         PendingAuthorityOrder::ForceRoot { order, rooted } => {
-            authority.send_root_ack(order, rooted, 99, send)
+            authority.send_root_ack(order, rooted, stamped.generation, 99, send)
         }
-        PendingAuthorityOrder::Mover(order) => authority.send_mover_ack(order, 99, send),
+        PendingAuthorityOrder::Mover(order) => {
+            authority.send_mover_ack(order, stamped.generation, 99, send)
+        }
         PendingAuthorityOrder::UnsetCanFly(_) => unreachable!(),
     }
 }
@@ -58,8 +60,11 @@ fn release_spirit_defers_post_teleport_orders_until_controller_snap() {
         } else {
             PendingAuthorityOrder::Mover(wrath_authority::decode_mover_order(opcode, body).unwrap())
         };
-        authority.raise_authority_order(pending).unwrap();
-        orders.push(pending);
+        let generation = authority.raise_authority_order(pending).unwrap().unwrap();
+        orders.push(StampedAuthorityOrder {
+            generation,
+            order: pending,
+        });
     }
     let mut sent = Vec::new();
     for &order in &orders[..8] {
@@ -129,14 +134,14 @@ fn teleport_deferral_does_not_admit_unqueued_or_out_of_order_replies() {
     let authority = shared.install(90, 0x421);
     let teleport = wrath_authority::decode_mover_order(ORDERS[8].0, ORDERS[8].1).unwrap();
     let mode = wrath_authority::decode_mover_order(ORDERS[9].0, ORDERS[9].1).unwrap();
-    authority.raise_mover_barrier(teleport).unwrap();
+    let generation = authority.raise_mover_barrier(teleport).unwrap().unwrap();
     assert!(authority
-        .send_mover_ack(mode, 99, |_, _| panic!("unqueued"))
+        .send_mover_ack(mode, generation, 99, |_, _| panic!("unqueued"))
         .is_err());
     authority.raise_mover_barrier(mode).unwrap();
     let root = wrath_authority::decode_force_root(ORDERS[10].1).unwrap();
     authority.raise_root_barrier(root, true).unwrap();
     assert!(authority
-        .send_root_ack(root, true, 99, |_, _| panic!("overtook mode"))
+        .send_root_ack(root, true, generation, 99, |_, _| panic!("overtook mode"))
         .is_err());
 }

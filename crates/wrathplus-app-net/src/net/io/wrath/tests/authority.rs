@@ -12,8 +12,9 @@ fn player_action_authority_requires_current_self_control_but_not_movement_permis
         mover_guid: 0x55,
         counter: 1,
     };
-    old.raise_root_barrier(root, true).unwrap();
-    old.send_root_ack(root, true, 2, |_, _| Ok(())).unwrap();
+    let generation = old.raise_root_barrier(root, true).unwrap().unwrap();
+    old.send_root_ack(root, true, generation, 2, |_, _| Ok(()))
+        .unwrap();
     assert!(old.with_movement_send(|| ()).is_none());
     assert_eq!(
         old.with_player_action(|| 2),
@@ -190,11 +191,11 @@ fn a_vehicle_handed_to_us_is_driven_and_acked_from_its_own_pose() {
         mover_guid: 0x99,
         counter: 1,
     };
-    assert!(authority.raise_root_barrier(root, true).unwrap());
+    let generation = authority.raise_root_barrier(root, true).unwrap().unwrap();
     let mut sent = Vec::new();
     assert_eq!(
         authority
-            .send_root_ack(root, true, 5, |opcode, body| {
+            .send_root_ack(root, true, generation, 5, |opcode, body| {
                 sent.push((opcode, body.to_vec()));
                 Ok(())
             })
@@ -244,12 +245,13 @@ fn a_vehicle_handed_to_us_is_driven_and_acked_from_its_own_pose() {
         .with_on_foot_send(0x88, turning, |_, _| panic!("our body is not the mover"))
         .is_none());
     // An order for a unit we never saw is ignored, not fatal.
-    assert!(!authority
+    assert!(authority
         .raise_unset_barrier(UnsetCanFlyOrder {
             mover_guid: 0x777,
             counter: 2,
         })
-        .unwrap());
+        .unwrap()
+        .is_none());
     // Control returns to our body with its own pose and no root.
     authority.observe_control(0x88, true).unwrap();
     assert_eq!(authority.with_movement_send(|| 1), Some(1));
@@ -286,10 +288,10 @@ fn a_rooted_passenger_keeps_its_deck_and_reports_from_it() {
         mover_guid: 0x89,
         counter: 30,
     };
-    authority.raise_root_barrier(root, true).unwrap();
+    let generation = authority.raise_root_barrier(root, true).unwrap().unwrap();
     let mut sent = Vec::new();
     authority
-        .send_root_ack(root, true, 9, |opcode, body| {
+        .send_root_ack(root, true, generation, 9, |opcode, body| {
             sent.push((opcode, body.to_vec()));
             Ok(())
         })

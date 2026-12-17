@@ -53,9 +53,9 @@ fn cancel_never_revokes_movement_and_server_root_unroot_owns_freezing() {
         mover_guid: 7,
         counter: 1,
     };
-    authority.raise_root_barrier(root, true).unwrap();
+    let generation = authority.raise_root_barrier(root, true).unwrap().unwrap();
     authority
-        .send_root_ack(root, true, 1, |_, _| Ok(()))
+        .send_root_ack(root, true, generation, 1, |_, _| Ok(()))
         .unwrap();
     authority.send_logout_cancel(|| Ok(())).unwrap();
     assert!(authority.logout_event(0x4f, &[]).unwrap().is_none());
@@ -64,9 +64,12 @@ fn cancel_never_revokes_movement_and_server_root_unroot_owns_freezing() {
         mover_guid: 7,
         counter: 2,
     };
-    authority.raise_root_barrier(unroot, false).unwrap();
+    let generation = authority
+        .raise_root_barrier(unroot, false)
+        .unwrap()
+        .unwrap();
     authority
-        .send_root_ack(unroot, false, 2, |_, _| Ok(()))
+        .send_root_ack(unroot, false, generation, 2, |_, _| Ok(()))
         .unwrap();
     assert!(authority.with_movement_send(|| ()).is_some());
     authority.send_logout(|| Ok(())).unwrap();
