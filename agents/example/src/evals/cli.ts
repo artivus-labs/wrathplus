@@ -3,9 +3,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { DEADMINES_EVAL_ID, listEvalRuns, NORTHSHIRE_EVAL_ID, scoreSessionDir, type EvalScore } from "../../../console/server/evals.ts";
+import { DEADMINES_EVAL_ID, getEval, listEvalRuns, NORTHSHIRE_EVAL_ID, scoreSessionDir, type EvalScore } from "../../../console/server/evals.ts";
 import { targets, tokenFor } from "../dashboard.ts";
 import { stateHome, urlOf } from "../manager.ts";
+import { parseAutoRecordCli } from "./auto-record.ts";
 import { DEFAULT_CODEX_MODEL } from "./drivers/codex.ts";
 import { formatPartySummary, runPartyEval } from "./party.ts";
 import { EVAL_DRIVERS, runEval } from "./runner.ts";
@@ -16,11 +17,17 @@ const EVAL_USAGE = `Usage:
   bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                          [--agent <name> | --url <http://127.0.0.1:PORT> --token-file <path>]
                          [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>] [--max-cost-usd <n>]
+                         [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
+                         [--record-on-boss <entry|name|any,...>] [--record-on-boss-kill <entry|name|any,...>]
+                         [--record-seconds <n>] [--record-scale <0.1..1>]
                          [--allow-autoplay] [--allow-existing] [--no-contract] [--effort low|medium|high|max]
   bun run agent eval party [--eval ${DEADMINES_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                            [--server 127.0.0.1:3724] [--realm WrathBench] [--binary <path>] [--data <path>] [--mmaps <path>]
                            [--headed tank,healer] [--plus] [--members tank,healer,...] [--base-port 17991]
-                           [--stage] [--wrathbench-dir <path>] [--minutes 120] [--max-turns <n>] [--max-cost-usd <n>] [--effort low|medium|high|max]`;
+                           [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
+                           [--record-on-boss <entry|name|any,...>] [--record-on-boss-kill <entry|name|any,...>]
+                           [--record-members tank,healer|all] [--record-seconds <n>] [--record-scale <0.1..1>]
+                           [--stage] [--wrathbench-dir <path>] [--minutes 240] [--max-turns <n>] [--max-cost-usd <n>] [--effort low|medium|high|max]`;
 
 function formatScoreTable(score: EvalScore): string {
   const r = score.rubric;
@@ -102,6 +109,14 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
         "allow-autoplay": { type: "boolean" },
         "allow-existing": { type: "boolean" },
         "no-contract": { type: "boolean" },
+        "record-on-start": { type: "boolean" },
+        "record-on-instance": { type: "boolean" },
+        "record-on-area": { type: "string" },
+        "record-on-boss": { type: "string" },
+        "record-on-boss-kill": { type: "string" },
+        "record-members": { type: "string" },
+        "record-seconds": { type: "string" },
+        "record-scale": { type: "string" },
       },
       allowPositionals: false,
     });
@@ -140,10 +155,12 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
 
     const headedMembers = values.headed ? values.headed.split(",").map((s) => s.trim()).filter(Boolean) : [];
     const memberFilter = values.members ? values.members.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const evalId = values.eval ?? DEADMINES_EVAL_ID;
+    const { autoRecord, recordMembers } = parseAutoRecordCli(values, getEval(evalId));
 
     const summary = await runPartyEval({
       home,
-      evalId: values.eval ?? DEADMINES_EVAL_ID,
+      evalId,
       driver,
       model,
       effort,
@@ -162,6 +179,8 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       contract: values["no-contract"] ? null : "wrathbench",
       autoplay: Boolean(values["allow-autoplay"]),
       allowExisting: Boolean(values["allow-existing"]),
+      ...(autoRecord ? { autoRecord } : {}),
+      ...(recordMembers ? { recordMembers } : {}),
       ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
       ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
       ...(maxTurns !== undefined ? { maxTurns } : {}),
@@ -193,6 +212,13 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
         "allow-autoplay": { type: "boolean" },
         "allow-existing": { type: "boolean" },
         "no-contract": { type: "boolean" },
+        "record-on-start": { type: "boolean" },
+        "record-on-instance": { type: "boolean" },
+        "record-on-area": { type: "string" },
+        "record-on-boss": { type: "string" },
+        "record-on-boss-kill": { type: "string" },
+        "record-seconds": { type: "string" },
+        "record-scale": { type: "string" },
       },
       allowPositionals: false,
     });
@@ -232,10 +258,12 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       throw new Error("--max-cost-usd must be > 0");
     }
     const effort = values.effort as "low" | "medium" | "high" | "max" | undefined;
+    const evalId = values.eval ?? NORTHSHIRE_EVAL_ID;
+    const { autoRecord } = parseAutoRecordCli(values, getEval(evalId));
 
     const { run, score } = await runEval({
       home,
-      evalId: values.eval ?? NORTHSHIRE_EVAL_ID,
+      evalId,
       driver,
       model,
       effort,
@@ -246,6 +274,7 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       contract: values["no-contract"] ? null : "wrathbench",
       autoplay: Boolean(values["allow-autoplay"]),
       allowExisting: Boolean(values["allow-existing"]),
+      ...(autoRecord ? { autoRecord } : {}),
       ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
       ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
       ...(maxTurns !== undefined ? { maxTurns } : {}),

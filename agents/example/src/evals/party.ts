@@ -27,6 +27,13 @@ import {
   type PartyMemberSpec,
 } from "../../../console/server/evals.ts";
 import { needsRestart } from "../manager.ts";
+import {
+  createAutoRecordHub,
+  describeAutoRecordTriggers,
+  hasAutoRecordTriggers,
+  selectAutoRecordMembers,
+  type AutoRecordConfig,
+} from "./auto-record.ts";
 import { abortableSleep, abortCodeFromEndReason, createBudgetAllocator } from "./drivers/shared.ts";
 import { EVAL_DRIVERS, runEval, type RunEvalOptions } from "./runner.ts";
 import type { EvalDriver, EvalRunnerSummary } from "./types.ts";
@@ -77,6 +84,10 @@ export interface RunPartyEvalOptions {
   reconnectPollMs?: number;
   /** Maximum automatic client restarts per member after a disconnect or crash (default 5; 0 disables). */
   maxClientRestarts?: number;
+  /** Optional event-triggered automatic MP4 recording config. */
+  autoRecord?: AutoRecordConfig;
+  /** Party members to record when `autoRecord` is set (default: first tank + first healer, or "all"). */
+  recordMembers?: readonly string[];
   /** Optional client spawner override (testing). */
   spawnClient?: (
     spec: PartyMemberSpec,
@@ -451,6 +462,7 @@ function spawnMemberClient(
 
   const env: Record<string, string | undefined> = {
     ...process.env,
+    WOW_ALLOW_ACCOUNT: "1",
     WOW_DATA: options.dataDir,
     WOW_CLIENT_PROFILE: "wrath",
     WOW_LOCALE: "enUS",
@@ -629,6 +641,13 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
   const log = options.log ?? ((line) => console.log(line));
   const contract = options.contract === undefined ? "wrathbench" : options.contract;
   const members = selectPartyMembers(DEADMINES_MEMBERS, options.memberFilter);
+  const recordMemberSet = hasAutoRecordTriggers(options.autoRecord)
+    ? selectAutoRecordMembers(members, options.recordMembers)
+    : null;
+  const autoRecordHub = recordMemberSet ? createAutoRecordHub() : undefined;
+  const watchBossEntries = options.autoRecord
+    ? [...new Set([...(options.autoRecord.bossEntries ?? []), ...(options.autoRecord.bossKillEntries ?? [])])]
+    : undefined;
   const headedSet = new Set((options.headedMembers ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean));
   const basePort = options.basePort ?? 17991;
   const partyId = makePartyId(evalId, options.driver, options.model);
@@ -675,7 +694,8 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     }
     log(
       `[party] launching ${members.length} WrathPlus client(s) for ${partyId} ` +
-        `(server=${options.server}, realm=${options.realm}, headed=[${[...headedSet].join(",") || "none"}]${options.plus ? ", plus" : ""})`,
+        `(server=${options.server}, realm=${options.realm}, headed=[${[...headedSet].join(",") || "none"}]${options.plus ? ", plus" : ""}` +
+        `${recordMemberSet && options.autoRecord ? `, auto-record=[${[...recordMemberSet].join(",")}] on ${describeAutoRecordTriggers(options.autoRecord)}` : ""})`,
     );
     for (let i = 0; i < members.length; i++) {
       if (sharedAbort.signal.aborted) {
@@ -793,6 +813,9 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             partyEventsFile,
             externalSignal: sharedAbort.signal,
             sharedKilledBosses,
+            autoRecord: recordMemberSet?.has(client.spec.member.toLowerCase()) ? options.autoRecord : undefined,
+            autoRecordHub,
+            autoRecordWatchBossEntries: watchBossEntries,
             onCostUpdate: (costUsd) => checkCombinedCost(client.spec.member, costUsd),
             onBossKill: ({ entry, name }) => {
               log(`[party] ${client.spec.character} observed boss kill: ${name} (#${entry})`);
