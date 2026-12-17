@@ -206,11 +206,21 @@ fn casts_log_start_success_and_our_failures() {
         cast_count: Some(1),
     });
     assert_eq!((go[0].event, go[0].dest), (event::SPELL_CAST_SUCCESS, 2));
-    // A ranged-weapon spell's miss is RANGE_MISSED (`0x751beb`); the `0x80` spells log none.
+    // A ranged-weapon spell's cast miss is RANGE_MISSED (`0x751beb`) and its direct hit
+    // RANGE_DAMAGE (`0x751cd4`); a tick and a proc's resist keep theirs. The `0x80` spells log none.
+    let cases = [
+        (event::SPELL_MISSED, Some(AuraGate::CastMiss)),
+        (event::SPELL_DAMAGE, None),
+        (event::SPELL_PERIODIC_DAMAGE, None),
+        (event::SPELL_MISSED, None),
+    ];
+    let events = |d: &_| cases.map(|(e, a)| super::miss::ranged_event(e, a, d));
     let mut shot = wrathplus_formats::SpellDisplay::default();
-    assert_eq!(super::miss::cast_miss_event(&shot), event::SPELL_MISSED);
+    assert_eq!(events(&shot), cases.map(|(e, _)| e));
     (shot.attributes_ex3, shot.attributes_ex2) = (0x8000, 0x80);
-    assert_eq!(super::miss::cast_miss_event(&shot), event::RANGE_MISSED);
+    let ranged = [event::RANGE_MISSED, event::RANGE_DAMAGE];
+    assert_eq!(events(&shot)[..2], ranged);
+    assert_eq!(events(&shot)[2..], cases.map(|(e, _)| e)[2..]);
     assert!(!super::miss::cast_miss_logged(&shot));
     // The cast's own miss list (`0x80ea7f`): each typed row is `SPELL_MISSED` from the caster.
     let mut log = NativeCombatLog::default();
