@@ -27,8 +27,9 @@ import { loadAttached } from "../agent-config.ts";
 import { acquireClientLock, canonicalClientUrl, clearRunning, loadAgents, markRunning, runningOf, urlOf } from "../manager.ts";
 import { claudeDriver } from "./drivers/claude.ts";
 import { codexDriver } from "./drivers/codex.ts";
+import { createBudgetAllocator } from "./drivers/shared.ts";
 import { stubDriver } from "./drivers/stub.ts";
-import type { DriverProgress, EvalDriver, EvalRunnerSummary } from "./types.ts";
+import type { BudgetAllocator, DriverProgress, EvalDriver, EvalRunnerSummary } from "./types.ts";
 
 export const EVAL_DRIVERS: Readonly<Record<string, EvalDriver>> = {
   stub: stubDriver,
@@ -61,6 +62,12 @@ export interface RunEvalOptions {
   idleMs?: number;
   /** Optional max turns cap (for quick smoke runs). */
   maxTurns?: number;
+  /** Optional per-run USD cost cap; rejected before launch on drivers without USD metering. */
+  maxCostUsd?: number;
+  /** Optional shared budget allocator (used by party launcher to hand out disjoint member slices). */
+  budget?: BudgetAllocator;
+  /** Optional callback notified whenever the driver reports an updated cumulative cost (USD). */
+  onCostUpdate?: (costUsd: number) => void;
   /** Optional character name to create/enter at character select or verify in world. */
   character?: string;
   /** Create a brand-new character at CharSelect (refuses if character already exists). */
@@ -506,6 +513,22 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
   const drivers = options.drivers ?? EVAL_DRIVERS;
   const driver = drivers[options.driver];
   if (!driver) throw new Error(`unknown driver "${options.driver}" (available: ${Object.keys(drivers).join(", ")})`);
+  if (options.maxCostUsd !== undefined) {
+    if (!(Number.isFinite(options.maxCostUsd) && options.maxCostUsd > 0)) {
+      throw new Error("--max-cost-usd must be > 0");
+    }
+    if (!driver.supportsCostBudget) {
+      const supported = Object.values(drivers)
+        .filter((d) => d.supportsCostBudget)
+        .map((d) => d.id);
+      throw new Error(
+        `--max-cost-usd is not supported for driver "${driver.id}" (no live USD cost metering; supported: ${supported.join(", ") || "none"})`,
+      );
+    }
+  }
+  if (options.budget && !driver.supportsCostBudget) {
+    throw new Error(`shared cost budget is not supported for driver "${driver.id}"`);
+  }
 
   const log = options.log ?? ((line) => console.log(line));
   const contract = options.contract === undefined ? "wrathbench" : options.contract;
@@ -945,6 +968,17 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       runRecord.tokens = p.tokens;
       runRecord.hasSession = existsSync(join(sessionDir, "session.json"));
       writeEvalRun(options.home, runRecord);
+      if (typeof p.costUsd === "number" && Number.isFinite(p.costUsd)) {
+        options.onCostUpdate?.(p.costUsd);
+        if (
+          options.maxCostUsd !== undefined &&
+          p.costUsd >= options.maxCostUsd &&
+          !abortController.signal.aborted
+        ) {
+          recordLog(`[eval] cost limit reached ($${p.costUsd.toFixed(2)} >= $${options.maxCostUsd.toFixed(2)})`);
+          triggerStop("max-cost", Math.min(Date.now(), deadlineAtMs));
+        }
+      }
     };
 
     recordLog(
@@ -966,6 +1000,17 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       endReason: string;
       error?: string;
     };
+    const budget =
+      options.budget ??
+      (options.maxCostUsd !== undefined
+        ? createBudgetAllocator(options.maxCostUsd, 1, (spent) => {
+            if (!abortController.signal.aborted) {
+              recordLog(`[eval] cost limit reached ($${spent.toFixed(2)} >= $${options.maxCostUsd!.toFixed(2)})`);
+              triggerStop("max-cost", Math.min(Date.now(), deadlineAtMs));
+            }
+          })
+        : undefined);
+
     const driverEvalDef = options.promptOverride ? { ...evalDef, prompt: options.promptOverride } : evalDef;
     try {
       if (!abortController.signal.aborted) {
@@ -984,6 +1029,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           partyEventsFile: options.partyEventsFile,
           party: options.party,
           maxTurns: options.maxTurns,
+          budget,
           signal: abortController.signal,
           latestScore: () => latestScore,
           onProgress,

@@ -15,12 +15,12 @@ const EVAL_USAGE = `Usage:
   bun run agent eval score <wrath-session-dir> [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}]
   bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                          [--agent <name> | --url <http://127.0.0.1:PORT> --token-file <path>]
-                         [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>]
+                         [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>] [--max-cost-usd <n>]
                          [--allow-autoplay] [--allow-existing] [--no-contract] [--effort low|medium|high|max]
   bun run agent eval party [--eval ${DEADMINES_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                            [--server 127.0.0.1:3724] [--realm WrathBench] [--binary <path>] [--data <path>] [--mmaps <path>]
                            [--headed tank,healer] [--plus] [--members tank,healer,...] [--base-port 17991]
-                           [--stage] [--wrathbench-dir <path>] [--minutes 120] [--max-turns <n>] [--effort low|medium|high|max]`;
+                           [--stage] [--wrathbench-dir <path>] [--minutes 120] [--max-turns <n>] [--max-cost-usd <n>] [--effort low|medium|high|max]`;
 
 function formatScoreTable(score: EvalScore): string {
   const r = score.rubric;
@@ -98,6 +98,7 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
         minutes: { type: "string" },
         "idle-minutes": { type: "string" },
         "max-turns": { type: "string" },
+        "max-cost-usd": { type: "string" },
         "allow-autoplay": { type: "boolean" },
         "allow-existing": { type: "boolean" },
         "no-contract": { type: "boolean" },
@@ -131,6 +132,10 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
     if (minutes !== undefined && !(minutes > 0)) throw new Error("--minutes must be > 0");
     const idleMinutes = values["idle-minutes"] ? Number(values["idle-minutes"]) : undefined;
     const maxTurns = values["max-turns"] ? Number(values["max-turns"]) : undefined;
+    const maxCostUsd = values["max-cost-usd"] ? Number(values["max-cost-usd"]) : undefined;
+    if (maxCostUsd !== undefined && !(Number.isFinite(maxCostUsd) && maxCostUsd > 0)) {
+      throw new Error("--max-cost-usd must be > 0");
+    }
     const effort = values.effort as "low" | "medium" | "high" | "max" | undefined;
 
     const headedMembers = values.headed ? values.headed.split(",").map((s) => s.trim()).filter(Boolean) : [];
@@ -160,6 +165,7 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
       ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
       ...(maxTurns !== undefined ? { maxTurns } : {}),
+      ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     });
 
     console.log("");
@@ -183,6 +189,7 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
         minutes: { type: "string" },
         "idle-minutes": { type: "string" },
         "max-turns": { type: "string" },
+        "max-cost-usd": { type: "string" },
         "allow-autoplay": { type: "boolean" },
         "allow-existing": { type: "boolean" },
         "no-contract": { type: "boolean" },
@@ -220,6 +227,10 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
     if (minutes !== undefined && !(minutes > 0)) throw new Error("--minutes must be > 0");
     const idleMinutes = values["idle-minutes"] ? Number(values["idle-minutes"]) : undefined;
     const maxTurns = values["max-turns"] ? Number(values["max-turns"]) : undefined;
+    const maxCostUsd = values["max-cost-usd"] ? Number(values["max-cost-usd"]) : undefined;
+    if (maxCostUsd !== undefined && !(Number.isFinite(maxCostUsd) && maxCostUsd > 0)) {
+      throw new Error("--max-cost-usd must be > 0");
+    }
     const effort = values.effort as "low" | "medium" | "high" | "max" | undefined;
 
     const { run, score } = await runEval({
@@ -238,6 +249,7 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
       ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
       ...(maxTurns !== undefined ? { maxTurns } : {}),
+      ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
       character: values.character,
       fresh: Boolean(values.fresh),
     });

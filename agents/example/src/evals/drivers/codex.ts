@@ -17,6 +17,7 @@ import { McpStdioClient, type McpCallResult, type McpToolDef } from "./mcp-clien
 import {
   abortableSleep,
   buildEvalMcpEnv,
+  createNudgeBackoff,
   EVAL_MCP_TOOL_SET,
   evalSystemPrompt,
   formatNudge,
@@ -242,6 +243,7 @@ export function createCodexDriver(opts: CodexDriverOptions = {}): EvalDriver {
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
+      const nudgeBackoff = createNudgeBackoff(opts.nudgeDelayMs ?? 2_000, opts.nudgeDelayMs !== undefined ? opts.nudgeDelayMs : 30_000);
       let endReason = "completed";
       let errorMsg: string | undefined;
 
@@ -324,7 +326,7 @@ export function createCodexDriver(opts: CodexDriverOptions = {}): EvalDriver {
               });
             }
             emit();
-            await abortableSleep(opts.nudgeDelayMs ?? 2_000, ctx.signal);
+            await abortableSleep(nudgeBackoff.nextDelayMs(ctx.latestScore()), ctx.signal);
             if (ctx.signal.aborted) break;
             input.push({
               type: "message",
@@ -422,7 +424,7 @@ export function createCodexDriver(opts: CodexDriverOptions = {}): EvalDriver {
             endReason = "goal-complete";
             break;
           }
-          await abortableSleep(opts.nudgeDelayMs ?? 2_000, ctx.signal);
+          await abortableSleep(nudgeBackoff.nextDelayMs(ctx.latestScore()), ctx.signal);
           if (ctx.signal.aborted) break;
           input.push({
             type: "message",
