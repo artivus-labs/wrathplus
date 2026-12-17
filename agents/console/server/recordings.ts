@@ -9,6 +9,7 @@
 // started with under 1 GiB free; ffmpeg is stopped with the recording, and a `.part` left by a
 // crash is swept when the next server starts.
 
+import { spawn as spawnChild } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, renameSync, statfsSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { boundaryOf, CaptureOrder, ConstantRate, type Part, partsOf } from "./mjpeg.ts";
@@ -248,6 +249,106 @@ async function* framesOf(source: Source, asked: { fps: number; scale: number; qu
   }
 }
 
+interface FfmpegProc {
+  write(chunk: Uint8Array): Promise<void>;
+  end(): Promise<void>;
+  kill(): void;
+  readonly exited: Promise<number>;
+  stderrText(): Promise<string>;
+}
+
+const MAX_STDERR_BYTES = 16_384;
+
+/** Spawn ffmpeg in its own process group on POSIX so terminal Ctrl+C (`SIGINT`) to the parent
+ *  does not abort ffmpeg before `stop()` closes stdin and flushes the MP4 moov atom. */
+function spawnFfmpeg(bin: string, args: string[]): FfmpegProc {
+  const detached = process.platform !== "win32";
+  const child = spawnChild(bin, args, {
+    detached,
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  const stdin = child.stdin!;
+  const stderr = child.stderr!;
+  stdin.on("error", () => {
+    // Broken pipe on early ffmpeg exit is surfaced through `exited` and `stderrText`.
+  });
+
+  let stderrBuf = "";
+  stderr.setEncoding("utf8");
+  stderr.on("data", (chunk: string) => {
+    stderrBuf += chunk;
+    if (stderrBuf.length > MAX_STDERR_BYTES) stderrBuf = stderrBuf.slice(-MAX_STDERR_BYTES);
+  });
+
+  let spawnError: string | null = null;
+  const exited = new Promise<number>((resolve) => {
+    let settled = false;
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      resolve(code);
+    };
+    child.on("error", (err) => {
+      spawnError = err.message;
+      finish(1);
+    });
+    child.on("close", (code, signal) => {
+      finish(code ?? (signal ? 128 : 1));
+    });
+  });
+
+  return {
+    write(chunk: Uint8Array): Promise<void> {
+      if (stdin.destroyed || stdin.writableEnded) return Promise.resolve();
+      if (stdin.write(chunk)) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          stdin.off("drain", done);
+          stdin.off("close", done);
+          stdin.off("error", done);
+          resolve();
+        };
+        stdin.on("drain", done);
+        stdin.on("close", done);
+        stdin.on("error", done);
+      });
+    },
+    end(): Promise<void> {
+      if (stdin.destroyed || stdin.writableEnded) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          stdin.off("close", done);
+          stdin.off("error", done);
+          resolve();
+        };
+        stdin.on("close", done);
+        stdin.on("error", done);
+        stdin.end(done);
+      });
+    },
+    kill(): void {
+      if (detached && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {
+          // Process group already gone; fall through to direct kill.
+        }
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    },
+    exited,
+    async stderrText(): Promise<string> {
+      await exited;
+      return stderrBuf || spawnError || "";
+    },
+  };
+}
+
 /** Record `source` into `file` for `options.seconds`, or until stopped or the stream ends. */
 export function startRecording(source: Source, file: string, options: RecordOptions): Recording {
   const fps = Math.min(60, Math.max(1, options.fps ?? 30));
@@ -259,7 +360,7 @@ export function startRecording(source: Source, file: string, options: RecordOpti
   let first: number | null = null;
   let lastArrival = 0;
   let ended: "duration" | "stopped" | "stream" | "error" = "stream";
-  let ffmpeg: ReturnType<typeof Bun.spawn> | null = null;
+  let ffmpeg: FfmpegProc | null = null;
   let killed = false;
   const rate = new ConstantRate(fps);
   let received = 0;
@@ -268,12 +369,12 @@ export function startRecording(source: Source, file: string, options: RecordOpti
 
   const spawn = () => {
     mkdirSync(join(file, ".."), { recursive: true });
-    return Bun.spawn([
-      options.ffmpeg ?? ffmpegBinary() ?? "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+    return spawnFfmpeg(options.ffmpeg ?? ffmpegBinary() ?? "ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-nostdin",
       "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", String(fps), "-i", "pipe:0",
       "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
       "-pix_fmt", "yuv420p", "-r", String(fps), "-movflags", "+faststart", "-f", "mp4", "-y", part,
-    ], { stdin: "pipe", stdout: "ignore", stderr: "pipe" });
+    ]);
   };
 
   const run = async (): Promise<RecordResult> => {
@@ -291,10 +392,8 @@ export function startRecording(source: Source, file: string, options: RecordOpti
         const { fill, take } = rate.place(typeof meta?.time === "number" ? meta.time : performance.now() / 1000);
         if (!take) continue;
         ffmpeg ??= spawn();
-        const stdin = ffmpeg.stdin as import("bun").FileSink;
         const frames = Math.min(fill + 1, maxFrames - (rate.written - fill - 1));
-        for (let i = 0; i < frames; i++) stdin.write(i < frames - 1 && previous ? previous : jpeg);
-        await stdin.flush();
+        for (let i = 0; i < frames; i++) await ffmpeg.write(i < frames - 1 && previous ? previous : jpeg);
         previous = jpeg;
         if (rate.written >= maxFrames) { ended = "duration"; break; }
       }
@@ -313,8 +412,7 @@ export function startRecording(source: Source, file: string, options: RecordOpti
     if (ffmpeg && previous && first !== null && !killed) {
       const end = ended === "duration" ? first + options.seconds * 1000 : performance.now();
       const pad = rate.padTo(Math.min(maxFrames, Math.round(((end - first) / 1000) * fps)));
-      const stdin = ffmpeg.stdin as import("bun").FileSink;
-      for (let i = 0; i < pad; i++) stdin.write(previous);
+      for (let i = 0; i < pad; i++) await ffmpeg.write(previous);
       // From the same two timestamps as the padding, so the frames repeated and `stalled` agree.
       const quiet = Math.max(0, end - lastArrival) / 1000;
       if (quiet * fps > 2) stalled = Math.round(quiet * 10) / 10;
@@ -330,10 +428,10 @@ export function startRecording(source: Source, file: string, options: RecordOpti
       if (existsSync(part)) unlinkSync(part);
       return { file: null, frames, received, seconds: frames / fps, source: from, stalled, error: "stopped and discarded" };
     }
-    await (ffmpeg.stdin as import("bun").FileSink).end();
+    await ffmpeg.end();
     const code = await ffmpeg.exited;
     if (code !== 0 || !existsSync(part)) {
-      const why = (await new Response(ffmpeg.stderr as ReadableStream).text()).trim().split("\n").slice(-3).join(" ");
+      const why = (await ffmpeg.stderrText()).trim().split("\n").slice(-3).join(" ");
       if (existsSync(part)) unlinkSync(part);
       return { file: null, frames, received, seconds: frames / fps, source: from, stalled, error: `ffmpeg failed (${code}): ${why}` };
     }
