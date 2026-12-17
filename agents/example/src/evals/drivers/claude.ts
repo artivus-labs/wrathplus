@@ -18,6 +18,75 @@ export { EVAL_MCP_TOOLS };
 
 export type ClaudeQueryFn = (params: { prompt: string; options?: Options }) => AsyncIterable<SDKMessage>;
 
+interface TokenTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheCreation: number;
+}
+
+const ZERO_TOKENS: TokenTotals = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+
+function sumTokens(t: TokenTotals): number {
+  return t.input + t.output + t.cacheRead + t.cacheCreation;
+}
+
+function modelUsageTokens(raw: unknown): TokenTotals | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const totals: TokenTotals = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+  let sawEntry = false;
+  for (const entry of Object.values(raw as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object") continue;
+    const u = entry as Record<string, unknown>;
+    totals.input += asNumber(u.inputTokens);
+    totals.output += asNumber(u.outputTokens);
+    totals.cacheRead += asNumber(u.cacheReadInputTokens);
+    totals.cacheCreation += asNumber(u.cacheCreationInputTokens);
+    sawEntry = true;
+  }
+  return sawEntry && sumTokens(totals) > 0 ? totals : null;
+}
+
+function resultUsageTokens(raw: unknown): TokenTotals {
+  if (!raw || typeof raw !== "object") return { ...ZERO_TOKENS };
+  const u = raw as Record<string, unknown>;
+  return {
+    input: asNumber(u.input_tokens),
+    output: asNumber(u.output_tokens),
+    cacheRead: asNumber(u.cache_read_input_tokens),
+    cacheCreation: asNumber(u.cache_creation_input_tokens),
+  };
+}
+
+function maxTokens(a: TokenTotals, b: TokenTotals): TokenTotals {
+  return {
+    input: Math.max(a.input, b.input),
+    output: Math.max(a.output, b.output),
+    cacheRead: Math.max(a.cacheRead, b.cacheRead),
+    cacheCreation: Math.max(a.cacheCreation, b.cacheCreation),
+  };
+}
+
+/**
+ * Only treat a resumed query's `total_cost_usd` as carrying forward the prior session baseline
+ * when `modelUsage` token counters explicitly include BOTH the prior verified session totals AND
+ * this invocation's observed tokens. Never infer carry-forward from cost magnitude alone.
+ */
+function hasVerifiedCarryForward(
+  priorTokens: TokenTotals | null,
+  queryTokens: TokenTotals,
+  reportedModelTokens: TokenTotals | null,
+): boolean {
+  if (!priorTokens || !reportedModelTokens) return false;
+  if (sumTokens(priorTokens) <= 0 || sumTokens(queryTokens) <= 0) return false;
+  return (
+    reportedModelTokens.input >= priorTokens.input + queryTokens.input &&
+    reportedModelTokens.output >= priorTokens.output + queryTokens.output &&
+    reportedModelTokens.cacheRead >= priorTokens.cacheRead + queryTokens.cacheRead &&
+    reportedModelTokens.cacheCreation >= priorTokens.cacheCreation + queryTokens.cacheCreation
+  );
+}
+
 export interface ClaudeDriverOptions {
   /** Override SDK `query` function (testing). */
   queryFn?: ClaudeQueryFn;
@@ -43,9 +112,10 @@ export function createClaudeDriver(driverOpts: ClaudeDriverOptions = {}): EvalDr
       let turns = 0;
       let toolCalls = 0;
       let costUsd = 0;
-      // Highest cumulative `total_cost_usd` reported for the active sessionId so resumed queries
-      // carrying prior transcript totals (`sdk.d.ts`: `total_cost_usd`) are never double-counted.
-      let sessionCostHighWater = 0;
+      // Verified prior session baseline (only populated when `modelUsage` token counters are
+      // present, so resumed queries without a verified baseline fail closed on budget accounting).
+      let verifiedSessionCost = 0;
+      let verifiedSessionTokens: TokenTotals | null = null;
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
@@ -126,6 +196,7 @@ export function createClaudeDriver(driverOpts: ClaudeDriverOptions = {}): EvalDr
           let segmentHighWater = 0;
           let segmentIncrementalUsd = 0;
           let hitQueryBudget = false;
+          const queryAssistantTokens: TokenTotals = { ...ZERO_TOKENS };
           try {
             const stream = runQuery({ prompt, options });
             for await (const msg of stream) {
@@ -149,51 +220,69 @@ export function createClaudeDriver(driverOpts: ClaudeDriverOptions = {}): EvalDr
                   }
                 }
                 if (message?.usage) {
-                  inputTokens += asNumber(message.usage.input_tokens);
-                  outputTokens += asNumber(message.usage.output_tokens);
-                  cacheReadTokens += asNumber(message.usage.cache_read_input_tokens);
+                  const inTok = asNumber(message.usage.input_tokens);
+                  const outTok = asNumber(message.usage.output_tokens);
+                  const cacheReadTok = asNumber(message.usage.cache_read_input_tokens);
+                  const cacheCreateTok = asNumber(message.usage.cache_creation_input_tokens);
+                  inputTokens += inTok;
+                  outputTokens += outTok;
+                  cacheReadTokens += cacheReadTok;
+                  queryAssistantTokens.input += inTok;
+                  queryAssistantTokens.output += outTok;
+                  queryAssistantTokens.cacheRead += cacheReadTok;
+                  queryAssistantTokens.cacheCreation += cacheCreateTok;
                 }
                 emit();
               } else if (m.type === "result") {
                 const isBudgetError = m.subtype === "error_max_budget_usd";
                 const total = asNumber(m.total_cost_usd);
-                const priorSessionHighWater = sessionCostHighWater;
+                const reportedModelTokens = modelUsageTokens(m.modelUsage);
+                const queryTokens = maxTokens(queryAssistantTokens, resultUsageTokens(m.usage));
+                const priorVerifiedCost = verifiedSessionCost;
+                const carriedForward =
+                  isResumed &&
+                  segmentHighWater === 0 &&
+                  priorVerifiedCost > 0 &&
+                  total >= priorVerifiedCost &&
+                  hasVerifiedCarryForward(verifiedSessionTokens, queryTokens, reportedModelTokens);
+
                 let delta = 0;
                 if (total > 0) {
-                  if (
-                    isResumed &&
-                    segmentHighWater === 0 &&
-                    priorSessionHighWater > 0 &&
-                    total >= priorSessionHighWater
-                  ) {
-                    // Resumed session carried forward prior transcript spend: count only new spend.
-                    delta = total - priorSessionHighWater;
+                  if (carriedForward) {
+                    // Verified transcript carry-forward via modelUsage token totals: count only new spend.
+                    delta = total - priorVerifiedCost;
                     segmentHighWater = total;
                   } else if (total > segmentHighWater) {
+                    // Query-local (or unverified baseline): fail closed by debiting full reported total.
                     delta = total - segmentHighWater;
                     segmentHighWater = total;
                   }
                 }
+                let flooredBudgetError = false;
                 if (isBudgetError && lease) {
-                  // SDK `maxBudgetUsd` only counts spend since this `query()` started. On
-                  // `error_max_budget_usd`, fail closed: this invocation spent at least its full
-                  // lease (or `total` if a query-local overshoot exceeded the lease), so a resumed
-                  // query without carried-forward transcript totals can never refund spent funds.
+                  // SDK `maxBudgetUsd` counts only spend since this `query()` started. On
+                  // `error_max_budget_usd`, fail closed: debit at least the full lease while
+                  // preserving any larger known query-local overshoot.
                   const impliedIncremental = segmentIncrementalUsd + delta;
                   if (impliedIncremental < lease.limitUsd) {
-                    const queryLocalFloor =
-                      total >= lease.limitUsd && isResumed && total - priorSessionHighWater < lease.limitUsd
+                    flooredBudgetError = true;
+                    const floor =
+                      total >= lease.limitUsd && carriedForward && total - priorVerifiedCost < lease.limitUsd
                         ? total
                         : lease.limitUsd;
-                    delta = Math.max(delta, queryLocalFloor - segmentIncrementalUsd);
+                    delta = Math.max(delta, floor - segmentIncrementalUsd);
                   }
                 }
                 if (delta > 0) {
                   costUsd += delta;
                   segmentIncrementalUsd += delta;
                 }
-                if (total > 0 || delta > 0) {
-                  sessionCostHighWater = Math.max(sessionCostHighWater, total, costUsd);
+                if (reportedModelTokens && !flooredBudgetError) {
+                  verifiedSessionTokens = reportedModelTokens;
+                  verifiedSessionCost = carriedForward ? Math.max(total, costUsd) : total;
+                } else {
+                  verifiedSessionTokens = null;
+                  verifiedSessionCost = 0;
                 }
                 emit();
                 if (m.subtype === "error_max_turns") {

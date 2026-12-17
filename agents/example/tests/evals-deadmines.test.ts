@@ -1067,7 +1067,8 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
         },
       });
 
-    // Part A: Resumed multi-segment totals + long tool loop hitting error_max_budget_usd.
+    // Part A: Verified cumulative multi-segment totals (modelUsage carries prior + current tokens)
+    // + long tool loop hitting error_max_budget_usd.
     const srvA = makeMockClient("Tankpartyb");
     const seenBudgetsA: Array<number | undefined> = [];
     let callA = 0;
@@ -1082,26 +1083,50 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
             session_id: "sess-1",
             message: { content: [{ type: "tool_use", name: "mcp__wrathplus__client_status" }], usage: { input_tokens: 100, output_tokens: 20 } },
           } as unknown as Parameters<typeof Object>[0];
-          yield { type: "result", session_id: "sess-1", subtype: "success", is_error: false, total_cost_usd: 0.4 } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-1",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.4,
+            usage: { input_tokens: 100, output_tokens: 20 },
+            modelUsage: { "claude-sonnet": { inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.4 } },
+          } as unknown as Parameters<typeof Object>[0];
         } else if (thisCall === 2) {
-          // Resumed session carries forward 0.40 -> cumulative 0.65 (incremental 0.25).
+          // Resumed session with verified cumulative modelUsage (100+120=220 in, 20+30=50 out): incremental $0.25.
           expect(options?.resume).toBe("sess-1");
           yield {
             type: "assistant",
             session_id: "sess-1",
             message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }], usage: { input_tokens: 120, output_tokens: 30 } },
           } as unknown as Parameters<typeof Object>[0];
-          yield { type: "result", session_id: "sess-1", subtype: "success", is_error: false, total_cost_usd: 0.65 } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-1",
+            subtype: "success",
+            is_error: false,
+            total_cost_usd: 0.65,
+            usage: { input_tokens: 120, output_tokens: 30 },
+            modelUsage: { "claude-sonnet": { inputTokens: 220, outputTokens: 50, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.65 } },
+          } as unknown as Parameters<typeof Object>[0];
         } else {
-          // Long tool loop inside query 3 stops with error_max_budget_usd at cumulative 1.00 (incremental 0.35).
+          // Long tool loop inside query 3 stops with error_max_budget_usd at verified cumulative $1.00 (incremental $0.35).
           for (let i = 0; i < 4; i++) {
             yield {
               type: "assistant",
               session_id: "sess-1",
-              message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }] },
+              message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }], usage: { input_tokens: 50, output_tokens: 10 } },
             } as unknown as Parameters<typeof Object>[0];
           }
-          yield { type: "result", session_id: "sess-1", subtype: "error_max_budget_usd", is_error: true, total_cost_usd: 1.0 } as unknown as Parameters<typeof Object>[0];
+          yield {
+            type: "result",
+            session_id: "sess-1",
+            subtype: "error_max_budget_usd",
+            is_error: true,
+            total_cost_usd: 1.0,
+            usage: { input_tokens: 200, output_tokens: 40 },
+            modelUsage: { "claude-sonnet": { inputTokens: 420, outputTokens: 90, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 1.0 } },
+          } as unknown as Parameters<typeof Object>[0];
         }
       })();
     };
@@ -1425,6 +1450,97 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     } finally {
       srvD1.stop(true);
       srvD2.stop(true);
+    }
+
+    // Part E: Successful resumed queries without verified carry-forward (both higher $0.50 and
+    // equal $0.40 query-local totals, plus query-local modelUsage that lacks prior tokens) must
+    // debit the full reported total against the budget and never refund spent funds.
+    for (const tc of [
+      { name: "higher-no-modelUsage", q2Cost: 0.5, withLocalModelUsage: false, expectedBudgets: [1, 0.6, 0.1], expectedTotal: 1 },
+      { name: "equal-no-modelUsage", q2Cost: 0.4, withLocalModelUsage: false, expectedBudgets: [1, 0.6, 0.2], expectedTotal: 1 },
+      { name: "higher-query-local-modelUsage", q2Cost: 0.5, withLocalModelUsage: true, expectedBudgets: [1, 0.6, 0.1], expectedTotal: 1 },
+    ]) {
+      const srvE = makeMockClient("Tankpartyb");
+      const seenBudgetsE: Array<number | undefined> = [];
+      let callE = 0;
+      const queryLocalSuccess: ClaudeQueryFn = ({ options }) => {
+        seenBudgetsE.push(options?.maxBudgetUsd);
+        callE++;
+        const n = callE;
+        return (async function* () {
+          if (n === 1) {
+            yield {
+              type: "assistant",
+              session_id: `sess-${tc.name}`,
+              message: { content: [{ type: "tool_use", name: "mcp__wrathplus__client_status" }], usage: { input_tokens: 100, output_tokens: 20 } },
+            } as unknown as Parameters<typeof Object>[0];
+            yield {
+              type: "result",
+              session_id: `sess-${tc.name}`,
+              subtype: "success",
+              is_error: false,
+              total_cost_usd: 0.4,
+              ...(tc.withLocalModelUsage
+                ? {
+                    usage: { input_tokens: 100, output_tokens: 20 },
+                    modelUsage: { "claude-sonnet": { inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.4 } },
+                  }
+                : {}),
+            } as unknown as Parameters<typeof Object>[0];
+          } else if (n === 2) {
+            // Resumed success whose transcript did NOT carry forward prior totals.
+            yield {
+              type: "assistant",
+              session_id: `sess-${tc.name}`,
+              message: { content: [{ type: "tool_use", name: "mcp__wrathplus__run_snippet" }], usage: { input_tokens: 120, output_tokens: 30 } },
+            } as unknown as Parameters<typeof Object>[0];
+            yield {
+              type: "result",
+              session_id: `sess-${tc.name}`,
+              subtype: "success",
+              is_error: false,
+              total_cost_usd: tc.q2Cost,
+              ...(tc.withLocalModelUsage
+                ? {
+                    // Only Q2's own 120/30 tokens (NOT 100+120=220), proving no transcript carry-forward.
+                    usage: { input_tokens: 120, output_tokens: 30 },
+                    modelUsage: { "claude-sonnet": { inputTokens: 120, outputTokens: 30, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: tc.q2Cost } },
+                  }
+                : {}),
+            } as unknown as Parameters<typeof Object>[0];
+          } else {
+            yield {
+              type: "result",
+              session_id: `sess-${tc.name}`,
+              subtype: "error_max_budget_usd",
+              is_error: true,
+              total_cost_usd: options?.maxBudgetUsd ?? 0,
+            } as unknown as Parameters<typeof Object>[0];
+          }
+        })();
+      };
+
+      try {
+        const resE = await runEval({
+          home: makeTmp(),
+          evalId: DEADMINES_EVAL_ID,
+          driver: "claude",
+          model: "sonnet",
+          url: `http://127.0.0.1:${srvE.port}`,
+          token: `tok-${tc.name}`,
+          character: "Tankpartyb",
+          allowExisting: true,
+          maxCostUsd: 1.0,
+          pollMs: 500,
+          drivers: { claude: createClaudeDriver({ queryFn: queryLocalSuccess, nudgeBaseMs: 5, nudgeMaxMs: 5 }) },
+          log: () => {},
+        });
+        expect(seenBudgetsE).toEqual(tc.expectedBudgets);
+        expect(resE.run.costUsd).toBe(tc.expectedTotal);
+        expect(resE.run.endReason).toBe("max-cost");
+      } finally {
+        srvE.stop(true);
+      }
     }
   });
 });

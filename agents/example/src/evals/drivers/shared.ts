@@ -181,8 +181,12 @@ export function createBudgetAllocator(
       const available = totalUsd - spentUsd - reservedUsd;
       if (available <= EPS) return null;
       const unleasedSlots = Math.max(1, slots - activeLeases);
-      const limitUsd = Math.max(0.0001, Math.floor((available / unleasedSlots) * 10_000) / 10_000);
-      const actualReservation = Math.min(available, limitUsd);
+      const rawSlice = available / unleasedSlots;
+      const roundedSlice =
+        unleasedSlots === 1
+          ? Math.round(rawSlice * 10_000) / 10_000
+          : Math.floor((rawSlice + 1e-9) * 10_000) / 10_000;
+      const actualReservation = Math.max(0.0001, Math.min(Math.round(available * 10_000) / 10_000, roundedSlice));
       reservedUsd += actualReservation;
       activeLeases++;
       let released = false;
