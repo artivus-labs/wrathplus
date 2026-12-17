@@ -10,6 +10,7 @@ pub(crate) use mover_event::mover_order_event;
 
 #[path = "wrath/transfer_authority.rs"]
 mod transfer_authority;
+use transfer_authority::{drain_authority_queue, queue_or_send_authority, send_pending_authority};
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -511,7 +512,14 @@ fn run(
                             return Err(error.into());
                         }
                     };
-                    authority.publish_transfer(packet, |event| send(events, event))?;
+                    let generation =
+                        authority.publish_transfer(packet, |event| send(events, event))?;
+                    control
+                        .send(WrathWriterControl::Internal {
+                            epoch,
+                            command: WrathWriterCommand::ClearAuthority { generation },
+                        })
+                        .map_err(|_| anyhow!("Wrath writer stopped"))?;
                 }
                 SMSG_CLIENT_CONTROL_UPDATE => {
                     let (mover, allow_move) = client_control_update(&packet.body)?;
@@ -526,9 +534,9 @@ fn run(
                             return Err(error).context("Wrath SMSG_MOVE_UNSET_CAN_FLY");
                         }
                     };
-                    if !authority.raise_unset_barrier(order)? {
+                    let Some(generation) = authority.raise_unset_barrier(order)? else {
                         continue;
-                    }
+                    };
                     // The controller lands a flier and drops the grant (`0x6ef860` event 0x30).
                     send(
                         events,
@@ -542,7 +550,10 @@ fn run(
                     control
                         .send(WrathWriterControl::Internal {
                             epoch,
-                            command: WrathWriterCommand::UnsetCanFly(order),
+                            command: WrathWriterCommand::Authority(StampedAuthorityOrder {
+                                generation,
+                                order: PendingAuthorityOrder::UnsetCanFly(order),
+                            }),
                         })
                         .map_err(|_| anyhow!("Wrath writer stopped"))?;
                 }
@@ -557,9 +568,9 @@ fn run(
                     };
                     // The reader raises the barrier before enqueue, so no later app movement can
                     // overtake receipt of this server authority order.
-                    if !authority.raise_root_barrier(order, rooted)? {
+                    let Some(generation) = authority.raise_root_barrier(order, rooted)? else {
                         continue;
-                    }
+                    };
                     // The controller stops translating (it may still turn), as a 1.12 root does.
                     send(
                         events,
@@ -573,7 +584,10 @@ fn run(
                     control
                         .send(WrathWriterControl::Internal {
                             epoch,
-                            command: WrathWriterCommand::ForceRoot { order, rooted },
+                            command: WrathWriterCommand::Authority(StampedAuthorityOrder {
+                                generation,
+                                order: PendingAuthorityOrder::ForceRoot { order, rooted },
+                            }),
                         })
                         .map_err(|_| anyhow!("Wrath writer stopped"))?;
                 }
@@ -586,9 +600,9 @@ fn run(
                         }
                     };
                     // Barrier first, as for root: no later app movement may overtake the order.
-                    if !authority.raise_mover_barrier(order)? {
+                    let Some(generation) = authority.raise_mover_barrier(order)? else {
                         continue;
-                    }
+                    };
                     if let Some(event) = mover_order_event(&order) {
                         send(events, event)?;
                     }
@@ -597,7 +611,10 @@ fn run(
                         control
                             .send(WrathWriterControl::Internal {
                                 epoch,
-                                command: WrathWriterCommand::Mover(order),
+                                command: WrathWriterCommand::Authority(StampedAuthorityOrder {
+                                    generation,
+                                    order: PendingAuthorityOrder::Mover(order),
+                                }),
                             })
                             .map_err(|_| anyhow!("Wrath writer stopped"))?;
                     }
@@ -755,13 +772,8 @@ fn dispatch_packet(
 #[derive(Debug)]
 enum WrathWriterCommand {
     Reply(WrathReply),
-    UnsetCanFly(UnsetCanFlyOrder),
-    ForceRoot {
-        order: ForceRootOrder,
-        rooted: bool,
-    },
-    /// A speed, mode, knockback or collision-height order the writer acknowledges itself.
-    Mover(MoverOrder),
+    Authority(StampedAuthorityOrder),
+    ClearAuthority { generation: u64 },
     PoseReady,
 }
 
@@ -839,6 +851,7 @@ struct MovementAuthorityState {
     control_decided: bool,
     ground_pose: Option<OnFootPose>,
     pending_orders: std::collections::VecDeque<PendingAuthorityOrder>,
+    order_generation: u64,
     last_order_counter: Option<u32>,
     rooted: bool,
     taxi_spline: Option<(u32, bool)>,
@@ -927,6 +940,12 @@ enum PendingAuthorityOrder {
     Mover(MoverOrder),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StampedAuthorityOrder {
+    generation: u64,
+    order: PendingAuthorityOrder,
+}
+
 #[derive(Clone)]
 struct MovementAuthorityHandle {
     shared: Arc<MovementAuthority>,
@@ -945,6 +964,7 @@ impl MovementAuthority {
             control_decided: false,
             ground_pose: None,
             pending_orders: std::collections::VecDeque::new(),
+            order_generation: 0,
             last_order_counter: None,
             rooted: false,
             taxi_spline: None,
@@ -1274,18 +1294,18 @@ impl MovementAuthorityHandle {
         Some(result)
     }
 
-    fn raise_unset_barrier(&self, order: UnsetCanFlyOrder) -> Result<bool> {
+    fn raise_unset_barrier(&self, order: UnsetCanFlyOrder) -> Result<Option<u64>> {
         self.raise_authority_order(PendingAuthorityOrder::UnsetCanFly(order))
     }
 
-    fn raise_root_barrier(&self, order: ForceRootOrder, rooted: bool) -> Result<bool> {
+    fn raise_root_barrier(&self, order: ForceRootOrder, rooted: bool) -> Result<Option<u64>> {
         self.raise_authority_order(PendingAuthorityOrder::ForceRoot { order, rooted })
     }
 
-    /// Queue an order behind the barrier. `Ok(false)`: it names a unit we neither drive nor parked,
+    /// Queue an order behind the barrier. `Ok(None)`: it names a unit we neither drive nor parked,
     /// whose ACK AzerothCore would refuse (`guid != m_mover`); it is logged and not queued, but its
     /// counter still advances the session's.
-    fn raise_authority_order(&self, pending: PendingAuthorityOrder) -> Result<bool> {
+    fn raise_authority_order(&self, pending: PendingAuthorityOrder) -> Result<Option<u64>> {
         let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.epoch != self.epoch || state.self_guid != self.self_guid {
             bail!("stale Wrath movement-authority order");
@@ -1318,21 +1338,25 @@ impl MovementAuthorityHandle {
                 "net(wrath): movement order for unknown mover {:#018x} ignored",
                 order.mover_guid
             );
-            return Ok(false);
+            return Ok(None);
         }
         state.pending_orders.push_back(pending);
-        Ok(true)
+        Ok(Some(state.order_generation))
     }
 
     fn send_root_ack(
         &self,
         order: ForceRootOrder,
         rooted: bool,
+        generation: u64,
         timestamp: u32,
         mut send: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<UnsetAckResult> {
         let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.epoch != self.epoch || state.self_guid != self.self_guid {
+        if state.epoch != self.epoch
+            || state.self_guid != self.self_guid
+            || state.order_generation != generation
+        {
             return Ok(UnsetAckResult::Stale);
         }
         let expected = PendingAuthorityOrder::ForceRoot { order, rooted };
@@ -1384,11 +1408,15 @@ impl MovementAuthorityHandle {
     fn send_unset_ack(
         &self,
         order: UnsetCanFlyOrder,
+        generation: u64,
         timestamp: u32,
         send: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<UnsetAckResult> {
         let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.epoch != self.epoch || state.self_guid != self.self_guid {
+        if state.epoch != self.epoch
+            || state.self_guid != self.self_guid
+            || state.order_generation != generation
+        {
             return Ok(UnsetAckResult::Stale);
         }
         let expected = PendingAuthorityOrder::UnsetCanFly(order);
@@ -1425,10 +1453,11 @@ impl MovementAuthorityHandle {
         Ok(UnsetAckResult::Sent)
     }
 
-    fn raise_mover_barrier(&self, order: MoverOrder) -> Result<bool> {
-        if !self.raise_authority_order(PendingAuthorityOrder::Mover(order))? {
-            return Ok(false);
-        }
+    fn raise_mover_barrier(&self, order: MoverOrder) -> Result<Option<u64>> {
+        let Some(generation) = self.raise_authority_order(PendingAuthorityOrder::Mover(order))?
+        else {
+            return Ok(None);
+        };
         // A near teleport ends any flight path: no SPLINE_DONE may follow it.
         if matches!(order, MoverOrder::TeleportNear { .. }) {
             let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1436,7 +1465,7 @@ impl MovementAuthorityHandle {
                 state.taxi_spline = None;
             }
         }
-        Ok(true)
+        Ok(Some(generation))
     }
 
     /// Acknowledge the head speed, mode, knockback or collision-height order from the last pose
@@ -1445,11 +1474,15 @@ impl MovementAuthorityHandle {
     fn send_mover_ack(
         &self,
         order: MoverOrder,
+        generation: u64,
         timestamp: u32,
         send: impl FnOnce(u32, &[u8]) -> Result<()>,
     ) -> Result<UnsetAckResult> {
         let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.epoch != self.epoch || state.self_guid != self.self_guid {
+        if state.epoch != self.epoch
+            || state.self_guid != self.self_guid
+            || state.order_generation != generation
+        {
             return Ok(UnsetAckResult::Stale);
         }
         let expected = PendingAuthorityOrder::Mover(order);
@@ -2013,24 +2046,24 @@ fn writer_loop(
                             WrathWriterCommand::Reply(reply) => {
                                 active.writer.send_raw(reply.opcode, &reply.body)
                             }
-                            WrathWriterCommand::UnsetCanFly(order) => queue_or_send_authority(
+                            WrathWriterCommand::Authority(stamped) => queue_or_send_authority(
                                 active,
-                                PendingAuthorityOrder::UnsetCanFly(order),
+                                stamped,
                                 &mut pending_authority,
                                 &mut pre_self_timeout,
                             ),
-                            WrathWriterCommand::ForceRoot { order, rooted } => queue_or_send_authority(
-                                active,
-                                PendingAuthorityOrder::ForceRoot { order, rooted },
-                                &mut pending_authority,
-                                &mut pre_self_timeout,
-                            ),
-                            WrathWriterCommand::Mover(order) => queue_or_send_authority(
-                                active,
-                                PendingAuthorityOrder::Mover(order),
-                                &mut pending_authority,
-                                &mut pre_self_timeout,
-                            ),
+                            WrathWriterCommand::ClearAuthority { generation } => {
+                                pending_authority.retain(|entry| {
+                                    entry.generation >= generation
+                                        && active
+                                            .authority
+                                            .is_current_order_generation(entry.generation)
+                                });
+                                if pending_authority.is_empty() {
+                                    pre_self_timeout = crossbeam_channel::never();
+                                }
+                                Ok(())
+                            }
                             WrathWriterCommand::PoseReady => {
                                 drain_authority_queue(
                                     &mut pending_authority,
@@ -2093,8 +2126,11 @@ fn writer_loop(
             },
             recv(pre_self_timeout) -> _ => {
                 pre_self_timeout = crossbeam_channel::never();
-                if !pending_authority.is_empty() {
-                    if let Some((epoch, active)) = writer.as_ref() {
+                if let Some((epoch, active)) = writer.as_ref() {
+                    pending_authority.retain(|entry| {
+                        active.authority.is_current_order_generation(entry.generation)
+                    });
+                    if !pending_authority.is_empty() {
                         expire_pre_self_orders(
                             &active.authority,
                             *epoch,
@@ -3491,70 +3527,14 @@ fn send_not_active_mover(active: &mut WrathWriterSwap, command: ClientCommand) -
         .send_raw(wrath_authority::CMSG_MOVE_NOT_ACTIVE_MOVER, &body)
 }
 
-fn send_pending_authority(
-    active: &mut WrathWriterSwap,
-    pending: PendingAuthorityOrder,
-) -> Result<UnsetAckResult> {
-    match pending {
-        PendingAuthorityOrder::UnsetCanFly(order) => send_unset_can_fly(active, order),
-        PendingAuthorityOrder::ForceRoot { order, rooted } => {
-            send_force_root(active, order, rooted)
-        }
-        PendingAuthorityOrder::Mover(order) => send_mover_ack(active, order),
-    }
-}
-
-fn queue_or_send_authority(
-    active: &mut WrathWriterSwap,
-    pending: PendingAuthorityOrder,
-    queue: &mut std::collections::VecDeque<PendingAuthorityOrder>,
-    timeout: &mut Receiver<Instant>,
-) -> Result<()> {
-    // Once a pose or teleport snap is waiting, preserve receipt order without probing later orders.
-    if !queue.is_empty() {
-        if queue.len() == MAX_PENDING_PRE_SELF_ORDERS {
-            bail!("too many Wrath movement orders before self pose");
-        }
-        queue.push_back(pending);
-        return Ok(());
-    }
-    match send_pending_authority(active, pending)? {
-        UnsetAckResult::PendingSelfPose | UnsetAckResult::PendingTeleport => {
-            *timeout = crossbeam_channel::after(PRE_SELF_ORDER_TIMEOUT);
-            queue.push_back(pending);
-        }
-        UnsetAckResult::Sent | UnsetAckResult::Stale => {}
-    }
-    Ok(())
-}
-
-/// Retry only the queued head after a self pose or controller teleport ACK makes progress.
-fn drain_authority_queue(
-    queue: &mut std::collections::VecDeque<PendingAuthorityOrder>,
-    timeout: &mut Receiver<Instant>,
-    mut send: impl FnMut(PendingAuthorityOrder) -> Result<UnsetAckResult>,
-) -> Result<()> {
-    while let Some(&pending) = queue.front() {
-        match send(pending)? {
-            UnsetAckResult::Sent | UnsetAckResult::Stale => {
-                queue.pop_front();
-            }
-            UnsetAckResult::PendingSelfPose | UnsetAckResult::PendingTeleport => break,
-        }
-    }
-    if queue.is_empty() {
-        *timeout = crossbeam_channel::never();
-    }
-    Ok(())
-}
-
 fn send_unset_can_fly(
     active: &mut WrathWriterSwap,
     order: UnsetCanFlyOrder,
+    generation: u64,
 ) -> Result<UnsetAckResult> {
     let authority = active.authority.clone();
     let timestamp = active.clock.now_ms();
-    authority.send_unset_ack(order, timestamp, |body| {
+    authority.send_unset_ack(order, generation, timestamp, |body| {
         active
             .writer
             .send_raw(wrath_authority::CMSG_MOVE_SET_CAN_FLY_ACK, body)
@@ -3565,18 +3545,23 @@ fn send_force_root(
     active: &mut WrathWriterSwap,
     order: ForceRootOrder,
     rooted: bool,
+    generation: u64,
 ) -> Result<UnsetAckResult> {
     let authority = active.authority.clone();
     let timestamp = active.clock.now_ms();
-    authority.send_root_ack(order, rooted, timestamp, |opcode, body| {
+    authority.send_root_ack(order, rooted, generation, timestamp, |opcode, body| {
         active.writer.send_raw(opcode, body)
     })
 }
 
-fn send_mover_ack(active: &mut WrathWriterSwap, order: MoverOrder) -> Result<UnsetAckResult> {
+fn send_mover_ack(
+    active: &mut WrathWriterSwap,
+    order: MoverOrder,
+    generation: u64,
+) -> Result<UnsetAckResult> {
     let authority = active.authority.clone();
     let timestamp = active.clock.now_ms();
-    authority.send_mover_ack(order, timestamp, |opcode, body| {
+    authority.send_mover_ack(order, generation, timestamp, |opcode, body| {
         active.writer.send_raw(opcode, body)
     })
 }
@@ -4301,14 +4286,14 @@ mod tests {
 
         authority.raise_unset_barrier(order).unwrap();
         assert!(authority.with_movement_send(|| ()).is_none());
-        let failed = authority.send_unset_ack(order, 9, |_| bail!("socket failure"));
+        let failed = authority.send_unset_ack(order, 0, 9, |_| bail!("socket failure"));
         assert!(failed.is_err());
         assert!(authority.with_movement_send(|| ()).is_none());
 
         let mut ack = Vec::new();
         assert_eq!(
             authority
-                .send_unset_ack(order, 10, |body| {
+                .send_unset_ack(order, 0, 10, |body| {
                     ack.extend_from_slice(body);
                     Ok(())
                 })
@@ -4332,7 +4317,7 @@ mod tests {
         let sends = AtomicU64::new(0);
         assert_eq!(
             authority
-                .send_unset_ack(order, 1, |_| {
+                .send_unset_ack(order, 0, 1, |_| {
                     sends.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 })
@@ -4347,7 +4332,7 @@ mod tests {
         let mut ack = Vec::new();
         assert_eq!(
             authority
-                .send_unset_ack(order, 2, |body| {
+                .send_unset_ack(order, 0, 2, |body| {
                     ack.extend_from_slice(body);
                     Ok(())
                 })
@@ -4373,7 +4358,7 @@ mod tests {
         };
         stale.raise_unset_barrier(stale_order).unwrap();
         assert_eq!(
-            stale.send_unset_ack(stale_order, 3, |_| Ok(())).unwrap(),
+            stale.send_unset_ack(stale_order, 0, 3, |_| Ok(())).unwrap(),
             UnsetAckResult::Sent
         );
         assert!(stale.with_movement_send(|| ()).is_none());
@@ -4381,7 +4366,7 @@ mod tests {
         let current = shared.install(33, 0x331);
         assert_eq!(
             stale
-                .send_unset_ack(stale_order, 4, |_| panic!("stale ACK sent"))
+                .send_unset_ack(stale_order, 0, 4, |_| panic!("stale ACK sent"))
                 .unwrap(),
             UnsetAckResult::Stale
         );
@@ -4405,7 +4390,7 @@ mod tests {
         let mut opcodes = Vec::new();
         assert_eq!(
             authority
-                .send_root_ack(order, true, 7, |opcode, _| {
+                .send_root_ack(order, true, 0, 7, |opcode, _| {
                     opcodes.push(opcode);
                     Ok(())
                 })
@@ -4421,11 +4406,11 @@ mod tests {
         };
         authority.raise_root_barrier(unroot, false).unwrap();
         assert!(authority
-            .send_root_ack(unroot, false, 8, |_, _| bail!("write failed"))
+            .send_root_ack(unroot, false, 0, 8, |_, _| bail!("write failed"))
             .is_err());
         assert!(authority.with_movement_send(|| ()).is_none());
         authority
-            .send_root_ack(unroot, false, 9, |_, _| Ok(()))
+            .send_root_ack(unroot, false, 0, 9, |_, _| Ok(()))
             .unwrap();
         assert!(authority.with_movement_send(|| ()).is_none());
     }
@@ -4470,7 +4455,7 @@ mod tests {
             .is_none());
         let mut body = Vec::new();
         authority
-            .send_unset_ack(unset, 500, |bytes| {
+            .send_unset_ack(unset, 0, 500, |bytes| {
                 body = bytes.to_vec();
                 Ok(())
             })
@@ -4486,7 +4471,7 @@ mod tests {
         authority.raise_root_barrier(root, true).unwrap();
         let mut packets = Vec::new();
         authority
-            .send_root_ack(root, true, 600, |opcode, body| {
+            .send_root_ack(root, true, 0, 600, |opcode, body| {
                 packets.push((opcode, body.to_vec()));
                 Ok(())
             })
@@ -4552,7 +4537,7 @@ mod tests {
         authority.raise_root_barrier(order, true).unwrap();
         let mut opcodes = Vec::new();
         authority
-            .send_root_ack(order, true, 1, |opcode, _| {
+            .send_root_ack(order, true, 0, 1, |opcode, _| {
                 opcodes.push(opcode);
                 Ok(())
             })
@@ -4585,7 +4570,7 @@ mod tests {
         authority.raise_unset_barrier(unset).unwrap();
         authority.raise_root_barrier(root, true).unwrap();
         assert!(authority
-            .send_root_ack(root, true, 1, |_, _| Ok(()))
+            .send_root_ack(root, true, 0, 1, |_, _| Ok(()))
             .is_err());
         assert!(authority.with_movement_send(|| ()).is_none());
     }
@@ -4647,7 +4632,7 @@ mod tests {
         }
         for (order, rooted) in orders {
             authority
-                .send_root_ack(order, rooted, 1, |_, _| Ok(()))
+                .send_root_ack(order, rooted, 0, 1, |_, _| Ok(()))
                 .unwrap();
             assert!(authority.with_movement_send(|| ()).is_none());
         }
@@ -4664,7 +4649,7 @@ mod tests {
         authority.raise_root_barrier(order, true).unwrap();
         assert_eq!(
             authority
-                .send_root_ack(order, true, 1, |_, _| panic!("pre-self write"))
+                .send_root_ack(order, true, 0, 1, |_, _| panic!("pre-self write"))
                 .unwrap(),
             UnsetAckResult::PendingSelfPose
         );
@@ -4682,7 +4667,7 @@ mod tests {
         authority.raise_root_barrier(order, false).unwrap();
         assert_eq!(
             authority
-                .send_root_ack(order, false, 1, |_, _| panic!("pre-self write"))
+                .send_root_ack(order, false, 0, 1, |_, _| panic!("pre-self write"))
                 .unwrap(),
             UnsetAckResult::PendingSelfPose
         );
@@ -4693,7 +4678,7 @@ mod tests {
         let mut ack = Vec::new();
         assert_eq!(
             authority
-                .send_root_ack(order, false, 2, |opcode, body| {
+                .send_root_ack(order, false, 0, 2, |opcode, body| {
                     ack.push((opcode, body.to_vec()));
                     Ok(())
                 })
@@ -4723,7 +4708,7 @@ mod tests {
         assert!(authority.with_movement_send(|| ()).is_none());
         assert_eq!(
             authority
-                .send_root_ack(order, false, 3, |opcode, _| {
+                .send_root_ack(order, false, 0, 3, |opcode, _| {
                     assert_eq!(opcode, wrath_authority::CMSG_FORCE_MOVE_UNROOT_ACK);
                     Ok(())
                 })
@@ -4741,12 +4726,13 @@ mod tests {
             .observe_self_create(0x341, &test_self_position())
             .unwrap();
         // AzerothCore would refuse its ACK (`guid != m_mover`): logged and not queued.
-        assert!(!authority
+        assert!(authority
             .raise_unset_barrier(UnsetCanFlyOrder {
                 mover_guid: 0x999,
                 counter: 1,
             })
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert_eq!(authority.with_movement_send(|| 1), Some(1));
         assert_eq!(
             authority.shared.state.lock().unwrap().last_order_counter,
@@ -5209,7 +5195,7 @@ mod mover_order_tests {
         let mut sent = Vec::new();
         assert_eq!(
             authority
-                .send_mover_ack(order, 7, |opcode, body| {
+                .send_mover_ack(order, 0, 7, |opcode, body| {
                     sent.push((opcode, body.to_vec()));
                     Ok(())
                 })
@@ -5234,7 +5220,7 @@ mod mover_order_tests {
             counter: 4,
         };
         authority.raise_mover_barrier(walk).unwrap();
-        authority.send_mover_ack(walk, 1, |_, _| Ok(())).unwrap();
+        authority.send_mover_ack(walk, 0, 1, |_, _| Ok(())).unwrap();
         let speed = MoverOrder::Speed {
             kind: SpeedOrderKind::Swim,
             mover_guid: 0x502,
@@ -5244,7 +5230,7 @@ mod mover_order_tests {
         authority.raise_mover_barrier(speed).unwrap();
         let mut flags = 0;
         authority
-            .send_mover_ack(speed, 2, |_, body| {
+            .send_mover_ack(speed, 0, 2, |_, body| {
                 flags = u32::from_le_bytes(body[7..11].try_into().unwrap());
                 Ok(())
             })
@@ -5259,7 +5245,7 @@ mod mover_order_tests {
         authority.raise_mover_barrier(land).unwrap();
         let mut opcode = 0;
         authority
-            .send_mover_ack(land, 3, |sent, body| {
+            .send_mover_ack(land, 0, 3, |sent, body| {
                 opcode = sent;
                 flags = u32::from_le_bytes(body[7..11].try_into().unwrap());
                 Ok(())
@@ -5284,7 +5270,9 @@ mod mover_order_tests {
             Some(SessionEvent::Teleport { counter: 8, .. })
         ));
         // Never acknowledged by the writer itself, and movement stays held.
-        assert!(authority.send_mover_ack(order, 1, |_, _| Ok(())).is_err());
+        assert!(authority
+            .send_mover_ack(order, 0, 1, |_, _| Ok(()))
+            .is_err());
         let authority = installed(0x504);
         let order = MoverOrder::TeleportNear {
             mover_guid: 0x504,
@@ -5369,7 +5357,7 @@ mod mover_order_tests {
         };
         authority.raise_mover_barrier(speed).unwrap();
         authority
-            .send_mover_ack(speed, 56, |_, body| {
+            .send_mover_ack(speed, 0, 56, |_, body| {
                 let mut input = body;
                 let guid = wrathplus_protocol::wire::read_packed_guid(&mut input).unwrap();
                 let mut framed = Vec::new();
@@ -5471,7 +5459,7 @@ mod mover_order_tests {
         authority.raise_root_barrier(root, true).unwrap();
         let mut sent = Vec::new();
         authority
-            .send_root_ack(root, true, 3, |opcode, body| {
+            .send_root_ack(root, true, 0, 3, |opcode, body| {
                 sent.push((opcode, body.to_vec()));
                 Ok(())
             })
@@ -5513,14 +5501,15 @@ mod mover_order_tests {
             })
             .is_err());
         let authority = installed(0x506);
-        assert!(!authority
+        assert!(authority
             .raise_mover_barrier(MoverOrder::Speed {
                 kind: SpeedOrderKind::Walk,
                 mover_guid: 0x999,
                 counter: 10,
                 speed: 2.5,
             })
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert_eq!(authority.with_movement_send(|| 1), Some(1));
     }
 }
