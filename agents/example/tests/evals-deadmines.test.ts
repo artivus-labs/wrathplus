@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -14,7 +14,15 @@ import {
 import { createClaudeDriver, type ClaudeQueryFn } from "../src/evals/drivers/claude.ts";
 import { abortCodeFromEndReason, buildEvalMcpEnv, createBudgetAllocator, createNudgeBackoff, formatNudge } from "../src/evals/drivers/shared.ts";
 import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
-import { prepareMemberClientHome, runPartyEval, selectPartyMembers, type SpawnedClient } from "../src/evals/party.ts";
+import {
+  clientLogNameForAttempt,
+  prepareMemberClientHome,
+  preservePartyClientLogs,
+  runPartyEval,
+  selectPartyMembers,
+  type ReuseMemberClient,
+  type SpawnedClient,
+} from "../src/evals/party.ts";
 import { runEval } from "../src/evals/runner.ts";
 import type { DriverContext, EvalDriver } from "../src/evals/types.ts";
 
@@ -1656,5 +1664,391 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     } finally {
       srvF.stop(true);
     }
+  });
+
+  test("party watchdog restarts clients on Login disconnect reusing port/token and preserves all client logs without tokens", async () => {
+    const home = makeTmp();
+    let mode: "in_world" | "login" = "in_world";
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          if (mode === "login") {
+            return Response.json({ state: "Login", in_world: false, ui_ready: true, player: null });
+          }
+          return Response.json({ state: "InWorld", in_world: true, ui_ready: true, player: { name: "Tankpartyb", level: 20 } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    interface FakeProc {
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      killedWith: string[];
+      exited: Promise<number>;
+      kill(sig?: number | NodeJS.Signals): void;
+    }
+    const procs: FakeProc[] = [];
+    const spawnCalls: Array<{ port: number; existing?: ReuseMemberClient }> = [];
+
+    const makeProc = (): FakeProc => {
+      let resolveExit!: (code: number) => void;
+      const exited = new Promise<number>((r) => {
+        resolveExit = r;
+      });
+      const proc: FakeProc = {
+        exitCode: null,
+        signalCode: null,
+        killedWith: [],
+        exited,
+        kill(sig) {
+          proc.killedWith.push(String(sig ?? "SIGTERM"));
+          if (proc.exitCode === null) {
+            proc.exitCode = 0;
+            resolveExit(0);
+          }
+        },
+      };
+      procs.push(proc);
+      return proc;
+    };
+
+    const logs: string[] = [];
+    try {
+      const summary = await runPartyEval({
+        home,
+        driver: "stub",
+        model: "stub",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        plus: true,
+        memberFilter: ["tank"],
+        basePort: srv.port,
+        reconnectPollMs: 25,
+        readinessTimeoutMs: 3_000,
+        log: (line) => logs.push(line),
+        spawnClient: (spec, port, partyClientsRoot, opts, headed, _contract, existing): SpawnedClient => {
+          spawnCalls.push({ port, existing });
+          const homeDir = existing?.homeDir ?? join(partyClientsRoot, spec.member);
+          const { token, tokenFile } = prepareMemberClientHome(homeDir, { plus: opts.plus, token: existing?.token });
+          const attempt = existing?.attempt ?? 1;
+          writeFileSync(join(homeDir, clientLogNameForAttempt(attempt)), `attempt-${attempt}-log\n`, { mode: 0o600 });
+          if (attempt === 2) {
+            // Replacement client logs back into the world.
+            mode = "in_world";
+          }
+          return {
+            spec,
+            port,
+            url: `http://127.0.0.1:${srv.port}`,
+            homeDir,
+            tokenFile,
+            token,
+            headed,
+            proc: makeProc(),
+          };
+        },
+        runMemberEval: async (opts) => {
+          // Simulate a disconnect back to Login while the member eval is active.
+          mode = "login";
+          const deadline = Date.now() + 3_000;
+          while (spawnCalls.length < 2 && Date.now() < deadline) {
+            await Bun.sleep(20);
+          }
+          // Wait for watchdog to finish waiting for in_world on the restarted client.
+          while (!logs.some((l) => l.includes("reconnected in world: Tankpartyb")) && Date.now() < deadline) {
+            await Bun.sleep(20);
+          }
+          return {
+            run: {
+              id: "run-tank-reconnect",
+              evalId: DEADMINES_EVAL_ID,
+              lane: "wrathplus",
+              driver: opts.driver,
+              model: opts.model,
+              contract: "wrathbench",
+              autoplay: false,
+              standard: true,
+              status: "passed",
+              endReason: "goal-complete",
+              startedAt: new Date().toISOString(),
+              endedAt: new Date().toISOString(),
+              maxDurationMs: 60_000,
+              agentId: opts.agentId ?? "PARTY1",
+              character: { name: "Tankpartyb", race: "Human", class: "WARRIOR" },
+              turns: 5,
+              toolCalls: 5,
+              costUsd: 0,
+              tokens: { input: 0, output: 0, cacheRead: 0 },
+              hasSession: false,
+            },
+            score: scoreDeadmines(
+              {
+                durationMs: 1000,
+                level: 20,
+                xpGained: 0,
+                moneyGained: 0,
+                deaths: 0,
+                completedQuestIds: [],
+                reachedGoldshire: false,
+                reachedGoldshireAtMs: null,
+                reportTurnedIn: false,
+                reportTurnedInAtMs: null,
+                closestMarshalYards: null,
+                zonesVisited: [1581],
+                areasVisited: [1581],
+                enteredInstance: true,
+                enteredInstanceAtMs: 100,
+                killedBossEntries: [639],
+                goalBossKilled: true,
+                goalBossKilledAtMs: 900,
+              },
+              new Date(),
+            ),
+            summaryPath: join(home, "evals", "run-tank-reconnect", "run.json"),
+          };
+        },
+      });
+
+      // Watchdog spawned exactly 1 restart, reusing port, homeDir, token, and tokenFile.
+      expect(spawnCalls.length).toBe(2);
+      expect(spawnCalls[0]!.existing).toBeUndefined();
+      expect(spawnCalls[1]!.port).toBe(srv.port!);
+      expect(spawnCalls[1]!.existing?.attempt).toBe(2);
+      expect(spawnCalls[1]!.existing?.token.length ?? 0).toBeGreaterThanOrEqual(32);
+
+      // Both initial and restarted processes were stopped cleanly (zero leaks).
+      expect(procs.length).toBe(2);
+      expect(procs[0]!.killedWith.length).toBeGreaterThan(0);
+      expect(procs[1]!.killedWith.length).toBeGreaterThan(0);
+
+      // Temporary party-clients directory (containing bearer tokens) was wiped.
+      expect(existsSync(join(home, "evals", "party-clients", summary.partyId))).toBe(false);
+
+      // Both pre-disconnect and post-restart logs were preserved (mode 0600), and NO token/config was copied.
+      const savedDir = join(home, "evals", "party-logs", summary.partyId);
+      expect(existsSync(savedDir)).toBe(true);
+      expect(readdirSync(savedDir).sort()).toEqual(["tank.log", "tank.restart-1.log"]);
+      expect(readFileSync(join(savedDir, "tank.log"), "utf8")).toBe("attempt-1-log\n");
+      expect(readFileSync(join(savedDir, "tank.restart-1.log"), "utf8")).toBe("attempt-2-log\n");
+      expect(statSync(join(savedDir, "tank.log")).mode & 0o777).toBe(0o600);
+      expect(existsSync(join(savedDir, "token"))).toBe(false);
+      expect(existsSync(join(savedDir, "config.toml"))).toBe(false);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("party watchdog caps restarts after repeated crashes/failures and cleans up wedged replacements", async () => {
+    const home = makeTmp();
+    let inWorld = true;
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return inWorld
+            ? Response.json({ state: "InWorld", in_world: true, ui_ready: true, player: { name: "Healpartyc", level: 20 } })
+            : Response.json({ state: "Login", in_world: false, ui_ready: true, player: null });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const killedCount = { value: 0 };
+    let spawnCount = 0;
+    let crashFirstProc!: () => void;
+    const logs: string[] = [];
+
+    try {
+      await runPartyEval({
+        home,
+        driver: "stub",
+        model: "stub",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        memberFilter: ["healer"],
+        basePort: srv.port,
+        reconnectPollMs: 25,
+        readinessTimeoutMs: 120,
+        maxClientRestarts: 2,
+        log: (line) => logs.push(line),
+        spawnClient: (spec, port, partyClientsRoot, opts, headed, _contract, existing): SpawnedClient => {
+          spawnCount++;
+          const attempt = existing?.attempt ?? 1;
+          const homeDir = existing?.homeDir ?? join(partyClientsRoot, spec.member);
+          const { token, tokenFile } = prepareMemberClientHome(homeDir, { plus: opts.plus, token: existing?.token });
+          let resolveExit!: (code: number) => void;
+          const exited = new Promise<number>((r) => {
+            resolveExit = r;
+          });
+          const proc = {
+            exitCode: null as number | null,
+            signalCode: null as NodeJS.Signals | null,
+            exited,
+            kill() {
+              killedCount.value++;
+              if (this.exitCode === null) {
+                this.exitCode = 0;
+                resolveExit(0);
+              }
+            },
+          };
+          if (attempt === 1) {
+            crashFirstProc = () => {
+              proc.exitCode = 1;
+              resolveExit(1);
+            };
+          }
+          return { spec, port, url: `http://127.0.0.1:${srv.port}`, homeDir, tokenFile, token, headed, proc };
+        },
+        runMemberEval: async (opts) => {
+          // Crash initial process and keep server stuck at Login so both restart attempts time out.
+          inWorld = false;
+          crashFirstProc();
+          const deadline = Date.now() + 3_000;
+          while (!logs.some((l) => l.includes("exhausted 2 restart(s)")) && Date.now() < deadline) {
+            await Bun.sleep(20);
+          }
+          return {
+            run: {
+              id: "run-healer-cap",
+              evalId: DEADMINES_EVAL_ID,
+              lane: "wrathplus",
+              driver: opts.driver,
+              model: opts.model,
+              contract: "wrathbench",
+              autoplay: false,
+              standard: true,
+              status: "failed",
+              endReason: "idle-limit",
+              startedAt: new Date().toISOString(),
+              endedAt: new Date().toISOString(),
+              maxDurationMs: 60_000,
+              agentId: opts.agentId ?? "PARTY2",
+              character: { name: "Healpartyc", race: "Dwarf", class: "PRIEST" },
+              turns: 2,
+              toolCalls: 2,
+              costUsd: 0,
+              tokens: { input: 0, output: 0, cacheRead: 0 },
+              hasSession: false,
+            },
+            score: scoreDeadmines(
+              {
+                durationMs: 1000,
+                level: 20,
+                xpGained: 0,
+                moneyGained: 0,
+                deaths: 1,
+                completedQuestIds: [],
+                reachedGoldshire: false,
+                reachedGoldshireAtMs: null,
+                reportTurnedIn: false,
+                reportTurnedInAtMs: null,
+                closestMarshalYards: null,
+                zonesVisited: [1581],
+                areasVisited: [1581],
+                enteredInstance: true,
+                enteredInstanceAtMs: 100,
+                killedBossEntries: [],
+                goalBossKilled: false,
+              },
+              new Date(),
+            ),
+            summaryPath: join(home, "evals", "run-healer-cap", "run.json"),
+          };
+        },
+      });
+
+      // 1 initial spawn + 2 bounded restart attempts (never exceeds maxClientRestarts).
+      expect(spawnCount).toBe(3);
+      expect(logs.some((l) => l.includes("exhausted 2 restart(s)"))).toBe(true);
+      // Both timed-out replacement processes were terminated so no port stays wedged.
+      expect(killedCount.value).toBeGreaterThanOrEqual(2);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("preservePartyClientLogs copies only regular client*.log files (skips tokens, config, symlinks) and runs on readiness failure", async () => {
+    const tmp = makeTmp();
+    const memberHome = join(tmp, "member-home");
+    const { token, tokenFile } = prepareMemberClientHome(memberHome, { plus: true, token: "fixed-bearer-token-0123456789abcdef" });
+    expect(token).toBe("fixed-bearer-token-0123456789abcdef");
+    expect(readFileSync(tokenFile, "utf8")).toBe("fixed-bearer-token-0123456789abcdef");
+
+    writeFileSync(join(memberHome, "client.log"), "boot-error\n", { mode: 0o600 });
+    writeFileSync(join(memberHome, "client.restart-2.log"), "restart-2\n", { mode: 0o600 });
+    writeFileSync(join(memberHome, "client.restart-10.log"), "restart-10\n", { mode: 0o600 });
+    const secretFile = join(tmp, "outside-secret.txt");
+    writeFileSync(secretFile, "do-not-copy\n", { mode: 0o600 });
+    symlinkSync(secretFile, join(memberHome, "client.restart-1.log"));
+
+    const outDir = join(tmp, "preserved");
+    const saved = preservePartyClientLogs(
+      [
+        {
+          spec: DEADMINES_MEMBERS[1]!,
+          port: 17992,
+          url: "http://127.0.0.1:17992",
+          homeDir: memberHome,
+          tokenFile,
+          token,
+          headed: false,
+          proc: { exitCode: 1, exited: Promise.resolve(1), kill() {} },
+        },
+      ],
+      outDir,
+    );
+    expect(saved.map((p) => p.split("/").pop())).toEqual(["healer.log", "healer.restart-2.log", "healer.restart-10.log"]);
+    expect(existsSync(join(outDir, "healer.restart-1.log"))).toBe(false);
+    expect(existsSync(join(outDir, "token"))).toBe(false);
+    expect(existsSync(join(outDir, "config.toml"))).toBe(false);
+
+    // Also verify readiness failure still preserves client.log while wiping party-clients/.
+    const home = makeTmp();
+    let capturedRoot = "";
+    await expect(
+      runPartyEval({
+        home,
+        driver: "stub",
+        model: "stub",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: "/tmp",
+        memberFilter: ["tank"],
+        readinessTimeoutMs: 500,
+        log: () => {},
+        spawnClient: (spec, port, partyClientsRoot, opts, headed): SpawnedClient => {
+          capturedRoot = partyClientsRoot;
+          const homeDir = join(partyClientsRoot, spec.member);
+          const prep = prepareMemberClientHome(homeDir, { plus: opts.plus });
+          writeFileSync(join(homeDir, "client.log"), "fatal startup panic\n", { mode: 0o600 });
+          return {
+            spec,
+            port,
+            url: `http://127.0.0.1:${port}`,
+            homeDir,
+            tokenFile: prep.tokenFile,
+            token: prep.token,
+            headed,
+            proc: { exitCode: 1, exited: Promise.resolve(1), kill() {} },
+          };
+        },
+      }),
+    ).rejects.toThrow(/exited early/);
+
+    expect(existsSync(capturedRoot)).toBe(false);
+    const partyId = capturedRoot.split("/").pop()!;
+    const preservedLog = join(home, "evals", "party-logs", partyId, "tank.log");
+    expect(existsSync(preservedLog)).toBe(true);
+    expect(readFileSync(preservedLog, "utf8")).toBe("fatal startup panic\n");
   });
 });
