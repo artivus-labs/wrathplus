@@ -79,5 +79,8 @@ fn instance_difficulty_reaches_lua_feeds_before_player_difficulty_changed() {
         .non_send_resource_mut::<wrathplus_ui::script::UiScript>()
         .eval("return DIFF_EVENTS")
         .unwrap();
-    assert_eq!(count, 1, "SMSG_INSTANCE_DIFFICULTY fires PLAYER_DIFFICULTY_CHANGED");
+    assert_eq!(
+        count, 1,
+        "SMSG_INSTANCE_DIFFICULTY fires PLAYER_DIFFICULTY_CHANGED"
+    );
 }

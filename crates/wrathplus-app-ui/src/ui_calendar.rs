@@ -88,9 +88,7 @@ impl CalendarCatalog {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_map_difficulties(
-        rows: &[wrathplus_formats::lfg::LfgMapDifficulty],
-    ) -> Self {
+    pub(crate) fn from_map_difficulties(rows: &[wrathplus_formats::lfg::LfgMapDifficulty]) -> Self {
         let mut catalog = Self::default();
         for d in rows {
             catalog
