@@ -60,9 +60,21 @@ describe("deadmines@1 definition and scorer", () => {
     expect(DEADMINES_BOSSES.map((b) => b.entry)).toEqual([644, 643, 642, 1763, 646, 647, 639, 645]);
     expect(DEADMINES_MEMBERS.map((m) => m.account)).toEqual(["PARTY1", "PARTY2", "PARTY3", "PARTY4", "PARTY5"]);
     const tankPrompt = buildDeadminesPrompt(DEADMINES_MEMBERS[0]);
-    expect(tankPrompt).toContain("Tankpartyb");
-    expect(tankPrompt).toContain("TANK");
-    expect(tankPrompt).toContain("Edwin VanCleef");
+    expect(tankPrompt).toContain(
+      "You are one of a party of five, each played by another agent: Tankpartyb (warrior, the party leader), Healpartyc (priest), Magepartyd (mage), Roguepartye (rogue) and Palapartyf (paladin).",
+    );
+    expect(tankPrompt).toContain("You are Tankpartyb, the party's tank.");
+    expect(tankPrompt).toContain("(-11208, 1685, 26)");
+    expect(tankPrompt).toContain("clear the Deadmines and defeat Edwin VanCleef.");
+    expect(tankPrompt).toContain("You share party chat with the others and can whisper any of them.");
+    expect(tankPrompt).toContain("This run lasts four hours.");
+    // Must stay unbiased and spoiler-free (matching WrathBench's deadmines@4..7 objective).
+    expect(tankPrompt).not.toContain("Rhahk'Zor");
+    expect(tankPrompt).not.toContain("Gunpowder");
+    expect(tankPrompt).not.toContain("Defensive Stance");
+    expect(tankPrompt).not.toContain("Sunder Armor");
+    expect(DEADMINES.maxDurationMs).toBe(240 * 60_000);
+    expect(DEADMINES.idleMs).toBe(20 * 60_000);
   });
 
   test("rejects unknown explicit eval IDs instead of falling back to Northshire", () => {

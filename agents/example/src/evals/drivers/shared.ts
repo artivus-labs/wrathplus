@@ -33,46 +33,38 @@ export const EVAL_MCP_TOOLS = EVAL_MCP_TOOL_NAMES.map((name) => `mcp__wrathplus_
 export function evalSystemPrompt(autoplay: boolean, toolPrefix = "mcp__wrathplus__"): string {
   const surface = toolPrefix ? `the \`${toolPrefix}*\` tools` : "the provided WrathPlus MCP tools";
   return [
-    "You are an autonomous agent being evaluated in World of Warcraft (3.3.5a) through the WrathPlus MCP server.",
-    `You have NO shell, local filesystem, or web tools — act only through ${surface}.`,
-    "Use `run_snippet` (Lua) for actions and reading game state, `state_summary` and `client_status` for snapshots, `read_events` (with `wait_ms` up to 25000 ms) to wait for `AGENT_WALK_DONE`, `AGENT_COMBAT_DONE`, `AGENT_QUESTS_DONE`, `QUEST_LOG_UPDATE`, etc., and `write_scratchpad` / `edit_scratchpad` to track your plan.",
+    "You are an autonomous agent playing World of Warcraft (3.3.5a) through the WrathPlus MCP server.",
+    `You have no shell, local filesystem, or web tools — act only through ${surface}.`,
+    "Use `run_snippet` (Lua) for actions and reading game state, `state_summary` and `client_status` for snapshots, `read_events` (with `wait_ms` up to 25000 ms) to wait for game events, `search_lua` / `read_lua_doc` for client API docs, and `write_scratchpad` / `edit_scratchpad` for durable notes.",
     autoplay
-      ? "Built-in Lua helpers and policies (`Goals.on`, custom Lua modules via `write_file`) are permitted in this eval mode."
-      : "Direct-driving eval mode: built-in `Goals.on` autoplay is DISABLED and disallowed. Do NOT set `Goals.on = true`; drive navigation, combat, and questing yourself using `AgentMoveTo`, `AgentInteract`, `AgentNearby`, `Combat`/`Quests` calls, stock WoW Lua APIs, or your own Lua modules.",
-    "Keep working continuously toward the objective until it is completed. Never stop to ask the user questions.",
+      ? "Built-in Lua helpers and policies (`Goals.on`, custom Lua files via `write_file`) are permitted in this run."
+      : "Direct-driving mode: built-in `Goals.on` autoplay is disabled and disallowed. Do not set `Goals.on = true`; drive the character directly through Lua APIs (and any Lua modules you choose to write via `write_file`).",
+    "Keep working toward the objective until it is completed. Never stop to ask the user questions.",
+    "Act through tools every turn; text without a tool call does nothing in the world.",
   ].join("\n");
 }
 
 export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
   const s = ctx.latestScore();
   const remMin = Math.max(0, (ctx.evalDef.maxDurationMs - elapsedMs) / 60_000);
+  const actionRule = "Act through tools every turn; text without a tool call does nothing in the world.";
   if (!s) {
-    return `Status check: ${remMin.toFixed(1)} min remaining. Continue working toward the objective.`;
+    return `Status check: ${remMin.toFixed(1)} min remaining. Continue working toward the objective. ${actionRule}`;
   }
   if (ctx.evalDef.dungeon) {
     const goalBoss =
       ctx.evalDef.dungeon.bosses.find((b) => b.entry === ctx.evalDef.dungeon!.goalBossEntry)?.name ??
       ctx.evalDef.targetNpc.name;
-    const mandatory = s.quests.filter((q) => !q.bonus);
-    const doneMandatory = mandatory.filter((q) => q.done).map((q) => q.title);
-    const doneOptional = s.quests.filter((q) => q.bonus && q.done).map((q) => q.title);
-    const remainingBosses = mandatory.filter((q) => !q.done).map((q) => q.title);
     const roleLine = ctx.party
-      ? `- Role: ${ctx.party.role.toUpperCase()} (${ctx.party.member}, party of ${ctx.party.size})`
+      ? `- Role: ${ctx.party.role} (${ctx.party.member}, party of ${ctx.party.size})`
       : null;
-    const bossSummary = [
-      ...doneMandatory,
-      ...(doneOptional.length ? doneOptional.map((n) => `${n} [optional]`) : []),
-    ];
     return [
       `Status check (${remMin.toFixed(1)} min remaining) — ${ctx.evalDef.title}:`,
       ...(roleLine ? [roleLine] : []),
       `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
       `- Entered ${ctx.evalDef.title} (map ${ctx.evalDef.dungeon.instanceMap}): ${s.metrics.enteredInstance ? "yes" : "no"}`,
-      `- Bosses defeated: ${doneMandatory.length}/${mandatory.length}${bossSummary.length ? ` (${bossSummary.join(", ")})` : ""}`,
-      ...(remainingBosses.length ? [`- Remaining bosses: ${remainingBosses.join(", ")}`] : []),
       `- ${goalBoss} defeated: ${s.metrics.goalBossKilled ? "yes" : "no"}`,
-      `Continue coordinating with your party in /p and working through ${ctx.evalDef.title} until ${goalBoss} is defeated.`,
+      `Continue working toward defeating ${goalBoss}. ${actionRule}`,
     ].join("\n");
   }
   const doneTitles = s.quests.filter((q) => q.done).map((q) => q.title);
@@ -81,7 +73,7 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
     `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
     `- Core Northshire quests completed: ${s.coreQuestsDone}/${s.coreQuestsTotal}${doneTitles.length ? ` (${doneTitles.join(", ")})` : ""}`,
     `- Report to Goldshire turned in: ${s.metrics.reportTurnedIn ? "yes" : "no"}`,
-    "Continue playing until Report to Goldshire is turned in to Marshal Dughan in Goldshire.",
+    `Continue playing until Report to Goldshire is turned in to Marshal Dughan in Goldshire. ${actionRule}`,
   ].join("\n");
 }
 

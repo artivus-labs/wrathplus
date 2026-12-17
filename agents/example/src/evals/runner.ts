@@ -1011,7 +1011,11 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           })
         : undefined);
 
-    const driverEvalDef = options.promptOverride ? { ...evalDef, prompt: options.promptOverride } : evalDef;
+    const driverEvalDef = {
+      ...evalDef,
+      maxDurationMs,
+      ...(options.promptOverride ? { prompt: options.promptOverride } : {}),
+    };
     try {
       if (!abortController.signal.aborted) {
         driverRes = await driver.run({

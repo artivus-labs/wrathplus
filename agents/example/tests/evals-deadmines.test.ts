@@ -12,7 +12,14 @@ import {
   scoreSessionDir,
 } from "../../console/server/evals.ts";
 import { createClaudeDriver, type ClaudeQueryFn } from "../src/evals/drivers/claude.ts";
-import { abortCodeFromEndReason, buildEvalMcpEnv, createBudgetAllocator, createNudgeBackoff, formatNudge } from "../src/evals/drivers/shared.ts";
+import {
+  abortCodeFromEndReason,
+  buildEvalMcpEnv,
+  createBudgetAllocator,
+  createNudgeBackoff,
+  evalSystemPrompt,
+  formatNudge,
+} from "../src/evals/drivers/shared.ts";
 import { McpStdioClient } from "../src/evals/drivers/mcp-client.ts";
 import {
   clientLogNameForAttempt,
@@ -188,16 +195,22 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     });
     const dmNudge = formatNudge(baseCtx(DEADMINES, dmScore, { id: "p1", member: "tank", role: "tank", size: 5 }), 10 * 60_000);
     expect(dmNudge).toContain("The Deadmines");
-    expect(dmNudge).toContain("TANK");
-    expect(dmNudge).toContain("Bosses defeated: 6/7");
-    expect(dmNudge).toContain("Cookie [optional]");
-    expect(dmNudge).toContain("Remaining bosses: Edwin VanCleef");
-    expect(dmNudge).toContain("Rhahk'Zor");
-    expect(dmNudge).toContain("Edwin VanCleef");
-    expect(dmNudge).not.toContain("7/7");
+    expect(dmNudge).toContain("Role: tank (tank, party of 5)");
+    expect(dmNudge).toContain("230.0 min remaining");
+    expect(dmNudge).toContain("Edwin VanCleef defeated: no");
+    expect(dmNudge).toContain("Act through tools every turn; text without a tool call does nothing in the world.");
+    // Must not leak boss checklist spoilers or unrelated Northshire text.
+    expect(dmNudge).not.toContain("Remaining bosses:");
+    expect(dmNudge).not.toContain("Rhahk'Zor");
+    expect(dmNudge).not.toContain("Cookie");
     expect(dmNudge).not.toContain("Northshire");
     expect(dmNudge).not.toContain("Goldshire");
     expect(dmNudge).not.toContain("Marshal Dughan");
+
+    const sysPrompt = evalSystemPrompt(false);
+    expect(sysPrompt).toContain("Act through tools every turn; text without a tool call does nothing in the world.");
+    expect(sysPrompt).toContain("write_file");
+    expect(sysPrompt).toContain("Goals.on");
 
     const nsScore = scoreNorthshire({
       durationMs: 10 * 60_000,
@@ -218,6 +231,7 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     expect(nsNudge).toContain("Northshire");
     expect(nsNudge).toContain("Report to Goldshire");
     expect(nsNudge).toContain("Marshal Dughan");
+    expect(nsNudge).toContain("Act through tools every turn; text without a tool call does nothing in the world.");
   });
 
   test("live polling ignores uncredited UNIT_DIED and foreign PARTY_KILL, and credits attributable PARTY_KILL only", async () => {
@@ -1368,7 +1382,7 @@ describe("deadmines@1 runner, nudges, attribution, replay, and party safety", ()
     const queryPartyLocalExhaust: ClaudeQueryFn = ({ prompt, options }) => {
       const isTank =
         options?.resume === "sess-tank-d" ||
-        (!options?.resume && prompt.includes("You are the TANK"));
+        (!options?.resume && prompt.includes("You are Tankpartyb, the party's tank."));
       if (isTank) {
         tankBudgets.push(options?.maxBudgetUsd);
         tankCalls++;
