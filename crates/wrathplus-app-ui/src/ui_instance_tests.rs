@@ -418,3 +418,116 @@ fn fill_is_positional_and_never_borrows_the_wrong_argument() {
     assert_eq!(fill("100%% sure", &[]), "100% sure");
     assert_eq!(fill("no fills", &[Arg::D(7)]), "no fills");
 }
+
+/// `SMSG_INSTANCE_DIFFICULTY` drains ahead of the feeds, updates both `GetInstanceInfo` and
+/// `GetInstanceDifficulty`, and fires `PLAYER_DIFFICULTY_CHANGED` once per receipt.
+#[test]
+fn instance_difficulty_packet_updates_feeds_and_fires_player_difficulty_changed() {
+    use crate::net::wrath_instance_control_capture::NativeInstanceControlPackets;
+    use crate::ui_calendar::CalendarCatalog;
+    use crate::ui_static_popup::InstanceLock;
+
+    let data = wrathplus_formats::wow_data_or_skip!();
+    let mut chain = wrathplus_formats::open_chain(&data).expect("open chain");
+    let maps = wrathplus_formats::load_map_catalog(&mut chain).expect("Map.dbc");
+    let lfg = wrathplus_formats::lfg::load_lfg_catalogs(&mut chain).expect("MapDifficulty.dbc");
+    let catalog = CalendarCatalog::from_map_difficulties(lfg.map_difficulties.rows());
+
+    let mut app = App::new();
+    app.init_resource::<InstanceState>()
+        .init_resource::<InstanceLock>()
+        .init_resource::<ChatLog>()
+        .init_resource::<Time<Real>>()
+        .init_resource::<NativeInstanceControlPackets>()
+        .insert_resource(wrathplus_assets::MapCatalogRes(maps))
+        .insert_resource(catalog)
+        .insert_resource(wrathplus_world::world_map::CurrentMap(631))
+        .insert_non_send_resource(UiScript::new().unwrap())
+        .add_systems(
+            Update,
+            (
+                net::take_native,
+                feed_instance.after(net::take_native),
+                fire_difficulty_changed.after(feed_instance),
+            ),
+        );
+
+    let script = app.world_mut().non_send_resource_mut::<UiScript>();
+    script
+        .run(
+            r#"EVENTS = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("PLAYER_DIFFICULTY_CHANGED")
+            f:SetScript("OnEvent", function()
+                local name, kind, diff, _, maxPlayers, dynDiff, isDyn = GetInstanceInfo()
+                EVENTS[#EVENTS + 1] = {
+                    name = name,
+                    kind = kind,
+                    diff = diff,
+                    maxPlayers = maxPlayers,
+                    dynDiff = dynDiff,
+                    isDyn = isDyn,
+                }
+            end)"#,
+        )
+        .unwrap();
+
+    // Enter ICC 25-Player Normal (`difficulty = 1`, `dynamic_heroic = 0`).
+    app.world_mut()
+        .resource_mut::<NativeInstanceControlPackets>()
+        .0
+        .push_back(Packet::InstanceDifficulty {
+            difficulty: 1,
+            dynamic_heroic: 0,
+        });
+    app.update();
+    // A quiet follow-up frame must not re-fire `PLAYER_DIFFICULTY_CHANGED`.
+    app.update();
+
+    let lock = app.world().resource::<InstanceLock>();
+    assert_eq!(lock.difficulty, Some(1));
+    assert_eq!(lock.dynamic_difficulty, 0);
+    assert!(!lock.difficulty_changed);
+
+    let (count, name, kind, diff, max_players, dyn_diff, is_dyn): (
+        usize,
+        String,
+        String,
+        f64,
+        f64,
+        f64,
+        bool,
+    ) = app
+        .world_mut()
+        .non_send_resource_mut::<UiScript>()
+        .eval(
+            "local e = EVENTS[1] return #EVENTS, e.name, e.kind, e.diff, e.maxPlayers, \
+             e.dynDiff, e.isDyn",
+        )
+        .unwrap();
+    assert_eq!(count, 1, "fires once per SMSG_INSTANCE_DIFFICULTY");
+    assert_eq!(name, "Icecrown Citadel");
+    assert_eq!(kind, "raid");
+    assert_eq!(diff, 2.0, "GetInstanceInfo returns 1-based difficulty");
+    assert_eq!(max_players, 25.0, "ICC difficulty 1 is 25-player");
+    assert_eq!(dyn_diff, 0.0);
+    assert!(is_dyn, "ICC is a dynamic-difficulty raid");
+
+    // Dynamic toggle to 25-Player Heroic (`difficulty = 3`, `dynamic_heroic = 1`).
+    app.world_mut()
+        .resource_mut::<NativeInstanceControlPackets>()
+        .0
+        .push_back(Packet::InstanceDifficulty {
+            difficulty: 3,
+            dynamic_heroic: 1,
+        });
+    app.update();
+
+    let (count, diff, max_players, dyn_diff): (usize, f64, f64, f64) = app
+        .world_mut()
+        .non_send_resource_mut::<UiScript>()
+        .eval("local e = EVENTS[2] return #EVENTS, e.diff, e.maxPlayers, e.dynDiff")
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!((diff, max_players, dyn_diff), (4.0, 25.0, 1.0));
+}

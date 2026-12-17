@@ -442,3 +442,66 @@ fn the_stock_tracking_menu_lists_the_books_tracking_spells_then_the_town_types()
     assert_eq!(s.cvar("minimapTrackedInfo").as_deref(), Some(""));
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
+
+/// Stock `MiniMapInstanceDifficulty` (`Minimap.lua`) listens to `PLAYER_ENTERING_WORLD` and
+/// `PLAYER_DIFFICULTY_CHANGED`. When zoning into a 25-player raid, `PLAYER_DIFFICULTY_CHANGED`
+/// must refresh the minimap badge from `10` to `25`.
+#[test]
+fn minimap_instance_difficulty_updates_to_25_player_on_player_difficulty_changed() {
+    let _data = wrathplus_formats::wow_data_or_skip!();
+    let mut s = UiScript::new().unwrap();
+    s.set_screen_size(1024.0, 768.0);
+    s.run("function GetMinimapZoneText() return '' end")
+        .unwrap();
+    s.run("function PlaySound() end").unwrap();
+    load_xml(&mut s, "Interface\\FrameXML\\Fonts.xml");
+    load_xml(&mut s, r"Interface\FrameXML\MoneyFrame.lua");
+    load_xml(&mut s, r"Interface\FrameXML\MoneyFrame.xml");
+    load_xml(&mut s, "Interface\\FrameXML\\GameTooltip.xml");
+    load_xml(&mut s, "Interface\\FrameXML\\UIDropDownMenu.xml");
+    load_xml(&mut s, r"Interface\FrameXML\UIPanelTemplates.lua");
+    load_xml(&mut s, r"Interface\FrameXML\UIPanelTemplates.xml");
+    load_xml(&mut s, "Interface\\FrameXML\\BattlefieldFrame.xml");
+    load_xml(&mut s, "Interface\\FrameXML\\Minimap.xml");
+
+    // Stale difficulty 0 when `UPDATE_INSTANCE_INFO` runs: badge starts at 10.
+    s.set_instance_type(Some(2));
+    s.set_wrath_instance_info(Some(wrathplus_ui::script::WrathInstanceInfo {
+        name: "Icecrown Citadel".into(),
+        instance_type: 2,
+        difficulty: 0,
+        map_difficulty: Some(("RAID_DIFFICULTY_10PLAYER".into(), 10)),
+        dynamic_difficulty: 0,
+        is_dynamic: true,
+    }));
+    s.fire_event("UPDATE_INSTANCE_INFO", vec![]);
+    let (shown, text): (bool, String) = s
+        .eval(
+            "return MiniMapInstanceDifficulty:IsShown() ~= nil, \
+             MiniMapInstanceDifficultyText:GetText() or ''",
+        )
+        .unwrap();
+    assert!(shown, "difficulty badge shows inside a raid");
+    assert_eq!(text, "10");
+
+    // `SMSG_INSTANCE_DIFFICULTY(1, 0)` lands: feed updates instance info and fires
+    // `PLAYER_DIFFICULTY_CHANGED`, refreshing the badge to 25.
+    s.set_wrath_instance_info(Some(wrathplus_ui::script::WrathInstanceInfo {
+        name: "Icecrown Citadel".into(),
+        instance_type: 2,
+        difficulty: 1,
+        map_difficulty: Some(("RAID_DIFFICULTY_25PLAYER".into(), 25)),
+        dynamic_difficulty: 0,
+        is_dynamic: true,
+    }));
+    s.fire_event("PLAYER_DIFFICULTY_CHANGED", vec![]);
+    let (shown, text): (bool, String) = s
+        .eval(
+            "return MiniMapInstanceDifficulty:IsShown() ~= nil, \
+             MiniMapInstanceDifficultyText:GetText() or ''",
+        )
+        .unwrap();
+    assert!(shown);
+    assert_eq!(text, "25");
+    assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
+}

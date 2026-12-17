@@ -86,6 +86,24 @@ impl CalendarCatalog {
             self.max_players.get(&key).copied().unwrap_or(0),
         ))
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_map_difficulties(
+        rows: &[wrathplus_formats::lfg::LfgMapDifficulty],
+    ) -> Self {
+        let mut catalog = Self::default();
+        for d in rows {
+            catalog
+                .difficulty_keys
+                .entry((d.map_id(), d.difficulty()))
+                .or_insert_with(|| d.raw_string.clone());
+            catalog
+                .max_players
+                .entry((d.map_id(), d.difficulty()))
+                .or_insert(d.max_players());
+        }
+        catalog
+    }
 }
 
 /// One listed event and the player's invite to it.
