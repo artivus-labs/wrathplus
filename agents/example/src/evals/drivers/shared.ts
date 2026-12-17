@@ -56,7 +56,7 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
       ctx.evalDef.dungeon.bosses.find((b) => b.entry === ctx.evalDef.dungeon!.goalBossEntry)?.name ??
       ctx.evalDef.targetNpc.name;
     const roleLine = ctx.party
-      ? `- Role: ${ctx.party.role} (${ctx.party.member}, party of ${ctx.party.size})`
+      ? `- Role: ${ctx.party.role} (${ctx.party.member}, ${ctx.party.size > 5 ? "raid" : "party"} of ${ctx.party.size})`
       : null;
     return [
       `Status check (${remMin.toFixed(1)} min remaining) — ${ctx.evalDef.title}:`,
