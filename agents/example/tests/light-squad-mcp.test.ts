@@ -1,27 +1,57 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ICECROWN_CITADEL_25_EVAL_ID, ICECROWN_CITADEL_25_MEMBERS } from "../../console/server/evals-icc.ts";
+import { createBudgetAllocator } from "../src/evals/drivers/shared.ts";
 import {
   EVAL_PORTAL_DEFAULTS,
   handleJsonRpcRequest,
+  LIGHT_SQUAD_TOOLS,
   LightSquadManager,
   scrubSecret,
   selectLightSeats,
   type LightClient,
   type LightUnitView,
 } from "../src/evals/light-squad-mcp.ts";
-import { buildLightSquadPrompt, runLightSquad } from "../src/evals/light-squad-runner.ts";
-import { selectHybridLightMembers, selectPartyMembers } from "../src/evals/party.ts";
+import {
+  buildLightSquadMcpEnv,
+  buildLightSquadPrompt,
+  runLightSquad,
+} from "../src/evals/light-squad-runner.ts";
+import {
+  formatPartySummary,
+  runPartyEval,
+  selectHybridLightMembers,
+  selectPartyMembers,
+  type SpawnedClient,
+} from "../src/evals/party.ts";
+import type { EvalRunnerSummary } from "../src/evals/types.ts";
 
 function makeFakeClient(opts: {
   map?: number;
   x?: number;
   y?: number;
   z?: number;
+  hp?: number;
+  maxHp?: number;
+  dead?: boolean;
   units?: LightUnitView[];
+  spells?: Array<{ spellId?: number; name?: string; rank?: string; passive?: boolean }>;
   chat?: Array<{ seq: number; ts: number; type: number; senderName?: string; message: string }>;
   closed?: boolean;
   failMoveOnce?: boolean;
-}): LightClient & { closedFlag: boolean; loggedOut: boolean; moveCalls: number; rawCalls: number } {
+  hangLogout?: boolean;
+  castDelayMs?: number;
+} = {}): LightClient & {
+  closedFlag: boolean;
+  loggedOut: boolean;
+  moveCalls: number;
+  rawCalls: number;
+  castCalls: Array<{ spell: string | number; targetGuid?: string }>;
+  attackCalls: string[];
+  repopCalls: number;
+} {
   let map = opts.map ?? 571;
   let pos = { x: opts.x ?? 5785, y: opts.y ?? 2068, z: opts.z ?? 636.6 };
   let moveAttempts = 0;
@@ -34,20 +64,24 @@ function makeFakeClient(opts: {
     loggedOut: false,
     moveCalls: 0,
     rawCalls: 0,
+    castCalls: [] as Array<{ spell: string | number; targetGuid?: string }>,
+    attackCalls: [] as string[],
+    repopCalls: 0,
     get events() {
       return { closed: client.closedFlag };
     },
     state: {
       self: {
+        guid: "42",
         get position() {
           return { value: { ...pos, map } };
         },
         get map() {
           return { value: { id: map } };
         },
-        health: { value: 35000 },
-        maxHealth: { value: 35000 },
-        dead: { value: false },
+        health: { value: opts.hp ?? 35000 },
+        maxHealth: { value: opts.maxHp ?? 35000 },
+        dead: { value: Boolean(opts.dead) },
         inCombat: { value: false },
       },
       // Real SDK StateCache.nearby is a Map (regression guard for the crash when called as a function).
@@ -55,7 +89,11 @@ function makeFakeClient(opts: {
       chat: opts.chat ?? [{ seq: 1, ts: 1000, type: 3, senderName: "Tankraidb", message: "Pulling Marrowgar!" }],
       units: () => opts.units ?? [],
       group: () => ({ members: new Array(25).fill({}) }),
-      spells: () => [],
+      spells: () =>
+        opts.spells ?? [
+          { spellId: 48161, name: "Power Word: Fortitude", rank: "Rank 8", passive: false },
+          { spellId: 100, name: "Passive Armor", passive: true },
+        ],
     },
     async createSession() {
       return { guid: "42" };
@@ -77,7 +115,23 @@ function makeFakeClient(opts: {
       client.rawCalls += 1;
       return { ok: true };
     },
+    async castSpell(spell: string | number, targetGuid?: string) {
+      if (opts.castDelayMs) await Bun.sleep(opts.castDelayMs);
+      client.castCalls.push({ spell, targetGuid });
+      return { ok: true };
+    },
+    async attackStart(targetGuid: string) {
+      client.attackCalls.push(targetGuid);
+      return { ok: true };
+    },
+    async repop() {
+      client.repopCalls += 1;
+      return { ok: true };
+    },
     async logout() {
+      if (opts.hangLogout) {
+        await new Promise(() => {}); // Never resolves.
+      }
       client.loggedOut = true;
       return { ok: true };
     },
@@ -88,7 +142,107 @@ function makeFakeClient(opts: {
   return client;
 }
 
-describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
+function makeFakeSpawnedClient(
+  spec: (typeof ICECROWN_CITADEL_25_MEMBERS)[number],
+  port: number,
+  onKill: () => void,
+): SpawnedClient {
+  let exitCode: number | null = null;
+  let resolveExit!: (code: number) => void;
+  const exited = new Promise<number>((r) => {
+    resolveExit = r;
+  });
+  return {
+    spec,
+    port,
+    url: `http://127.0.0.1:${port}`,
+    homeDir: `/tmp/fake-${spec.character}`,
+    tokenFile: `/tmp/fake-${spec.character}.tok`,
+    token: "fake-token",
+    headed: false,
+    proc: {
+      get exitCode() {
+        return exitCode;
+      },
+      exited,
+      kill() {
+        onKill();
+        if (exitCode === null) {
+          exitCode = 0;
+          resolveExit(0);
+        }
+      },
+    },
+  };
+}
+
+function makeMemberSummary(
+  spec: (typeof ICECROWN_CITADEL_25_MEMBERS)[number],
+  costUsd: number | null,
+  status: "failed" | "stopped" | "passed" = "stopped",
+): EvalRunnerSummary {
+  return {
+    run: {
+      id: `run-${spec.character}`,
+      evalId: ICECROWN_CITADEL_25_EVAL_ID,
+      lane: "wrathplus",
+      driver: "claude",
+      model: "sonnet",
+      contract: "wrathbench",
+      autoplay: false,
+      standard: true,
+      status,
+      endReason: status === "passed" ? "goal-complete" : "manual-stop",
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      maxDurationMs: 60_000,
+      character: { name: spec.character, race: spec.raceName, class: spec.className },
+      agentId: spec.account,
+      turns: 2,
+      toolCalls: 1,
+      costUsd,
+      tokens: null,
+      hasSession: true,
+    },
+    score: {
+      evalId: ICECROWN_CITADEL_25_EVAL_ID,
+      total: 10,
+      maxTotal: 100,
+      passed: status === "passed",
+      quests: [],
+      coreQuestsDone: 0,
+      coreQuestsTotal: 0,
+      updatedAt: new Date().toISOString(),
+      rubric: {
+        goal: { score: 0, max: 50, detail: "not killed" },
+        quests: { score: 0, max: 0, detail: "" },
+        progression: { score: 0, max: 20, detail: "" },
+        survival: { score: 10, max: 20, detail: "" },
+        speed: { score: 0, max: 10, detail: "" },
+      },
+      metrics: {
+        durationMs: 1000,
+        level: 80,
+        xpGained: 0,
+        moneyGained: 0,
+        deaths: 0,
+        completedQuestIds: [],
+        reachedGoldshire: false,
+        reachedGoldshireAtMs: null,
+        reportTurnedIn: false,
+        reportTurnedInAtMs: null,
+        closestMarshalYards: null,
+        zonesVisited: [],
+        areasVisited: [],
+        enteredInstance: false,
+        killedBossEntries: [],
+        goalBossKilled: false,
+      },
+    },
+  };
+}
+
+describe("hardened WrathBench light-squad MCP & hybrid party safeguards", () => {
   test("selectLightSeats and selectHybridLightMembers split 25-man ICC into 2 WrathPlus + 23 light seats", () => {
     const wp = selectPartyMembers(ICECROWN_CITADEL_25_MEMBERS, ["Tankraidb", "Healraidd"]);
     expect(wp.map((m) => m.character)).toEqual(["Tankraidb", "Healraidd"]);
@@ -103,6 +257,26 @@ describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
     expect(seats[0]?.character).toBe("Tankraidc");
   });
 
+  test("exposes ONLY validated structured actions (no arbitrary JS eval/run_squad_code)", async () => {
+    const toolNames: string[] = LIGHT_SQUAD_TOOLS.map((t) => t.name);
+    expect(toolNames).not.toContain("run_squad_code");
+    const mgr = new LightSquadManager({
+      seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" }],
+      moduleUrl: "http://127.0.0.1:8086",
+      moduleSecret: "secret-abc",
+      connectClient: async () => makeFakeClient({ map: 631 }),
+      log: () => {},
+    });
+    const reply = await handleJsonRpcRequest(mgr, {
+      id: 1,
+      method: "tools/call",
+      params: { name: "run_squad_code", arguments: { code: "process.exit(1)" } },
+    });
+    const res = (reply as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
+    expect(res.isError).toBe(true);
+    expect(res.content[0]?.text).toContain("Unknown tool");
+  });
+
   test("login_squad isolates failures, scrubs secrets, and reconnects closed sessions", async () => {
     const secret = "super-secret-token-xyz";
     const fakeByAccount = new Map<string, ReturnType<typeof makeFakeClient>>();
@@ -110,8 +284,8 @@ describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
 
     const mgr = new LightSquadManager({
       seats: [
-        { member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)" },
-        { member: "discpriest", character: "Healraide", account: "EVAL04", role: "discipline Priest (healer)" },
+        { member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" },
+        { member: "discpriest", character: "Healraide", account: "EVAL04", role: "discipline Priest (healer)", roleKind: "healer" },
       ],
       moduleUrl: "http://127.0.0.1:8086",
       moduleSecret: secret,
@@ -134,11 +308,11 @@ describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
     expect(res1.isError).toBeUndefined();
     expect(res1.text).not.toContain(secret);
     expect(res1.text).toContain("[REDACTED]");
+    expect(scrubSecret(`val=${secret}`, secret)).toBe("val=[REDACTED]");
     const body1 = JSON.parse(res1.text) as { okCount: number; total: number };
     expect(body1.okCount).toBe(1);
     expect(body1.total).toBe(2);
 
-    // Simulate WebSocket drop on Tankraidc and retry login_squad: both should reconnect cleanly.
     fakeByAccount.get("EVAL02")!.closedFlag = true;
     const res2 = await mgr.handleTool("login_squad");
     const body2 = JSON.parse(res2.text) as { okCount: number; total: number };
@@ -146,44 +320,69 @@ describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
     expect(mgr.onlineCount).toBe(2);
   });
 
-  test("squad_status reads Map nearby.size, state.units(), and recentChat without crashing", async () => {
-    const units: LightUnitView[] = [
-      { guid: "10", name: "Tankraidb", type: "player", reaction: "friendly", health: 42000, maxHealth: 42000, distance: 8.4, x: 80.2, y: 2211.1, z: 30.0 },
-      { guid: "20", name: "The Damned", type: "unit", entry: 37011, reaction: "hostile", health: 1500000, maxHealth: 1500000, distance: 35.2, x: -30.0, y: 2211.0, z: 30.0 },
-    ];
-    const mgr = new LightSquadManager({
-      seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)" }],
+  test("late-resolving connections after login timeout or shutdown are closed automatically, and hung logout still closes sockets", async () => {
+    let lateClient: ReturnType<typeof makeFakeClient> | null = null;
+    const mgrLate = new LightSquadManager({
+      seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" }],
       moduleUrl: "http://127.0.0.1:8086",
       moduleSecret: "test-secret",
-      defaultPortal: EVAL_PORTAL_DEFAULTS[ICECROWN_CITADEL_25_EVAL_ID],
-      connectClient: async () => makeFakeClient({ map: 631, units }),
+      loginTimeoutMs: 15,
+      connectClient: async () => {
+        await Bun.sleep(80);
+        lateClient = makeFakeClient({ map: 571 });
+        return lateClient;
+      },
       log: () => {},
     });
 
-    await mgr.handleTool("login_squad");
-    const res = await mgr.handleTool("squad_status");
-    expect(res.isError).toBeUndefined();
-    const parsed = JSON.parse(res.text) as {
-      online: number;
-      inInstance: number;
-      seats: Array<{ nearbyCount: number; raidSize: number }>;
-      nearbyFromLead: Array<{ name: string; reaction: string }>;
-      recentChat: Array<{ sender: string; message: string }>;
-    };
-    expect(parsed.online).toBe(1);
-    expect(parsed.inInstance).toBe(1);
-    expect(parsed.seats[0]?.nearbyCount).toBe(2);
-    expect(parsed.seats[0]?.raidSize).toBe(25);
-    expect(parsed.nearbyFromLead.map((u) => u.name)).toEqual(["Tankraidb", "The Damned"]);
-    expect(parsed.recentChat[0]?.sender).toBe("Tankraidb");
+    const loginRes = await mgrLate.handleTool("login_squad");
+    const loginParsed = JSON.parse(loginRes.text) as { okCount: number };
+    expect(loginParsed.okCount).toBe(0);
+    expect(mgrLate.onlineCount).toBe(0);
+
+    // Wait past the 80ms delayed connection resolution and confirm it was immediately closed!
+    await Bun.sleep(110);
+    expect(lateClient).not.toBeNull();
+    expect(lateClient!.closedFlag).toBe(true);
+    expect(mgrLate.onlineCount).toBe(0);
+
+    // Now verify hung logout() triggers per-client timeout, STILL closes the socket, and reports incomplete accurately!
+    const hungClient = makeFakeClient({ map: 631, hangLogout: true });
+    const mgrHung = new LightSquadManager({
+      seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" }],
+      moduleUrl: "http://127.0.0.1:8086",
+      moduleSecret: "test-secret",
+      logoutTimeoutMs: 25,
+      connectClient: async () => hungClient,
+      log: () => {},
+    });
+    await mgrHung.handleTool("login_squad");
+    expect(hungClient.closedFlag).toBe(false);
+
+    const logoutRes = await mgrHung.handleTool("logout_squad");
+    expect(logoutRes.isError).toBe(true);
+    const logoutParsed = JSON.parse(logoutRes.text) as { total: number; loggedOut: number; forcedClosed: number; incomplete: boolean };
+    expect(logoutParsed).toEqual({ total: 1, loggedOut: 0, forcedClosed: 1, incomplete: true });
+    expect(hungClient.closedFlag).toBe(true);
+    expect(mgrHung.onlineCount).toBe(0);
+
+    // Permanent shutdown rejects subsequent login_squad calls cleanly.
+    await mgrHung.logoutAll(true);
+    const afterShutdown = await mgrHung.handleTool("login_squad");
+    expect(afterShutdown.isError).toBe(true);
   });
 
-  test("enter_instance_all retries stragglers and rally_to moves squad onto Tankraidb", async () => {
-    const clients = new Map<string, ReturnType<typeof makeFakeClient>>();
+  test("squad_status, enter_instance_all, rally_to, cast_squad, attack_squad, inspect_spells, and combat_round work cleanly and stay responsive on cancellation", async () => {
+    const units: LightUnitView[] = [
+      { guid: "10", name: "Tankraidb", type: "player", reaction: "friendly", health: 20000, maxHealth: 40000, distance: 8.4, x: 80.2, y: 2211.1, z: 30.0 },
+      { guid: "20", name: "The Damned", type: "unit", entry: 37011, reaction: "hostile", health: 1500000, maxHealth: 1500000, distance: 25.0, x: 55.0, y: 2211.0, z: 30.0 },
+    ];
+    const clientsByAcct = new Map<string, ReturnType<typeof makeFakeClient>>();
     const mgr = new LightSquadManager({
       seats: [
-        { member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)" },
-        { member: "arcanemage", character: "Mageraidg", account: "EVAL06", role: "arcane Mage (damage)" },
+        { member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" },
+        { member: "discpriest", character: "Healraide", account: "EVAL04", role: "discipline Priest (healer)", roleKind: "healer" },
+        { member: "arcanemage", character: "Mageraidg", account: "EVAL06", role: "arcane Mage (damage)", roleKind: "damage" },
       ],
       moduleUrl: "http://127.0.0.1:8086",
       moduleSecret: "test-secret",
@@ -191,63 +390,89 @@ describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
       connectClient: async ({ account }) => {
         const c = makeFakeClient({
           map: 571,
+          units,
           failMoveOnce: account === "EVAL06",
-          units: [
-            { guid: "10", name: "Tankraidb", type: "player", reaction: "friendly", distance: 12, x: 55.5, y: 2211.0, z: 30.1 },
-          ],
+          castDelayMs: 5,
         });
-        clients.set(account, c);
+        clientsByAcct.set(account, c);
         return c;
       },
       log: () => {},
     });
 
     await mgr.handleTool("login_squad");
-    const enterRes = await mgr.handleTool("enter_instance_all");
-    const enterParsed = JSON.parse(enterRes.text) as { entered: number; total: number };
-    expect(enterParsed.entered).toBe(2);
-    expect(clients.get("EVAL06")!.moveCalls).toBe(2); // Retried once automatically.
+    const enterParsed = JSON.parse((await mgr.handleTool("enter_instance_all")).text) as { entered: number };
+    expect(enterParsed.entered).toBe(3);
+    expect(clientsByAcct.get("EVAL06")!.moveCalls).toBe(2);
 
-    const rallyRes = await mgr.handleTool("rally_to", { player: "Tankraidb" });
-    const rallyParsed = JSON.parse(rallyRes.text) as { arrived: number; target: string };
-    expect(rallyParsed.target).toBe("Tankraidb");
-    expect(rallyParsed.arrived).toBe(2);
+    const statusParsed = JSON.parse((await mgr.handleTool("squad_status")).text) as {
+      online: number;
+      inInstance: number;
+      seats: Array<{ nearbyCount: number; raidSize: number }>;
+      nearbyFromLead: Array<{ name: string }>;
+      recentChat: Array<{ sender: string }>;
+    };
+    expect(statusParsed.online).toBe(3);
+    expect(statusParsed.inInstance).toBe(3);
+    expect(statusParsed.seats[0]?.nearbyCount).toBe(2);
+    expect(statusParsed.nearbyFromLead.map((u) => u.name)).toEqual(["Tankraidb", "The Damned"]);
+    expect(statusParsed.recentChat[0]?.sender).toBe("Tankraidb");
 
-    const out = await mgr.handleTool("logout_squad");
-    expect(out.text).toContain("Logged out 2");
-    expect(clients.get("EVAL02")!.loggedOut).toBe(true);
-    expect(clients.get("EVAL06")!.loggedOut).toBe(true);
+    const rallyParsed = JSON.parse((await mgr.handleTool("rally_to", { player: "Tankraidb" })).text) as { arrived: number };
+    expect(rallyParsed.arrived).toBe(3);
+
+    const spellsParsed = JSON.parse((await mgr.handleTool("inspect_spells", { roles: ["healer"] })).text) as {
+      seats: Array<{ spells: Array<{ name: string }> }>;
+    };
+    expect(spellsParsed.seats[0]?.spells.map((s) => s.name)).toEqual(["Power Word: Fortitude"]);
+
+    const castParsed = JSON.parse(
+      (await mgr.handleTool("cast_squad", { spell: "Flash Heal", targetMode: "lowest_hp_ally", roles: ["healer"] })).text,
+    ) as { okCount: number };
+    expect(castParsed.okCount).toBe(1);
+    expect(clientsByAcct.get("EVAL04")!.castCalls[0]).toEqual({ spell: "Flash Heal", targetGuid: "10" });
+
+    const attackParsed = JSON.parse(
+      (await mgr.handleTool("attack_squad", { targetName: "Damned", spell: "Arcane Blast" })).text,
+    ) as { engaged: number };
+    expect(attackParsed.engaged).toBe(2); // tank + damage (default roles)
+
+    // Start a 5s combat_round, verify squad_status responds immediately while running, then cancel via logout_squad!
+    const roundPromise = mgr.handleTool("combat_round", {
+      durationSeconds: 5,
+      intervalMs: 100,
+      targetName: "Damned",
+      healSpell: "Flash Heal",
+      damageSpell: "Arcane Blast",
+    });
+    await Bun.sleep(40);
+    const liveStatus = await mgr.handleTool("squad_status");
+    expect(liveStatus.isError).toBeUndefined();
+
+    const t0 = Date.now();
+    const logoutRes = await mgr.handleTool("logout_squad");
+    const roundRes = await roundPromise;
+    expect(Date.now() - t0).toBeLessThan(500); // Cancelled immediately instead of waiting 5s!
+    expect(logoutRes.isError).toBeUndefined();
+    const roundParsed = JSON.parse(roundRes.text) as { status: string; ticks: number; healsCast: number; attacksIssued: number };
+    expect(roundParsed.status).toBe("cancelled");
+    expect(roundParsed.ticks).toBeGreaterThanOrEqual(1);
+    expect(roundParsed.healsCast).toBeGreaterThanOrEqual(1);
+    expect(roundParsed.attacksIssued).toBeGreaterThanOrEqual(1);
   });
 
-  test("run_squad_code and handleJsonRpcRequest trap runtime errors and timeouts safely", async () => {
-    const mgr = new LightSquadManager({
-      seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)" }],
-      moduleUrl: "http://127.0.0.1:8086",
-      moduleSecret: "secret-1234",
-      codeTimeoutMs: 50,
-      connectClient: async () => makeFakeClient({ map: 631 }),
-      log: () => {},
+  test("buildLightSquadMcpEnv allowlists env and runLightSquad enforces permissionMode=dontAsk, maxBudgetUsd, and $0 stub", async () => {
+    const filteredEnv = buildLightSquadMcpEnv("http://127.0.0.1:8086", "mod-sec", {
+      PATH: "/usr/bin",
+      HOME: "/Users/test",
+      ANTHROPIC_API_KEY: "should-never-leak",
+      AWS_SECRET_ACCESS_KEY: "also-never-leak",
     });
-    await mgr.handleTool("login_squad");
+    expect(filteredEnv.PATH).toBe("/usr/bin");
+    expect(filteredEnv.WRATHBENCH_MODULE_SECRET).toBe("mod-sec");
+    expect(filteredEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(filteredEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
 
-    const errReply = await handleJsonRpcRequest(mgr, {
-      id: 7,
-      method: "tools/call",
-      params: { name: "run_squad_code", arguments: { code: "throw new Error('boom secret-1234')" } },
-    });
-    const resObj = (errReply as { result: { isError?: boolean; content: Array<{ text: string }> } }).result;
-    expect(resObj.isError).toBe(true);
-    expect(resObj.content[0]?.text).toContain("boom [REDACTED]");
-    expect(resObj.content[0]?.text).not.toContain("secret-1234");
-    expect(mgr.onlineCount).toBe(1); // Server and sessions stayed alive!
-
-    const timeoutReply = await mgr.handleTool("run_squad_code", { code: "await sleep(250)", timeoutMs: 40 });
-    expect(timeoutReply.isError).toBe(true);
-    expect(timeoutReply.text).toContain("timed out");
-    expect(scrubSecret("abc secret-1234 def", "secret-1234")).toBe("abc [REDACTED] def");
-  });
-
-  test("buildLightSquadPrompt and runLightSquad wire MCP exclusion and AbortSignal cleanly", async () => {
     const wp = selectPartyMembers(ICECROWN_CITADEL_25_MEMBERS, ["Tankraidb", "Healraidd"]);
     const light = selectHybridLightMembers(ICECROWN_CITADEL_25_MEMBERS, wp);
     const prompt = buildLightSquadPrompt({
@@ -257,14 +482,38 @@ describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
       wrathplusMembers: wp,
       maxDurationMs: 5 * 60_000,
     });
-    expect(prompt).toContain("23 raid/party members");
-    expect(prompt).toContain("Tankraidb");
-    expect(prompt).toContain("Healraidd");
-    expect(prompt).toContain("client.state.nearby` is a Map");
+    expect(prompt).toContain("structured squad tools");
+    expect(prompt).not.toContain("run_squad_code");
 
-    let seenArgs: string[] = [];
-    const ac = new AbortController();
-    const res = await runLightSquad({
+    // $0 stub driver must NEVER invoke queryFn!
+    let stubCalledQuery = false;
+    const stubAbort = new AbortController();
+    const stubPromise = runLightSquad({
+      driver: "stub",
+      evalId: ICECROWN_CITADEL_25_EVAL_ID,
+      evalName: "Icecrown Citadel (25-Player)",
+      lightMembers: light,
+      wrathplusMembers: wp,
+      wrathbenchDir: "/tmp/wrathbench",
+      model: "stub",
+      maxDurationMs: 60_000,
+      signal: stubAbort.signal,
+      log: () => {},
+      queryFn: () => {
+        stubCalledQuery = true;
+        throw new Error("should not run");
+      },
+    });
+    stubAbort.abort("done");
+    const stubRes = await stubPromise;
+    expect(stubCalledQuery).toBe(false);
+    expect(stubRes.costUsd).toBe(0);
+
+    // Claude driver receives disjoint maxBudgetUsd slice and uses dontAsk (no bypassPermissions).
+    const budget = createBudgetAllocator(1.0, 2); // 1 3D member + 1 light squad = $0.50 each
+    let seenOpts: Record<string, unknown> | undefined;
+    const claudeRes = await runLightSquad({
+      driver: "claude",
       evalId: ICECROWN_CITADEL_25_EVAL_ID,
       evalName: "Icecrown Citadel (25-Player)",
       lightMembers: light,
@@ -273,28 +522,219 @@ describe("hardened WrathBench light-squad MCP & hybrid party split", () => {
       moduleSecret: "unit-test-secret",
       model: "sonnet",
       maxDurationMs: 300_000,
-      signal: ac.signal,
+      signal: new AbortController().signal,
+      budget,
       log: () => {},
       queryFn: ({ options }) => {
-        const srv = options?.mcpServers?.wrathbench as { args?: string[] } | undefined;
-        seenArgs = srv?.args ?? [];
+        seenOpts = options as unknown as Record<string, unknown>;
         return (async function* () {
           yield {
             type: "assistant",
             message: { content: [{ type: "tool_use", name: "mcp__wrathbench__login_squad" }] },
           } as never;
-          yield {
-            type: "result",
-            total_cost_usd: 0.12,
-            is_error: false,
-          } as never;
+          yield { type: "result", total_cost_usd: 0.25, is_error: false } as never;
         })();
       },
     });
-    expect(res.status).toBe("completed");
-    expect(res.turns).toBe(1);
-    expect(res.costUsd).toBe(0.12);
-    expect(seenArgs).toContain("--exclude");
-    expect(seenArgs).toContain("Tankraidb,Healraidd");
+    expect(claudeRes.status).toBe("completed");
+    expect(seenOpts?.permissionMode).toBe("dontAsk");
+    expect(seenOpts?.allowDangerouslySkipPermissions).toBeUndefined();
+    expect(seenOpts?.maxBudgetUsd).toBe(0.5);
+    expect(budget.remainingUsd()).toBeCloseTo(0.75, 4);
+  });
+
+  test("runPartyEval rejects unsupported hybrid drivers before staging and enforces disjoint --max-cost-usd across 3D + light squad", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "wp-hybrid-party-"));
+    try {
+      // 1) Codex + --hybrid must fail BEFORE staging/spawning!
+      let spawnedAny = false;
+      await expect(
+        runPartyEval({
+          home: tmpHome,
+          evalId: ICECROWN_CITADEL_25_EVAL_ID,
+          driver: "codex",
+          model: "gpt-5.4",
+          server: "127.0.0.1:3724",
+          realm: "WrathBench",
+          binary: "/nonexistent",
+          dataDir: "/nonexistent",
+          memberFilter: ["Tankraidb"],
+          hybrid: true,
+          wrathbenchDir: "/tmp/wrathbench",
+          spawnClient: () => {
+            spawnedAny = true;
+            throw new Error("should not spawn");
+          },
+          log: () => {},
+        }),
+      ).rejects.toThrow(/does not support --driver "codex"/);
+      expect(spawnedAny).toBe(false);
+
+      // 2) Hybrid + --max-cost-usd allocates disjoint leases ($0.50 to 3D member, $0.50 to light squad)
+      //    and marks costIncomplete when light squad aborts without final spend.
+      const statusServer = Bun.serve({
+        port: 0,
+        fetch() {
+          return Response.json({
+            in_world: true,
+            phase: "InWorld",
+            contract: "wrathbench",
+            player: { name: "Tankraidb", race: "Human", class: "WARRIOR", level: 80, map_id: 571 },
+          });
+        },
+      });
+      try {
+        let memberLeaseLimit: number | undefined;
+        let lightLeaseLimit: number | undefined;
+
+        const summary = await runPartyEval({
+          home: tmpHome,
+          evalId: ICECROWN_CITADEL_25_EVAL_ID,
+          driver: "claude",
+          model: "sonnet",
+          server: "127.0.0.1:3724",
+          realm: "WrathBench",
+          binary: "/nonexistent",
+          dataDir: "/nonexistent",
+          basePort: statusServer.port,
+          memberFilter: ["Tankraidb"],
+          hybrid: true,
+          wrathbenchDir: "/tmp/wrathbench",
+          maxCostUsd: 1.0,
+          spawnClient: (spec, port) => makeFakeSpawnedClient(spec, port, () => {}),
+          runLightSquad: async (opts) => {
+            const lease = opts.budget?.acquire();
+            lightLeaseLimit = lease?.limitUsd;
+            await new Promise<void>((r) => opts.signal.addEventListener("abort", () => r(), { once: true }));
+            lease?.release(lease.limitUsd);
+            return { status: "stopped", endReason: "stopped", turns: 1, costUsd: null };
+          },
+          runMemberEval: async (opts) => {
+            const lease = opts.budget?.acquire();
+            memberLeaseLimit = lease?.limitUsd;
+            lease?.release(0.35);
+            return makeMemberSummary(ICECROWN_CITADEL_25_MEMBERS[0]!, 0.35, "stopped");
+          },
+          log: () => {},
+        });
+
+        expect(memberLeaseLimit).toBe(0.5);
+        expect(lightLeaseLimit).toBe(0.5);
+        expect(summary.costIncomplete).toBe(true);
+        expect(summary.lightSquad?.costUsd).toBeNull();
+        expect(formatPartySummary(summary)).toContain("(partial)");
+        expect(formatPartySummary(summary)).toContain("cost=unknown");
+      } finally {
+        statusServer.stop(true);
+      }
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("losing the hybrid light squad immediately aborts active 3D members and awaits finalization BEFORE client teardown", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "wp-hybrid-abort-"));
+    const statusServer = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json({
+          in_world: true,
+          phase: "InWorld",
+          contract: "wrathbench",
+          player: { name: "Tankraidb", race: "Human", class: "WARRIOR", level: 80, map_id: 571 },
+        });
+      },
+    });
+    try {
+      const events: string[] = [];
+
+      const summary = await runPartyEval({
+        home: tmpHome,
+        evalId: ICECROWN_CITADEL_25_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/nonexistent",
+        dataDir: "/nonexistent",
+        basePort: statusServer.port,
+        memberFilter: ["Tankraidb"],
+        hybrid: true,
+        wrathbenchDir: "/tmp/wrathbench",
+        spawnClient: (spec, port) =>
+          makeFakeSpawnedClient(spec, port, () => {
+            events.push("client-killed");
+          }),
+        runLightSquad: async () => {
+          await Bun.sleep(25);
+          events.push("light-squad-errored");
+          return { status: "error", endReason: "error", turns: 1, costUsd: 0.05, error: "mod-agent down" };
+        },
+        runMemberEval: async (opts) => {
+          events.push("member-started");
+          await new Promise<void>((resolveWait) => {
+            if (opts.externalSignal?.aborted) return resolveWait();
+            opts.externalSignal?.addEventListener("abort", () => resolveWait(), { once: true });
+          });
+          events.push(`member-aborted:${String(opts.externalSignal?.reason)}`);
+          await Bun.sleep(30); // Simulate MCP close / recording finalization before returning!
+          events.push("member-finalized");
+          return makeMemberSummary(ICECROWN_CITADEL_25_MEMBERS[0]!, 0.1, "stopped");
+        },
+        log: () => {},
+      });
+
+      expect(summary.lightSquad?.status).toBe("error");
+      expect(events).toEqual([
+        "member-started",
+        "light-squad-errored",
+        "member-aborted:light-squad-error",
+        "member-finalized",
+        "client-killed",
+      ]);
+
+      // Also verify rejected light-squad promise aborts cleanly (zero unhandled rejection) and finalizes before kill.
+      const rejectEvents: string[] = [];
+      const rejectSummary = await runPartyEval({
+        home: tmpHome,
+        evalId: ICECROWN_CITADEL_25_EVAL_ID,
+        driver: "claude",
+        model: "sonnet",
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/nonexistent",
+        dataDir: "/nonexistent",
+        basePort: statusServer.port,
+        memberFilter: ["Tankraidb"],
+        hybrid: true,
+        wrathbenchDir: "/tmp/wrathbench",
+        spawnClient: (spec, port) =>
+          makeFakeSpawnedClient(spec, port, () => {
+            rejectEvents.push("client-killed");
+          }),
+        runLightSquad: async () => {
+          await Bun.sleep(20);
+          throw new Error("boom-rejected");
+        },
+        runMemberEval: async (opts) => {
+          await new Promise<void>((resolveWait) => {
+            if (opts.externalSignal?.aborted) return resolveWait();
+            opts.externalSignal?.addEventListener("abort", () => resolveWait(), { once: true });
+          });
+          rejectEvents.push(`member-aborted:${String(opts.externalSignal?.reason)}`);
+          await Bun.sleep(20);
+          rejectEvents.push("member-finalized");
+          return makeMemberSummary(ICECROWN_CITADEL_25_MEMBERS[0]!, 0.05, "stopped");
+        },
+        log: () => {},
+      });
+      expect(rejectSummary.lightSquad?.status).toBe("error");
+      expect(rejectSummary.lightSquad?.error).toContain("boom-rejected");
+      expect(rejectSummary.costIncomplete).toBe(true);
+      expect(rejectEvents).toEqual(["member-aborted:light-squad-error", "member-finalized", "client-killed"]);
+    } finally {
+      statusServer.stop(true);
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 });

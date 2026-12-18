@@ -1,6 +1,11 @@
 // Hybrid party runner for WrathBench light-client squad seats (runs alongside WrathPlus 3D clients
-// when `--hybrid` is enabled on `eval party`). Uses Claude Agent SDK with `claudeEnv()` so Claude
-// Code subscription login works without being overridden by WrathBench's `.env` API key placeholders.
+// when `--hybrid` is enabled on `eval party`).
+//
+// Security & budget invariants:
+// - Uses `permissionMode: "dontAsk"` + explicit tool allowlist (no permission bypass, no arbitrary JS).
+// - Passes a strict allowlisted env to the light-squad MCP child (never inherits unrelated host env).
+// - Enforces shared `--max-cost-usd` via a disjoint `BudgetLease` + SDK `maxBudgetUsd`.
+// - Provides a $0 stub path for `--driver stub` so stub runs never invoke paid inference.
 
 import { query, type Options, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { join, resolve } from "node:path";
@@ -8,23 +13,47 @@ import type { PartyMemberSpec } from "../../../console/server/evals-deadmines.ts
 import { claudeAuth, claudeEnv } from "../env.ts";
 import {
   EVAL_PORTAL_DEFAULTS,
+  LIGHT_SQUAD_TOOLS,
   resolveModuleSecret,
   seatSpecsFromParty,
   type LightSeatSpec,
 } from "./light-squad-mcp.ts";
+import type { BudgetAllocator, BudgetLease } from "./types.ts";
 
 export type LightSquadQueryFn = (params: { prompt: string; options?: Options }) => AsyncIterable<SDKMessage>;
 
-export const LIGHT_SQUAD_ALLOWED_TOOLS: readonly string[] = [
-  "mcp__wrathbench__login_squad",
-  "mcp__wrathbench__squad_status",
-  "mcp__wrathbench__enter_instance_all",
-  "mcp__wrathbench__rally_to",
-  "mcp__wrathbench__run_squad_code",
-  "mcp__wrathbench__logout_squad",
-];
+export const SUPPORTED_HYBRID_DRIVERS = ["claude", "stub"] as const;
+export type HybridDriverId = (typeof SUPPORTED_HYBRID_DRIVERS)[number];
+
+export function isSupportedHybridDriver(driver: string): driver is HybridDriverId {
+  return (SUPPORTED_HYBRID_DRIVERS as readonly string[]).includes(driver);
+}
+
+export const LIGHT_SQUAD_ALLOWED_TOOLS: readonly string[] = LIGHT_SQUAD_TOOLS.map(
+  (t) => `mcp__wrathbench__${t.name}`,
+);
+
+/** Build a strictly allowlisted environment for the light-squad MCP child process. */
+export function buildLightSquadMcpEnv(
+  moduleUrl: string,
+  moduleSecret: string,
+  hostEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    WRATHBENCH_MODULE_URL: moduleUrl,
+    WRATHBENCH_MODULE_SECRET: moduleSecret,
+  };
+  for (const key of ["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"] as const) {
+    const val = hostEnv[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  return env;
+}
 
 export interface RunLightSquadOptions {
+  readonly driver: string;
   readonly evalId: string;
   readonly evalName: string;
   readonly lightMembers: readonly PartyMemberSpec[];
@@ -35,6 +64,8 @@ export interface RunLightSquadOptions {
   readonly model: string;
   readonly maxDurationMs: number;
   readonly signal: AbortSignal;
+  readonly budget?: BudgetAllocator;
+  readonly onCost?: (costUsd: number) => void;
   readonly log?: (line: string) => void;
   readonly queryFn?: LightSquadQueryFn;
   readonly mcpEntry?: string;
@@ -42,6 +73,7 @@ export interface RunLightSquadOptions {
 
 export interface LightSquadResult {
   readonly status: "completed" | "stopped" | "error";
+  readonly endReason?: "completed" | "stopped" | "max-cost" | "error";
   readonly turns: number;
   readonly costUsd: number | null;
   readonly error?: string;
@@ -74,22 +106,44 @@ export function buildLightSquadPrompt(opts: {
     "",
     `Separate WrathPlus 3D client agents are playing ${wpList} in the same group.`,
     "",
-    "Execute right away:",
+    "Execute right away using only the structured squad tools:",
     `1. Call \`login_squad\` to log in all ${opts.lightSeats.length} characters in parallel.`,
     `2. Call \`enter_instance_all\` to announce in /raid chat and walk all ${opts.lightSeats.length} characters into ${instanceLabel}.`,
     `3. Call \`squad_status\` to verify everyone is inside and read recent raid chat from ${leadTank}.`,
     `4. Call \`rally_to\` with \`{ player: "${leadTank}" }\` so all ${opts.lightSeats.length} characters stack around ${leadTank} in 3D view.`,
-    `5. Use \`run_squad_code\` to buff the group, coordinate in /raid chat, assist ${leadTank} on enemies (DPS from damage dealers, heals from your healers, off-tanking from your tanks), and push through the instance together.`,
-    "   - Reminder: `client.state.nearby` is a Map, NOT a function. Always use `unitsOf(client)` or `client.state.units()` to inspect nearby players/enemies, `client.state.group()` for roster, and `client.state.chat` for chat.",
-    `6. Stay active and keep supporting the raid for up to ~${minutes} minutes until the run completes or stops, then call \`logout_squad\` cleanly.`,
+    "5. Call `inspect_spells` for one representative per role/class, then use `cast_squad` to buff the raid, `raid_chat` to coordinate, and `attack_squad` + repeated `combat_round` (15-25s loops) to fight enemies and heal wounded allies alongside the 3D agents.",
+    "6. Use `repop_squad` if any seats die, and re-rally with `rally_to` as the raid advances.",
+    `7. Stay active and keep supporting the raid for up to ~${minutes} minutes until the harness stops the run (do NOT call \`logout_squad\` early while the raid is still active — the harness logs out all seats automatically on exit).`,
   ].join("\n");
+}
+
+/** Zero-cost stub light-squad runner for `--driver stub --hybrid`. */
+async function runStubLightSquad(opts: RunLightSquadOptions): Promise<LightSquadResult> {
+  const log = opts.log ?? ((line) => console.log(line));
+  log(`[light-squad] stub mode active for ${opts.lightMembers.length} seat(s) ($0, no LLM calls)`);
+  if (!opts.signal.aborted) {
+    await new Promise<void>((resolveWait) => {
+      opts.signal.addEventListener("abort", () => resolveWait(), { once: true });
+    });
+  }
+  return { status: "stopped", endReason: "stopped", turns: 0, costUsd: 0 };
 }
 
 export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSquadResult> {
   const log = opts.log ?? ((line) => console.log(line));
   const seats = seatSpecsFromParty(opts.lightMembers);
   if (seats.length === 0) {
-    return { status: "completed", turns: 0, costUsd: 0 };
+    return { status: "completed", endReason: "completed", turns: 0, costUsd: 0 };
+  }
+
+  if (!isSupportedHybridDriver(opts.driver)) {
+    throw new Error(
+      `--hybrid does not support --driver "${opts.driver}" (supported hybrid drivers: ${SUPPORTED_HYBRID_DRIVERS.join(", ")})`,
+    );
+  }
+
+  if (opts.driver === "stub") {
+    return runStubLightSquad(opts);
   }
 
   const wrathbenchDir = resolve(opts.wrathbenchDir);
@@ -108,22 +162,37 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
     maxDurationMs: opts.maxDurationMs,
   });
 
+  if (opts.signal.aborted) {
+    return { status: "stopped", endReason: "stopped", turns: 0, costUsd: 0 };
+  }
+
+  let lease: BudgetLease | null = null;
+  if (opts.budget) {
+    lease = opts.budget.acquire();
+    if (!lease) {
+      log("[light-squad] cost budget exhausted before launch");
+      return { status: "stopped", endReason: "max-cost", turns: 0, costUsd: 0 };
+    }
+  }
+
   const abortController = new AbortController();
   const onAbort = () => {
     if (!abortController.signal.aborted) abortController.abort(opts.signal.reason ?? "party-stopped");
   };
-  if (opts.signal.aborted) {
-    return { status: "stopped", turns: 0, costUsd: 0 };
-  }
   opts.signal.addEventListener("abort", onAbort, { once: true });
 
   let turns = 0;
   let costUsd: number | null = null;
   let errorMsg: string | undefined;
+  let hitMaxBudget = false;
+  let startedQuery = false;
 
-  log(`[light-squad] launching ${seats.length} WrathBench light-client seat(s) (model=${opts.model}, auth=${claudeAuth()})`);
+  log(
+    `[light-squad] launching ${seats.length} WrathBench light-client seat(s) (model=${opts.model}, auth=${claudeAuth()}${lease ? `, budget=$${lease.limitUsd.toFixed(2)}` : ""})`,
+  );
 
   try {
+    startedQuery = true;
     const stream = runQuery({
       prompt,
       options: {
@@ -131,10 +200,11 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
         cwd: wrathbenchDir,
         env: claudeEnv(),
         abortController,
-        permissionMode: "bypassPermissions",
-        allowDangerouslySkipPermissions: true,
+        permissionMode: "dontAsk",
+        settingSources: [],
         allowedTools: [...LIGHT_SQUAD_ALLOWED_TOOLS],
         tools: [],
+        ...(lease ? { maxBudgetUsd: lease.limitUsd } : {}),
         mcpServers: {
           wrathbench: {
             command: process.execPath,
@@ -150,13 +220,7 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
               "--module-url",
               moduleUrl,
             ],
-            env: {
-              ...Object.fromEntries(
-                Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-              ),
-              WRATHBENCH_MODULE_URL: moduleUrl,
-              WRATHBENCH_MODULE_SECRET: moduleSecret,
-            },
+            env: buildLightSquadMcpEnv(moduleUrl, moduleSecret),
           },
         },
       },
@@ -177,31 +241,46 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
           }
         }
       } else if (rec.type === "result") {
-        if (typeof rec.total_cost_usd === "number") costUsd = rec.total_cost_usd;
-        if (rec.is_error === true) {
+        if (typeof rec.total_cost_usd === "number" && Number.isFinite(rec.total_cost_usd)) {
+          costUsd = rec.total_cost_usd;
+          opts.onCost?.(costUsd);
+        }
+        if (rec.subtype === "error_max_budget_usd") {
+          hitMaxBudget = true;
+        } else if (rec.is_error === true) {
           errorMsg = typeof rec.result === "string" ? rec.result : "light squad driver error";
         }
       }
     }
 
+    if (hitMaxBudget) {
+      log(`[light-squad] cost budget reached (${turns} turn(s)${costUsd !== null ? `, $${costUsd.toFixed(2)}` : ""})`);
+      return { status: "stopped", endReason: "max-cost", turns, costUsd };
+    }
     if (opts.signal.aborted) {
-      return { status: "stopped", turns, costUsd };
+      return { status: "stopped", endReason: "stopped", turns, costUsd };
     }
     if (errorMsg) {
       log(`[light-squad] error: ${errorMsg}`);
-      return { status: "error", turns, costUsd, error: errorMsg };
+      return { status: "error", endReason: "error", turns, costUsd, error: errorMsg };
     }
     log(`[light-squad] finished (${turns} turn(s)${costUsd !== null ? `, $${costUsd.toFixed(2)}` : ""})`);
-    return { status: "completed", turns, costUsd };
+    return { status: "completed", endReason: "completed", turns, costUsd };
   } catch (err) {
     if (opts.signal.aborted) {
-      return { status: "stopped", turns, costUsd };
+      return { status: "stopped", endReason: "stopped", turns, costUsd };
     }
     const detail = err instanceof Error ? err.message : String(err);
     log(`[light-squad] failed: ${detail}`);
-    return { status: "error", turns, costUsd, error: detail };
+    return { status: "error", endReason: "error", turns, costUsd, error: detail };
   } finally {
     opts.signal.removeEventListener("abort", onAbort);
     if (!abortController.signal.aborted) abortController.abort("light-squad-done");
+    if (lease) {
+      // Conservative release: if aborted mid-query before SDK reported spend, charge the lease
+      // slice against the pool so concurrent members cannot overspend an unmeasured balance.
+      const billed = costUsd !== null ? costUsd : startedQuery ? lease.limitUsd : 0;
+      lease.release(billed);
+    }
   }
 }

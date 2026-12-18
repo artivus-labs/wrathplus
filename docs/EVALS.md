@@ -187,6 +187,36 @@ Bearer tokens and foreign player chat are scrubbed before writing. Any finalized
 
 ---
 
+## Hybrid multi-agent raids (`--hybrid`)
+
+Large raid evals (such as `icecrown-citadel@1` and `icecrown-citadel-25@1`) can run selected POVs on WrathPlus 3D clients while the remaining roster seats run as lightweight WrathBench (`mod-agent`) clients under a single `eval party` command:
+
+```sh
+cd agents/example
+bun src/cli.ts eval party \
+  --eval icecrown-citadel-25@1 \
+  --members Tankraidb,Healraidd \
+  --hybrid \
+  --wrathbench-dir /path/to/WrathBench \
+  --driver claude --model sonnet \
+  --plus --record-on-instance --minutes 15
+```
+
+### Supported drivers
+- **`claude`**: Runs the selected `--members` on WrathPlus 3D clients and the remaining `roster - members` seats through the hardened `light-squad-mcp.ts` stdio MCP server (bounded structured game actions only — no arbitrary code execution, allowlisted MCP environment, `permissionMode: "dontAsk"`).
+- **`stub`**: Uses a zero-cost `$0` stub light-squad runner that makes no LLM calls and stays idle until the party stops.
+- Other drivers (e.g. `codex`) are rejected **before staging or launching** any clients when `--hybrid` is set.
+
+### Cost cap semantics (`--max-cost-usd`)
+- When `--max-cost-usd` is set on a paid hybrid run, the shared `BudgetAllocator` divides the budget into disjoint leases across `N + 1` participants (`N` WrathPlus 3D clients plus 1 light-squad coordinator) and passes the light squad's disjoint slice to Claude Agent SDK via `maxBudgetUsd`.
+- If the light squad is aborted mid-query before final spend is reported, its lease is conservatively charged against the shared pool, `lightSquad.costUsd` remains `null`, and the party summary marks `costIncomplete: true` (`(partial)`) instead of silently counting missing spend as `$0`.
+
+### Termination & failure semantics
+- The light-squad promise is observed from launch: if the light squad errors, rejects, hits `max-cost`, or ends prematurely while 3D members are still active, the orchestrator immediately aborts the shared party signal so every active 3D member finalizes its session/recording before client teardown.
+- On normal party completion (goal boss kill, wall-clock cap, or `SIGINT`/`SIGTERM`), the orchestrator cleanly aborts the light squad and logs out/closes all light-client sockets with per-client timeout guards.
+
+---
+
 ## Adding a custom eval
 
 Evals are defined once in [`agents/console/server/evals.ts`](../agents/console/server/evals.ts) and automatically flow through the CLI runner, live poller, offline scorer, and Console `/evals` UI.
