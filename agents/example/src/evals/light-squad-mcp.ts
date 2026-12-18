@@ -10,7 +10,7 @@
 // - Never leaks WRATHBENCH_MODULE_SECRET in tool outputs or error strings.
 
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -75,6 +75,17 @@ export interface LightKnownSpell {
   readonly passive?: boolean;
 }
 
+export interface LightGroupMember {
+  readonly guid?: string;
+  readonly name?: string;
+  readonly online?: boolean;
+}
+
+export interface LightGroupState {
+  readonly inGroup?: boolean;
+  readonly members?: readonly LightGroupMember[];
+}
+
 export interface LightClientState {
   readonly self: {
     readonly guid?: string;
@@ -89,7 +100,7 @@ export interface LightClientState {
   readonly nearby?: ReadonlyMap<string, unknown>;
   readonly chat?: readonly LightChatEntry[];
   units?(filter?: Record<string, unknown>): LightUnitView[];
-  group?(): { readonly members?: readonly unknown[] } | undefined;
+  group?(): LightGroupState | undefined;
   spells?(): readonly LightKnownSpell[];
 }
 
@@ -290,6 +301,17 @@ function parseStringArray(raw: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+export const LIGHT_SQUAD_FATAL_PREFIX = "__WRATHPLUS_LIGHT_SQUAD_FATAL__:";
+
+export interface SquadHealthEvent {
+  readonly state: "healthy" | "recovering" | "lost" | "stopped";
+  readonly online: number;
+  readonly total: number;
+  readonly attempts: number;
+  readonly reason?: string;
+  readonly updatedAt: string;
+}
+
 export interface LightSquadManagerOptions {
   readonly seats: readonly LightSeatSpec[];
   readonly moduleUrl: string;
@@ -301,6 +323,16 @@ export interface LightSquadManagerOptions {
   readonly actionTimeoutMs?: number;
   readonly combatRoundMaxMs?: number;
   readonly logoutTimeoutMs?: number;
+  /** Optional JSON file where atomic health state transitions are written for the runner. */
+  readonly healthFile?: string;
+  /** Periodic background check interval for total socket loss (default 2000ms; 0 disables timer). */
+  readonly healthCheckIntervalMs?: number;
+  /** Consecutive bounded recovery attempts before declaring terminal zero-seat loss (default 3). */
+  readonly maxRecoveryAttempts?: number;
+  /** Delay between bounded recovery attempts (default 2000ms). */
+  readonly recoveryIntervalMs?: number;
+  /** Deterministic callback invoked once when persistent zero-seat loss is declared. */
+  readonly onTerminalHealthLoss?: (event: SquadHealthEvent) => void;
   readonly log?: (line: string) => void;
 }
 
@@ -487,11 +519,22 @@ export class LightSquadManager {
   private readonly actionTimeoutMs: number;
   private readonly combatRoundMaxMs: number;
   private readonly logoutTimeoutMs: number;
+  private readonly healthFile?: string;
+  private readonly healthCheckIntervalMs: number;
+  private readonly maxRecoveryAttempts: number;
+  private readonly recoveryIntervalMs: number;
+  private readonly onTerminalHealthLoss?: (event: SquadHealthEvent) => void;
   private readonly log: (line: string) => void;
   private readonly clients = new Map<string, LightClient>();
   private readonly activeLoops = new Set<AbortController>();
   private epoch = 0;
   private closedPermanently = false;
+  private intentionalLogout = false;
+  private healthState: SquadHealthEvent["state"] = "healthy";
+  private healthTimer: ReturnType<typeof setInterval> | null = null;
+  private recoveryAbort: AbortController | null = null;
+  private recoveryPromise: Promise<void> | null = null;
+  private terminalLossEmitted = false;
 
   constructor(opts: LightSquadManagerOptions) {
     this.seats = opts.seats;
@@ -504,7 +547,16 @@ export class LightSquadManager {
     this.actionTimeoutMs = opts.actionTimeoutMs ?? 8_000;
     this.combatRoundMaxMs = opts.combatRoundMaxMs ?? 30_000;
     this.logoutTimeoutMs = opts.logoutTimeoutMs ?? 5_000;
+    this.healthFile = opts.healthFile;
+    this.healthCheckIntervalMs = opts.healthCheckIntervalMs ?? 2_000;
+    this.maxRecoveryAttempts = Math.max(0, Math.floor(opts.maxRecoveryAttempts ?? 3));
+    this.recoveryIntervalMs = Math.max(0, Math.floor(opts.recoveryIntervalMs ?? 2_000));
+    this.onTerminalHealthLoss = opts.onTerminalHealthLoss;
     this.log = opts.log ?? ((line) => console.error(line));
+  }
+
+  get currentHealthState(): SquadHealthEvent["state"] {
+    return this.healthState;
   }
 
   get onlineCount(): number {
@@ -710,24 +762,187 @@ export class LightSquadManager {
   }
 
   private resolveLowestHpAllyGuid(c: LightClient): string | undefined {
-    const allies = unitsOf(c)
-      .filter(
-        (u) =>
-          u.type === "player" &&
-          !u.dead &&
-          typeof u.health === "number" &&
-          typeof u.maxHealth === "number" &&
-          u.maxHealth > 0 &&
-          u.health < u.maxHealth,
-      )
-      .sort((a, b) => (a.health! / a.maxHealth!) - (b.health! / b.maxHealth!));
-    if (allies[0]) return allies[0].guid;
+    const candidates: Array<{ guid: string; hpPct: number }> = [];
+
+    // Include self in the same HP% comparison if alive and wounded.
+    const selfGuid = c.state.self?.guid;
+    const selfDead = Boolean(c.state.self?.dead?.value);
     const selfHp = c.state.self?.health?.value;
     const selfMax = c.state.self?.maxHealth?.value;
-    if (typeof selfHp === "number" && typeof selfMax === "number" && selfMax > 0 && selfHp < selfMax) {
-      return c.state.self?.guid;
+    if (
+      !selfDead &&
+      typeof selfGuid === "string" &&
+      selfGuid.length > 0 &&
+      typeof selfHp === "number" &&
+      typeof selfMax === "number" &&
+      selfMax > 0 &&
+      selfHp < selfMax
+    ) {
+      candidates.push({ guid: selfGuid, hpPct: selfHp / selfMax });
     }
-    return undefined;
+
+    // Restrict other heal candidates strictly to living, non-hostile current party/raid members.
+    let group: LightGroupState | undefined;
+    try {
+      group = c.state.group?.();
+    } catch {
+      group = undefined;
+    }
+
+    if (group && group.inGroup !== false && Array.isArray(group.members) && group.members.length > 0) {
+      const memberGuids = new Set<string>();
+      const memberNames = new Set<string>();
+      for (const m of group.members) {
+        if (typeof m?.guid === "string" && m.guid.length > 0) memberGuids.add(m.guid);
+        if (typeof m?.name === "string" && m.name.trim().length > 0) memberNames.add(m.name.trim().toLowerCase());
+      }
+
+      for (const u of unitsOf(c)) {
+        if (u.type !== "player" || u.dead) continue;
+        if (u.reaction === "hostile" || (u.reaction !== undefined && u.reaction !== "friendly")) continue;
+        const inCurrentGroup =
+          memberGuids.has(u.guid) ||
+          (typeof u.name === "string" && memberNames.has(u.name.trim().toLowerCase()));
+        if (!inCurrentGroup) continue;
+        if (typeof u.health !== "number" || typeof u.maxHealth !== "number" || u.maxHealth <= 0 || u.health >= u.maxHealth) {
+          continue;
+        }
+        if (selfGuid && u.guid === selfGuid) continue; // Already ranked above.
+        candidates.push({ guid: u.guid, hpPct: u.health / u.maxHealth });
+      }
+    }
+
+    candidates.sort((a, b) => a.hpPct - b.hpPct);
+    return candidates[0]?.guid;
+  }
+
+  private writeHealthEvent(event: SquadHealthEvent): void {
+    this.healthState = event.state;
+    if (!this.healthFile) return;
+    try {
+      const tmp = `${this.healthFile}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+      renameSync(tmp, this.healthFile);
+    } catch {
+      // Best-effort health file update.
+    }
+  }
+
+  private stopHealthMonitor(): void {
+    if (this.healthTimer !== null) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+    if (this.recoveryAbort && !this.recoveryAbort.signal.aborted) {
+      this.recoveryAbort.abort("monitor-stopped");
+    }
+    this.recoveryAbort = null;
+  }
+
+  private startHealthMonitor(): void {
+    if (this.healthTimer !== null || this.healthCheckIntervalMs <= 0 || this.closedPermanently) return;
+    this.healthTimer = setInterval(() => {
+      if (this.closedPermanently || this.intentionalLogout || this.terminalLossEmitted) return;
+      if (this.onlineCount === 0 && !this.recoveryPromise) {
+        void this.runBoundedRecovery("all light-client squad sockets closed");
+      }
+    }, this.healthCheckIntervalMs);
+    this.healthTimer.unref?.();
+  }
+
+  private async runBoundedRecovery(initialReason: string): Promise<void> {
+    if (this.recoveryPromise || this.closedPermanently || this.intentionalLogout || this.terminalLossEmitted) return;
+    const startEpoch = this.epoch;
+    const ac = new AbortController();
+    this.recoveryAbort = ac;
+
+    const task = (async () => {
+      try {
+        for (let attempt = 1; attempt <= this.maxRecoveryAttempts; attempt++) {
+          if (ac.signal.aborted || this.closedPermanently || this.intentionalLogout || this.epoch !== startEpoch) {
+            return;
+          }
+          if (this.onlineCount > 0) {
+            this.writeHealthEvent({
+              state: "healthy",
+              online: this.onlineCount,
+              total: this.seats.length,
+              attempts: attempt - 1,
+              updatedAt: new Date().toISOString(),
+            });
+            return;
+          }
+          this.writeHealthEvent({
+            state: "recovering",
+            online: 0,
+            total: this.seats.length,
+            attempts: attempt,
+            reason: initialReason,
+            updatedAt: new Date().toISOString(),
+          });
+          if (this.recoveryIntervalMs > 0) {
+            await abortableSleep(this.recoveryIntervalMs, ac.signal);
+          }
+          if (ac.signal.aborted || this.closedPermanently || this.intentionalLogout || this.epoch !== startEpoch) {
+            return;
+          }
+          await Promise.all(this.seats.map((s) => this.ensureLoggedIn(s, startEpoch)));
+          if (ac.signal.aborted || this.closedPermanently || this.intentionalLogout || this.epoch !== startEpoch) {
+            return;
+          }
+          if (this.onlineCount > 0) {
+            this.writeHealthEvent({
+              state: "healthy",
+              online: this.onlineCount,
+              total: this.seats.length,
+              attempts: attempt,
+              updatedAt: new Date().toISOString(),
+            });
+            return;
+          }
+        }
+
+        if (ac.signal.aborted || this.closedPermanently || this.intentionalLogout || this.epoch !== startEpoch) {
+          return;
+        }
+        if (this.onlineCount > 0) {
+          this.writeHealthEvent({
+            state: "healthy",
+            online: this.onlineCount,
+            total: this.seats.length,
+            attempts: this.maxRecoveryAttempts,
+            updatedAt: new Date().toISOString(),
+          });
+          return;
+        }
+
+        // Persistent zero-seat loss: emit deterministic terminal health event for the runner.
+        this.terminalLossEmitted = true;
+        this.stopHealthMonitor();
+        this.cancelActiveLoops();
+        const fatalEvent: SquadHealthEvent = {
+          state: "lost",
+          online: 0,
+          total: this.seats.length,
+          attempts: this.maxRecoveryAttempts,
+          reason: `${initialReason} (0/${this.seats.length} online after ${this.maxRecoveryAttempts} recovery attempt(s))`,
+          updatedAt: new Date().toISOString(),
+        };
+        this.writeHealthEvent(fatalEvent);
+        this.log(`${LIGHT_SQUAD_FATAL_PREFIX}${JSON.stringify(fatalEvent)}`);
+        try {
+          this.onTerminalHealthLoss?.(fatalEvent);
+        } catch {
+          // Never let callback errors crash the MCP process.
+        }
+      } finally {
+        if (this.recoveryAbort === ac) this.recoveryAbort = null;
+        this.recoveryPromise = null;
+      }
+    })();
+
+    this.recoveryPromise = task;
+    await task;
   }
 
   private cancelActiveLoops(): void {
@@ -743,10 +958,31 @@ export class LightSquadManager {
         if (this.closedPermanently) {
           return { text: "LightSquadManager is shut down; cannot log in new sessions.", isError: true };
         }
+        this.intentionalLogout = false;
+        this.terminalLossEmitted = false;
         const loginEpoch = this.epoch;
         const seats = await Promise.all(this.seats.map((s) => this.ensureLoggedIn(s, loginEpoch)));
         const okCount = seats.filter((r) => r.ok).length;
-        return { text: safeJson({ okCount, total: seats.length, seats }, this.moduleSecret) };
+        if (okCount > 0) {
+          this.writeHealthEvent({
+            state: "healthy",
+            online: this.onlineCount,
+            total: seats.length,
+            attempts: 0,
+            updatedAt: new Date().toISOString(),
+          });
+          this.startHealthMonitor();
+          return { text: safeJson({ okCount, total: seats.length, seats }, this.moduleSecret) };
+        }
+        // All logins failed: trigger bounded automatic recovery so persistent failure signals the runner.
+        void this.runBoundedRecovery("initial login_squad failed for all seats");
+        return {
+          text: safeJson(
+            { okCount: 0, total: seats.length, error: "all light-client logins failed", seats },
+            this.moduleSecret,
+          ),
+          isError: true,
+        };
       }
 
       if (name === "squad_status") {
@@ -796,6 +1032,7 @@ export class LightSquadManager {
             {
               online: this.onlineCount,
               total: this.seats.length,
+              healthState: this.healthState,
               ...(targetMap !== undefined ? { targetMap, inInstance } : {}),
               seats,
               nearbyFromLead: nearbyUnits,
@@ -975,6 +1212,9 @@ export class LightSquadManager {
       }
 
       if (name === "cast_squad") {
+        if (this.onlineCount === 0) {
+          return { text: safeJson({ error: "no online squad seats", online: 0, healthState: this.healthState }, this.moduleSecret), isError: true };
+        }
         const spell = args.spell;
         if (typeof spell !== "string" && typeof spell !== "number") {
           return { text: "cast_squad requires `spell` (string name or numeric ID).", isError: true };
@@ -1012,6 +1252,9 @@ export class LightSquadManager {
       }
 
       if (name === "attack_squad") {
+        if (this.onlineCount === 0) {
+          return { text: safeJson({ error: "no online squad seats", online: 0, healthState: this.healthState }, this.moduleSecret), isError: true };
+        }
         const targetGuidArg = typeof args.targetGuid === "string" ? args.targetGuid : undefined;
         const targetNameArg = typeof args.targetName === "string" ? args.targetName : undefined;
         const spell = typeof args.spell === "string" || typeof args.spell === "number" ? args.spell : undefined;
@@ -1041,6 +1284,18 @@ export class LightSquadManager {
       }
 
       if (name === "combat_round") {
+        if (this.onlineCount === 0) {
+          if (!this.intentionalLogout && !this.closedPermanently && !this.recoveryPromise && !this.terminalLossEmitted) {
+            void this.runBoundedRecovery("combat_round invoked with zero online seats");
+          }
+          return {
+            text: safeJson(
+              { status: "error", error: "no online squad seats", online: 0, healthState: this.healthState },
+              this.moduleSecret,
+            ),
+            isError: true,
+          };
+        }
         const rawSec = Number(args.durationSeconds ?? 15);
         const requestedMs = Number.isFinite(rawSec) && rawSec > 0 ? Math.round(rawSec * 1_000) : 15_000;
         const durationMs = Math.max(500, Math.min(this.combatRoundMaxMs, requestedMs));
@@ -1063,8 +1318,16 @@ export class LightSquadManager {
         let attacksIssued = 0;
         let spellsCast = 0;
         let healsCast = 0;
+        let lostAllSeats = false;
         try {
           while (!loopAbort.signal.aborted && Date.now() < deadline && !this.closedPermanently) {
+            if (this.onlineCount === 0) {
+              lostAllSeats = true;
+              if (!this.intentionalLogout && !this.recoveryPromise && !this.terminalLossEmitted) {
+                void this.runBoundedRecovery("all squad seats disconnected during combat_round");
+              }
+              break;
+            }
             ticks += 1;
             const remaining = Math.max(50, deadline - Date.now());
             const stepCap = Math.min(this.actionTimeoutMs, remaining);
@@ -1113,6 +1376,25 @@ export class LightSquadManager {
         }
 
         const cancelledReason = loopAbort.signal.aborted ? String(loopAbort.signal.reason ?? "cancelled") : "completed";
+        const online = this.onlineCount;
+        if (lostAllSeats || (online === 0 && cancelledReason !== "squad-shutdown")) {
+          return {
+            text: safeJson(
+              {
+                status: "error",
+                error: "all squad seats disconnected during combat_round",
+                ticks,
+                attacksIssued,
+                spellsCast,
+                healsCast,
+                online,
+                healthState: this.healthState,
+              },
+              this.moduleSecret,
+            ),
+            isError: true,
+          };
+        }
         return {
           text: safeJson(
             {
@@ -1121,7 +1403,7 @@ export class LightSquadManager {
               attacksIssued,
               spellsCast,
               healsCast,
-              online: this.onlineCount,
+              online,
             },
             this.moduleSecret,
           ),
@@ -1165,8 +1447,19 @@ export class LightSquadManager {
 
   async logoutAll(permanent = false): Promise<LogoutSummary> {
     if (permanent) this.closedPermanently = true;
+    this.intentionalLogout = true;
     this.epoch += 1;
+    this.stopHealthMonitor();
     this.cancelActiveLoops();
+    if (!this.terminalLossEmitted) {
+      this.writeHealthEvent({
+        state: "stopped",
+        online: 0,
+        total: this.seats.length,
+        attempts: 0,
+        updatedAt: new Date().toISOString(),
+      });
+    }
 
     const entries = [...this.clients.values()];
     this.clients.clear();
@@ -1291,6 +1584,7 @@ async function runCli(): Promise<void> {
       "wrathbench-dir": { type: "string" },
       "module-url": { type: "string" },
       "env-file": { type: "string" },
+      "health-file": { type: "string" },
     },
     allowPositionals: false,
   });
@@ -1301,6 +1595,7 @@ async function runCli(): Promise<void> {
   const envFile = values["env-file"] ?? join(wrathbenchDir, ".env");
   const moduleUrl = values["module-url"] ?? process.env.WRATHBENCH_MODULE_URL ?? "http://127.0.0.1:8086";
   const moduleSecret = resolveModuleSecret(process.env, envFile);
+  const healthFile = values["health-file"] ?? process.env.WRATHPLUS_LIGHT_SQUAD_HEALTH_FILE;
 
   const exclude = values.exclude ? values.exclude.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
   const only = values.members ? values.members.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
@@ -1316,6 +1611,7 @@ async function runCli(): Promise<void> {
     moduleSecret,
     connectClient,
     defaultPortal: EVAL_PORTAL_DEFAULTS[evalId],
+    ...(healthFile ? { healthFile } : {}),
   });
 
   // Never let a stray SDK socket error crash all active light-client sessions.

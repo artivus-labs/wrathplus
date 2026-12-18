@@ -12,7 +12,9 @@ import {
   scrubSecret,
   selectLightSeats,
   type LightClient,
+  type LightGroupState,
   type LightUnitView,
+  type SquadHealthEvent,
 } from "../src/evals/light-squad-mcp.ts";
 import {
   buildLightSquadMcpEnv,
@@ -29,6 +31,7 @@ import {
 import type { EvalRunnerSummary } from "../src/evals/types.ts";
 
 function makeFakeClient(opts: {
+  guid?: string;
   map?: number;
   x?: number;
   y?: number;
@@ -37,6 +40,7 @@ function makeFakeClient(opts: {
   maxHp?: number;
   dead?: boolean;
   units?: LightUnitView[];
+  group?: LightGroupState;
   spells?: Array<{ spellId?: number; name?: string; rank?: string; passive?: boolean }>;
   chat?: Array<{ seq: number; ts: number; type: number; senderName?: string; message: string }>;
   closed?: boolean;
@@ -72,7 +76,7 @@ function makeFakeClient(opts: {
     },
     state: {
       self: {
-        guid: "42",
+        guid: opts.guid ?? "42",
         get position() {
           return { value: { ...pos, map } };
         },
@@ -88,7 +92,14 @@ function makeFakeClient(opts: {
       nearby: nearbyMap,
       chat: opts.chat ?? [{ seq: 1, ts: 1000, type: 3, senderName: "Tankraidb", message: "Pulling Marrowgar!" }],
       units: () => opts.units ?? [],
-      group: () => ({ members: new Array(25).fill({}) }),
+      group: () =>
+        opts.group ?? {
+          inGroup: true,
+          members: [
+            { guid: "10", name: "Tankraidb", online: true },
+            ...new Array(24).fill({}).map((_, i) => ({ guid: String(100 + i), name: `Member${i}`, online: true })),
+          ],
+        },
       spells: () =>
         opts.spells ?? [
           { spellId: 48161, name: "Power Word: Fortitude", rank: "Rank 8", passive: false },
@@ -736,5 +747,243 @@ describe("hardened WrathBench light-squad MCP & hybrid party safeguards", () => 
       statusServer.stop(true);
       rmSync(tmpHome, { recursive: true, force: true });
     }
+  });
+
+  test("zero-seat health monitor runs bounded recovery, recovers transient drops, aborts open SDK stream on persistent loss, and ignores intentional teardown", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "wp-health-test-"));
+    try {
+      // 1) Initial all-fail: login_squad returns isError, combat_round fails closed, bounded recovery emits terminal lost.
+      const initHealthFile = join(tmpDir, "init-fail.json");
+      let initFatal: SquadHealthEvent | null = null;
+      let initConnectAttempts = 0;
+      const mgrInitFail = new LightSquadManager({
+        seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" }],
+        moduleUrl: "http://127.0.0.1:8086",
+        moduleSecret: "sec",
+        healthFile: initHealthFile,
+        healthCheckIntervalMs: 15,
+        maxRecoveryAttempts: 2,
+        recoveryIntervalMs: 15,
+        onTerminalHealthLoss: (ev) => {
+          initFatal = ev;
+        },
+        connectClient: async () => {
+          initConnectAttempts += 1;
+          throw new Error("connection refused");
+        },
+        log: () => {},
+      });
+
+      const loginRes = await mgrInitFail.handleTool("login_squad");
+      expect(loginRes.isError).toBe(true);
+      expect(JSON.parse(loginRes.text).okCount).toBe(0);
+
+      const roundZero = await mgrInitFail.handleTool("combat_round", { durationSeconds: 1 });
+      expect(roundZero.isError).toBe(true);
+      expect(JSON.parse(roundZero.text).online).toBe(0);
+
+      await Bun.sleep(120);
+      expect(initFatal).not.toBeNull();
+      expect(initFatal!.state).toBe("lost");
+      expect(initFatal!.online).toBe(0);
+      expect(initConnectAttempts).toBe(3); // 1 initial + 2 bounded recovery attempts.
+      await mgrInitFail.logoutAll(true);
+
+      // 2) Transient socket drop mid-run: automatic recovery reconnects without declaring terminal loss.
+      const transientFile = join(tmpDir, "transient.json");
+      let transientFatal: SquadHealthEvent | null = null;
+      let transientClients: Array<ReturnType<typeof makeFakeClient>> = [];
+      let failRecoveryOnce = true;
+      const mgrTransient = new LightSquadManager({
+        seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" }],
+        moduleUrl: "http://127.0.0.1:8086",
+        moduleSecret: "sec",
+        healthFile: transientFile,
+        healthCheckIntervalMs: 15,
+        maxRecoveryAttempts: 3,
+        recoveryIntervalMs: 15,
+        onTerminalHealthLoss: (ev) => {
+          transientFatal = ev;
+        },
+        connectClient: async () => {
+          if (transientClients.length > 0 && failRecoveryOnce) {
+            failRecoveryOnce = false;
+            throw new Error("transient blip");
+          }
+          const c = makeFakeClient({ map: 631 });
+          transientClients.push(c);
+          return c;
+        },
+        log: () => {},
+      });
+      await mgrTransient.handleTool("login_squad");
+      expect(mgrTransient.onlineCount).toBe(1);
+      // Drop the live socket while idle!
+      transientClients[0]!.closedFlag = true;
+      await Bun.sleep(120);
+      expect(mgrTransient.onlineCount).toBe(1);
+      expect(mgrTransient.currentHealthState).toBe("healthy");
+      expect(transientFatal).toBeNull();
+      // Intentional teardown must NOT emit terminal health loss.
+      await mgrTransient.logoutAll(true);
+      await Bun.sleep(50);
+      expect(transientFatal).toBeNull();
+      expect(mgrTransient.currentHealthState).toBe("stopped");
+
+      // 3) Persistent socket loss while runLightSquad's Claude SDK stream remains open -> runner aborts stream deterministically!
+      const persistentFile = join(tmpDir, "persistent.json");
+      let allowConnect = true;
+      const liveSockets: Array<ReturnType<typeof makeFakeClient>> = [];
+      const mgrPersistent = new LightSquadManager({
+        seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" }],
+        moduleUrl: "http://127.0.0.1:8086",
+        moduleSecret: "sec",
+        healthFile: persistentFile,
+        healthCheckIntervalMs: 15,
+        maxRecoveryAttempts: 2,
+        recoveryIntervalMs: 15,
+        connectClient: async () => {
+          if (!allowConnect) throw new Error("worldserver unreachable");
+          const c = makeFakeClient({ map: 631 });
+          liveSockets.push(c);
+          return c;
+        },
+        log: () => {},
+      });
+      await mgrPersistent.handleTool("login_squad");
+      expect(mgrPersistent.onlineCount).toBe(1);
+
+      const wp = selectPartyMembers(ICECROWN_CITADEL_25_MEMBERS, ["Tankraidb"]);
+      const light = selectHybridLightMembers(ICECROWN_CITADEL_25_MEMBERS, wp);
+      let sdkStreamAborted = false;
+
+      const runnerPromise = runLightSquad({
+        driver: "claude",
+        evalId: ICECROWN_CITADEL_25_EVAL_ID,
+        evalName: "Icecrown Citadel (25-Player)",
+        lightMembers: light,
+        wrathplusMembers: wp,
+        wrathbenchDir: "/tmp/wrathbench",
+        moduleSecret: "sec",
+        model: "sonnet",
+        maxDurationMs: 60_000,
+        signal: new AbortController().signal,
+        healthFile: persistentFile,
+        healthPollMs: 15,
+        log: () => {},
+        queryFn: ({ options }) => {
+          options?.abortController?.signal.addEventListener("abort", () => {
+            sdkStreamAborted = true;
+          });
+          return (async function* () {
+            // Stream stays open indefinitely waiting on next turn, simulating a live coordinator!
+            yield {
+              type: "assistant",
+              message: { content: [{ type: "tool_use", name: "mcp__wrathbench__login_squad" }] },
+            } as never;
+            await new Promise(() => {});
+          })();
+        },
+      });
+
+      // Now drop all sockets and refuse reconnects while SDK stream is still open!
+      await Bun.sleep(25);
+      allowConnect = false;
+      liveSockets[0]!.closedFlag = true;
+
+      const runnerRes = await runnerPromise;
+      expect(sdkStreamAborted).toBe(true);
+      expect(runnerRes.status).toBe("error");
+      expect(runnerRes.endReason).toBe("error");
+      expect(runnerRes.error).toContain("0/1 online");
+      await mgrPersistent.logoutAll(true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("combat_round and cast_squad healers strictly target living party/raid members + self, rejecting hostiles and outsiders", async () => {
+    const groupRoster: LightGroupState = {
+      inGroup: true,
+      members: [
+        { guid: "10", name: "Tankraidb", online: true }, // 3D WrathPlus tank
+        { guid: "42", name: "Healraide", online: true }, // self
+      ],
+    };
+
+    // Case A: Self at 5%, grouped tank at 25%, hostile outsider at 1%, friendly outsider at 2% -> MUST heal self ("42")!
+    const healerSelfLowest = makeFakeClient({
+      guid: "42",
+      map: 631,
+      hp: 1500,
+      maxHp: 30000, // 5%
+      group: groupRoster,
+      units: [
+        { guid: "99", name: "EnemyRogue", type: "player", reaction: "hostile", health: 300, maxHealth: 30000, dead: false }, // 1% hostile!
+        { guid: "88", name: "RandomBystander", type: "player", reaction: "friendly", health: 600, maxHealth: 30000, dead: false }, // 2% outsider!
+        { guid: "10", name: "Tankraidb", type: "player", reaction: "friendly", health: 10000, maxHealth: 40000, dead: false }, // 25% raid tank
+      ],
+    });
+    const mgrA = new LightSquadManager({
+      seats: [{ member: "discpriest", character: "Healraide", account: "EVAL04", role: "discipline Priest (healer)", roleKind: "healer" }],
+      moduleUrl: "http://127.0.0.1:8086",
+      moduleSecret: "sec",
+      healthCheckIntervalMs: 0,
+      connectClient: async () => healerSelfLowest,
+      log: () => {},
+    });
+    await mgrA.handleTool("login_squad");
+    await mgrA.handleTool("combat_round", { durationSeconds: 0.5, intervalMs: 1000, healSpell: "Flash Heal" });
+    expect(healerSelfLowest.castCalls.length).toBeGreaterThanOrEqual(1);
+    expect(healerSelfLowest.castCalls.every((c) => c.targetGuid === "42")).toBe(true);
+
+    // Case B: Self at 80%, 3D raid member Tankraidb at 25%, hostile outsider at 1%, friendly outsider at 2%, hostile spoof matching name at 1% -> MUST heal Tankraidb ("10")!
+    const healerTankLowest = makeFakeClient({
+      guid: "42",
+      map: 631,
+      hp: 24000,
+      maxHp: 30000, // 80%
+      group: groupRoster,
+      units: [
+        { guid: "99", name: "EnemyRogue", type: "player", reaction: "hostile", health: 300, maxHealth: 30000, dead: false },
+        { guid: "98", name: "Tankraidb", type: "player", reaction: "hostile", health: 300, maxHealth: 30000, dead: false }, // hostile!
+        { guid: "88", name: "FriendlyOutsider", type: "player", reaction: "friendly", health: 600, maxHealth: 30000, dead: false },
+        { guid: "10", name: "Tankraidb", type: "player", reaction: "friendly", health: 10000, maxHealth: 40000, dead: false }, // 25% 3D tank
+      ],
+    });
+    const mgrB = new LightSquadManager({
+      seats: [{ member: "discpriest", character: "Healraide", account: "EVAL04", role: "discipline Priest (healer)", roleKind: "healer" }],
+      moduleUrl: "http://127.0.0.1:8086",
+      moduleSecret: "sec",
+      healthCheckIntervalMs: 0,
+      connectClient: async () => healerTankLowest,
+      log: () => {},
+    });
+    await mgrB.handleTool("login_squad");
+    await mgrB.handleTool("cast_squad", { spell: "Flash Heal", targetMode: "lowest_hp_ally", roles: ["healer"] });
+    expect(healerTankLowest.castCalls).toEqual([{ spell: "Flash Heal", targetGuid: "10" }]);
+
+    // Case C: Not in a group (inGroup: false) -> friendly outsider at 1% ignored; self at 90% healed.
+    const healerSolo = makeFakeClient({
+      guid: "42",
+      map: 631,
+      hp: 27000,
+      maxHp: 30000, // 90%
+      group: { inGroup: false, members: [{ guid: "88", name: "StaleMember", online: true }] },
+      units: [
+        { guid: "88", name: "StaleMember", type: "player", reaction: "friendly", health: 300, maxHealth: 30000, dead: false },
+      ],
+    });
+    const mgrC = new LightSquadManager({
+      seats: [{ member: "discpriest", character: "Healraide", account: "EVAL04", role: "discipline Priest (healer)", roleKind: "healer" }],
+      moduleUrl: "http://127.0.0.1:8086",
+      moduleSecret: "sec",
+      healthCheckIntervalMs: 0,
+      connectClient: async () => healerSolo,
+      log: () => {},
+    });
+    await mgrC.handleTool("login_squad");
+    await mgrC.handleTool("cast_squad", { spell: "Flash Heal", targetMode: "lowest_hp_ally", roles: ["healer"] });
+    expect(healerSolo.castCalls).toEqual([{ spell: "Flash Heal", targetGuid: "42" }]);
   });
 });

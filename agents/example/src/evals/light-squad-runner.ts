@@ -8,15 +8,19 @@
 // - Provides a $0 stub path for `--driver stub` so stub runs never invoke paid inference.
 
 import { query, type Options, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { PartyMemberSpec } from "../../../console/server/evals-deadmines.ts";
 import { claudeAuth, claudeEnv } from "../env.ts";
 import {
   EVAL_PORTAL_DEFAULTS,
+  LIGHT_SQUAD_FATAL_PREFIX,
   LIGHT_SQUAD_TOOLS,
   resolveModuleSecret,
   seatSpecsFromParty,
   type LightSeatSpec,
+  type SquadHealthEvent,
 } from "./light-squad-mcp.ts";
 import type { BudgetAllocator, BudgetLease } from "./types.ts";
 
@@ -69,6 +73,10 @@ export interface RunLightSquadOptions {
   readonly log?: (line: string) => void;
   readonly queryFn?: LightSquadQueryFn;
   readonly mcpEntry?: string;
+  /** Optional health status file path override (testing). */
+  readonly healthFile?: string;
+  /** Polling interval for the MCP health file in ms (default 250). */
+  readonly healthPollMs?: number;
 }
 
 export interface LightSquadResult {
@@ -181,11 +189,43 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
   };
   opts.signal.addEventListener("abort", onAbort, { once: true });
 
+  let ownHealthDir: string | null = null;
+  let healthFile = opts.healthFile;
+  if (!healthFile) {
+    ownHealthDir = mkdtempSync(join(tmpdir(), "wp-light-health-"));
+    healthFile = join(ownHealthDir, "health.json");
+  }
+  const healthPollMs = Math.max(10, opts.healthPollMs ?? 250);
+
   let turns = 0;
   let costUsd: number | null = null;
   let errorMsg: string | undefined;
+  let fatalHealthError: string | undefined;
   let hitMaxBudget = false;
   let startedQuery = false;
+
+  const triggerTerminalHealthLoss = (reason: string) => {
+    if (fatalHealthError || opts.signal.aborted) return;
+    fatalHealthError = reason;
+    log(`[light-squad] terminal health loss: ${reason} — aborting coordinator`);
+    if (!abortController.signal.aborted) abortController.abort("light-squad-health-lost");
+  };
+
+  const pollHealthFile = () => {
+    if (!healthFile || fatalHealthError || opts.signal.aborted) return;
+    if (!existsSync(healthFile)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(healthFile, "utf8")) as Partial<SquadHealthEvent>;
+      if (parsed.state === "lost") {
+        triggerTerminalHealthLoss(parsed.reason || "light squad lost all seats");
+      }
+    } catch {
+      // Ignore partial/transient read.
+    }
+  };
+
+  const healthTimer = setInterval(pollHealthFile, healthPollMs);
+  healthTimer.unref?.();
 
   log(
     `[light-squad] launching ${seats.length} WrathBench light-client seat(s) (model=${opts.model}, auth=${claudeAuth()}${lease ? `, budget=$${lease.limitUsd.toFixed(2)}` : ""})`,
@@ -205,6 +245,22 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
         allowedTools: [...LIGHT_SQUAD_ALLOWED_TOOLS],
         tools: [],
         ...(lease ? { maxBudgetUsd: lease.limitUsd } : {}),
+        stderr: (data: string) => {
+          for (const rawLine of data.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            const idx = line.indexOf(LIGHT_SQUAD_FATAL_PREFIX);
+            if (idx !== -1) {
+              const payload = line.slice(idx + LIGHT_SQUAD_FATAL_PREFIX.length);
+              try {
+                const ev = JSON.parse(payload) as Partial<SquadHealthEvent>;
+                triggerTerminalHealthLoss(ev.reason || "light squad lost all seats");
+              } catch {
+                triggerTerminalHealthLoss("light squad lost all seats");
+              }
+            }
+          }
+        },
         mcpServers: {
           wrathbench: {
             command: process.execPath,
@@ -219,6 +275,8 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
               wrathbenchDir,
               "--module-url",
               moduleUrl,
+              "--health-file",
+              healthFile,
             ],
             env: buildLightSquadMcpEnv(moduleUrl, moduleSecret),
           },
@@ -226,9 +284,29 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
       },
     });
 
-    for await (const msg of stream) {
-      if (opts.signal.aborted) break;
-      const rec = msg as Record<string, unknown>;
+    const iter = stream[Symbol.asyncIterator]();
+    const nextOrAbort = (): Promise<IteratorResult<SDKMessage> | null> => {
+      if (abortController.signal.aborted) return Promise.resolve(null);
+      return new Promise<IteratorResult<SDKMessage> | null>((resolveNext, rejectNext) => {
+        const onStop = () => resolveNext(null);
+        abortController.signal.addEventListener("abort", onStop, { once: true });
+        iter.next().then(
+          (res) => {
+            abortController.signal.removeEventListener("abort", onStop);
+            resolveNext(res);
+          },
+          (err) => {
+            abortController.signal.removeEventListener("abort", onStop);
+            rejectNext(err);
+          },
+        );
+      });
+    };
+
+    while (!abortController.signal.aborted) {
+      const step = await nextOrAbort();
+      if (!step || step.done) break;
+      const rec = step.value as Record<string, unknown>;
       if (rec.type === "assistant") {
         turns += 1;
         const message = rec.message as { content?: Array<Record<string, unknown>> } | undefined;
@@ -252,7 +330,12 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
         }
       }
     }
+    void iter.return?.().catch(() => {});
 
+    pollHealthFile();
+    if (fatalHealthError && !opts.signal.aborted) {
+      return { status: "error", endReason: "error", turns, costUsd, error: fatalHealthError };
+    }
     if (hitMaxBudget) {
       log(`[light-squad] cost budget reached (${turns} turn(s)${costUsd !== null ? `, $${costUsd.toFixed(2)}` : ""})`);
       return { status: "stopped", endReason: "max-cost", turns, costUsd };
@@ -267,6 +350,9 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
     log(`[light-squad] finished (${turns} turn(s)${costUsd !== null ? `, $${costUsd.toFixed(2)}` : ""})`);
     return { status: "completed", endReason: "completed", turns, costUsd };
   } catch (err) {
+    if (fatalHealthError && !opts.signal.aborted) {
+      return { status: "error", endReason: "error", turns, costUsd, error: fatalHealthError };
+    }
     if (opts.signal.aborted) {
       return { status: "stopped", endReason: "stopped", turns, costUsd };
     }
@@ -274,8 +360,16 @@ export async function runLightSquad(opts: RunLightSquadOptions): Promise<LightSq
     log(`[light-squad] failed: ${detail}`);
     return { status: "error", endReason: "error", turns, costUsd, error: detail };
   } finally {
+    clearInterval(healthTimer);
     opts.signal.removeEventListener("abort", onAbort);
     if (!abortController.signal.aborted) abortController.abort("light-squad-done");
+    if (ownHealthDir) {
+      try {
+        rmSync(ownHealthDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
     if (lease) {
       // Conservative release: if aborted mid-query before SDK reported spend, charge the lease
       // slice against the pool so concurrent members cannot overspend an unmeasured balance.
