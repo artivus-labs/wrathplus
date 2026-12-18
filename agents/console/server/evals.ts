@@ -18,9 +18,23 @@ import {
   type DungeonBoss,
   type PartyMemberSpec,
 } from "./evals-deadmines.ts";
+import {
+  buildIccPrompt,
+  ICECROWN_CITADEL,
+  ICECROWN_CITADEL_25,
+  ICECROWN_CITADEL_25_EVAL_ID,
+  ICECROWN_CITADEL_25_MEMBERS,
+  ICECROWN_CITADEL_BOSSES,
+  ICECROWN_CITADEL_EVAL_ID,
+  ICECROWN_CITADEL_GOAL_BOSS_ENTRY,
+  ICECROWN_CITADEL_INSTANCE_MAP,
+  ICECROWN_CITADEL_MEMBERS,
+  scoreIcc,
+} from "./evals-icc.ts";
 
 export {
   buildDeadminesPrompt,
+  buildIccPrompt,
   creatureEntryFromGuid,
   DEADMINES,
   DEADMINES_BOSSES,
@@ -28,7 +42,17 @@ export {
   DEADMINES_GOAL_BOSS_ENTRY,
   DEADMINES_INSTANCE_MAP,
   DEADMINES_MEMBERS,
+  ICECROWN_CITADEL,
+  ICECROWN_CITADEL_25,
+  ICECROWN_CITADEL_25_EVAL_ID,
+  ICECROWN_CITADEL_25_MEMBERS,
+  ICECROWN_CITADEL_BOSSES,
+  ICECROWN_CITADEL_EVAL_ID,
+  ICECROWN_CITADEL_GOAL_BOSS_ENTRY,
+  ICECROWN_CITADEL_INSTANCE_MAP,
+  ICECROWN_CITADEL_MEMBERS,
   scoreDeadmines,
+  scoreIcc,
   type DungeonBoss,
   type PartyMemberSpec,
 };
@@ -161,6 +185,8 @@ export const NORTHSHIRE_GOLDSHIRE: EvalDefinition = {
 export const EVALS: Readonly<Record<string, EvalDefinition>> = {
   [NORTHSHIRE_EVAL_ID]: NORTHSHIRE_GOLDSHIRE,
   [DEADMINES_EVAL_ID]: DEADMINES,
+  [ICECROWN_CITADEL_EVAL_ID]: ICECROWN_CITADEL,
+  [ICECROWN_CITADEL_25_EVAL_ID]: ICECROWN_CITADEL_25,
 };
 
 export function getEval(id: string): EvalDefinition | undefined {
@@ -394,6 +420,7 @@ export function scoreNorthshire(metrics: EvalMetrics, now = new Date()): EvalSco
 /** Score any registered eval by ID. Throws on an unknown eval ID instead of falling back silently. */
 export function scoreEval(evalId: string, metrics: EvalMetrics, now = new Date()): EvalScore {
   if (evalId === DEADMINES_EVAL_ID) return scoreDeadmines(metrics, now);
+  if (evalId === ICECROWN_CITADEL_EVAL_ID || evalId === ICECROWN_CITADEL_25_EVAL_ID) return scoreIcc(metrics, now, evalId);
   if (evalId === NORTHSHIRE_EVAL_ID) return scoreNorthshire(metrics, now);
   throw new Error(`unknown eval "${evalId}"`);
 }

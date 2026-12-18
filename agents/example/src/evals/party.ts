@@ -19,10 +19,15 @@ import {
 import { join, resolve } from "node:path";
 import {
   buildDeadminesPrompt,
+  buildIccPrompt,
   DEADMINES_EVAL_ID,
   DEADMINES_MEMBERS,
   evalsDir,
   getEval,
+  ICECROWN_CITADEL_25_EVAL_ID,
+  ICECROWN_CITADEL_25_MEMBERS,
+  ICECROWN_CITADEL_EVAL_ID,
+  ICECROWN_CITADEL_MEMBERS,
   type EvalScore,
   type PartyMemberSpec,
 } from "../../../console/server/evals.ts";
@@ -178,6 +183,36 @@ export function selectPartyMembers(
   return selected;
 }
 
+function partySpecForEval(evalId: string): {
+  members: readonly PartyMemberSpec[];
+  scenario: string;
+  level: number;
+  buildPrompt: (member: PartyMemberSpec, roster: readonly PartyMemberSpec[], maxDurationMs: number) => string;
+} {
+  if (evalId === ICECROWN_CITADEL_25_EVAL_ID) {
+    return {
+      members: ICECROWN_CITADEL_25_MEMBERS,
+      scenario: "icecrown-steps",
+      level: 80,
+      buildPrompt: buildIccPrompt,
+    };
+  }
+  if (evalId === ICECROWN_CITADEL_EVAL_ID) {
+    return {
+      members: ICECROWN_CITADEL_MEMBERS,
+      scenario: "icecrown-steps",
+      level: 80,
+      buildPrompt: buildIccPrompt,
+    };
+  }
+  return {
+    members: DEADMINES_MEMBERS,
+    scenario: "moonbrook-mine",
+    level: 20,
+    buildPrompt: buildDeadminesPrompt,
+  };
+}
+
 /** Invoke WrathBench's `stage-party.ts` inside `oven/bun:1.4.4` on the local WrathBench Docker network. */
 export async function stageDeadminesParty(
   wrathbenchDir: string,
@@ -185,20 +220,25 @@ export async function stageDeadminesParty(
   members: readonly PartyMemberSpec[],
   partyId: string,
   log: (line: string) => void,
+  opts?: { scenario?: string; level?: number; label?: string },
 ): Promise<void> {
   const envFile = join(wrathbenchDir, ".env");
   if (!existsSync(envFile)) {
     throw new Error(`WrathBench .env not found at ${envFile} (required for --stage)`);
   }
+  const scenario = opts?.scenario ?? "moonbrook-mine";
+  const level = opts?.level ?? 20;
+  const label = opts?.label ?? (scenario === "icecrown-steps" ? "Icecrown Citadel" : "Deadmines");
   const req = {
     party: partyId,
     campaign: "wrathplus-eval",
     version: 1,
-    scenario: "moonbrook-mine",
-    level: 20,
+    scenario,
+    level,
     members: members.map((m) => ({
       member: m.member,
       role: m.role,
+      ...(m.spec ? { spec: m.spec } : {}),
       race: m.race,
       class: m.class,
       character: m.character,
@@ -206,7 +246,7 @@ export async function stageDeadminesParty(
       runId: `${partyId}-${m.member}`,
     })),
   };
-  log(`[party] staging ${members.length} Deadmines members via ${wrathbenchDir}/infra/fixtures/stage-party.ts ...`);
+  log(`[party] staging ${members.length} ${label} members via ${wrathbenchDir}/infra/fixtures/stage-party.ts ...`);
   const proc = Bun.spawn(
     [
       "docker",
@@ -640,7 +680,10 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
 
   const log = options.log ?? ((line) => console.log(line));
   const contract = options.contract === undefined ? "wrathbench" : options.contract;
-  const members = selectPartyMembers(DEADMINES_MEMBERS, options.memberFilter);
+  const spec = partySpecForEval(evalId);
+  const members = selectPartyMembers(spec.members, options.memberFilter);
+  const promptRoster =
+    evalId === ICECROWN_CITADEL_EVAL_ID || evalId === ICECROWN_CITADEL_25_EVAL_ID ? spec.members : members;
   const recordMemberSet = hasAutoRecordTriggers(options.autoRecord)
     ? selectAutoRecordMembers(members, options.recordMembers)
     : null;
@@ -657,7 +700,11 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     if (!options.wrathbenchDir) {
       throw new Error("pass --wrathbench-dir <path> (or set WRATHBENCH_DIR) when using --stage");
     }
-    await stageDeadminesParty(options.wrathbenchDir, options.wrathbenchNetwork ?? "wrathbench_wrathbench", members, partyId, log);
+    await stageDeadminesParty(options.wrathbenchDir, options.wrathbenchNetwork ?? "wrathbench_wrathbench", members, partyId, log, {
+      scenario: spec.scenario,
+      level: spec.level,
+      label: evalDef.title,
+    });
   }
 
   const partyClientsRoot = join(evalsDir(options.home), "party-clients", partyId);
@@ -784,9 +831,9 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
         watchdogTasks.push(watchdogTask);
 
         try {
-          const promptOverride = buildDeadminesPrompt(
+          const promptOverride = spec.buildPrompt(
             client.spec,
-            members,
+            promptRoster,
             options.maxDurationMs ?? evalDef.maxDurationMs,
           );
           const summary = await runMemberFn({
@@ -809,7 +856,7 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             drivers: options.drivers,
             character: client.spec.character,
             promptOverride,
-            party: { id: partyId, member: client.spec.member, role: client.spec.role, size: members.length },
+            party: { id: partyId, member: client.spec.member, role: client.spec.role, size: promptRoster.length },
             partyEventsFile,
             externalSignal: sharedAbort.signal,
             sharedKilledBosses,
