@@ -82,7 +82,15 @@ fn a_walks_corners_and_the_routes_end_are_not_shown_under_a_contract() {
         steep: false,
     };
     // Asked for (130, 200, 30); the navmesh reaches only (110, 200, 30).
-    start(&rig.lua, &rig.nav, &route, [130.0, 200.0, 30.0], None, 1);
+    start(
+        &rig.lua,
+        &rig.nav,
+        &route,
+        [130.0, 200.0, 30.0],
+        None,
+        1,
+        false,
+    );
     let goal = |rig: &Rig| -> Vec<f32> {
         let walk: Table = rig.lua.load("return AgentWalk()").eval().unwrap();
         walk.get("goal").unwrap()

@@ -95,6 +95,9 @@ pub(crate) struct Snapshot {
     /// A cinematic holds the client (`Cinematic::is_active`): the server shows the world around
     /// its flying camera, so the list is empty or far away, and the character cannot walk.
     pub cinematic: bool,
+    /// Flight granted (`CAN_FLY`, e.g. flying mount or Icecrown Spectral Gryphon) and airborne.
+    pub can_fly: bool,
+    pub flying: bool,
 }
 
 /// What the helpers a cinematic blocks say (`AgentNearby`'s second value, `AgentMoveTo`'s reason,
@@ -310,6 +313,9 @@ pub(crate) fn snapshot(
         })
         .collect();
     seen.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    let (can_fly, flying) = player
+        .as_ref()
+        .map_or((false, false), |p| (p.modes.can_fly, p.flying));
     let me = player.map(|p| Me {
         pos: to_world(p.pos),
         facing: p.facing().rem_euclid(std::f32::consts::TAU),
@@ -319,6 +325,8 @@ pub(crate) fn snapshot(
         shared.me = me;
         shared.objects = seen;
         shared.cinematic = cinematic.is_some_and(|c| c.is_active());
+        shared.can_fly = can_fly;
+        shared.flying = flying;
         shared.corpse = death.and_then(|d| d.corpse).map(|c| Corpse {
             pos: c.position,
             map: c.display_map,

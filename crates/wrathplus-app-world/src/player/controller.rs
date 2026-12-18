@@ -342,7 +342,7 @@ pub(super) fn control(
             if let Some(limit) = wrath_limit {
                 wrath_ground_gate.report(limit);
                 player.autorun = false;
-                player.auto_forward = false;
+                flight::clear_auto(&mut player);
                 player.horiz_vel = Vec3::ZERO;
                 player.vel_y = 0.0;
             }
@@ -526,7 +526,7 @@ pub(super) fn control(
         // `Jump` (`0x513bd0`) inlines `0x5144e0` and `0x514560`, which is `may_translate` term for
         // term: health, root and stand state 7. Hover's refusal is the movement handler's
         // (`0x7c623a`), which keeps the mounted flourish reachable while hovering.
-        let mut want_jump = binds.fired(crate::app_core::state::Input::Jump) && may_translate;
+        let (auto_takeoff, mut want_jump) = flight::jump_intent(binds, &player, may_translate);
 
         // Swim or walk, latched with hysteresis at the `0x6030c0` boundary against flicker.
         let surface_y = wrath_surface;
@@ -566,8 +566,7 @@ pub(super) fn control(
         // translation is. The water, a knockback and the grant's loss land a flier (`0x98c240`);
         // the ascend key held in the air takes off (`0x989890`), and a flier's jump is refused
         // (`0x9883f0`), so its Space is the ascend alone.
-        let ascend = binds.pressed(crate::app_core::state::Input::Ascend) && may_translate;
-        let descend = binds.pressed(crate::app_core::state::Input::Descend) && may_translate;
+        let (ascend, descend) = flight::vertical_inputs(binds, &player, may_translate);
         // Climbing out of the water with the grant: a flier keeps flying through the surface, and
         // a swimmer at the surface takes off (`0x989890` clears SWIMMING; the trigger is the same
         // labelled inference as the air take-off, `super::flight`).
@@ -620,7 +619,7 @@ pub(super) fn control(
         // plays MountSpecial (94) locally, then sends `CMSG_MOUNTSPECIAL_ANIM`; moving jumps;
         // turning in place eats the press. Airborne, the press falls through and the mover drops
         // it (the reference's ground-clearance test `0x605650`; the airborne arc stands in).
-        if want_jump && !moving && !swimming && player.airborne_since.is_none() {
+        if want_jump && !moving && !swimming && !auto_takeoff && player.airborne_since.is_none() {
             if let Ok((e, .., store, _, _, _, _, _)) = body.single() {
                 if store.is_some_and(|s| s.0.unit_mount_display_id() != 0) {
                     want_jump = false;

@@ -107,6 +107,10 @@ pub struct Player {
     /// [`crate::player::follow::steer_follow`] and [`crate::player::approach::steer_approach`] just before the
     /// controller reads it.
     pub auto_forward: bool,
+    /// Auto-flight's vertical holds (`Approach` `Toward::Fly`): cleared each frame by
+    /// `steer_follow`, raised by `steer_approach` to take off, climb, or descend.
+    pub auto_ascend: bool,
+    pub auto_descend: bool,
     /// Free-fly (`F`): the camera moves on its own and the avatar/server position is frozen.
     pub detached: bool,
     /// `SMSG_CLIENT_CONTROL_UPDATE` with `allowMove = 0` named the unit we drive: us, while someone
