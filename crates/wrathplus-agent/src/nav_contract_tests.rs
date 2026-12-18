@@ -87,6 +87,7 @@ fn a_walks_corners_and_the_routes_end_are_not_shown_under_a_contract() {
         &rig.nav,
         &route,
         [130.0, 200.0, 30.0],
+        true,
         None,
         1,
         false,
@@ -97,6 +98,7 @@ fn a_walks_corners_and_the_routes_end_are_not_shown_under_a_contract() {
     };
     let walk: Table = rig.lua.load("return AgentWalk()").eval().unwrap();
     assert_eq!(walk.get::<String>("status").unwrap(), "walking");
+    assert!(walk.get::<bool>("any_height").unwrap());
     assert!(walk.get::<Value>("route").unwrap().is_nil());
     assert_eq!(
         goal(&rig),

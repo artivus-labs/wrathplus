@@ -146,7 +146,16 @@ fn go(
                 let end_z = route.points.last().map_or(to[2], |p| p[2]);
                 if route.complete && (end_z - me.pos[2]).abs() <= super::FLY_DIRECT_MAX_DZ {
                     click_to_move(lua);
-                    start(lua, nav, &route, to, then_interact, ticket, false);
+                    start(
+                        lua,
+                        nav,
+                        &route,
+                        to,
+                        any_height,
+                        then_interact,
+                        ticket,
+                        false,
+                    );
                     return Ok((Some(route), to));
                 }
             }
@@ -159,14 +168,32 @@ fn go(
         }
         let route = super::flight_route(me.pos, resolved);
         click_to_move(lua);
-        start(lua, nav, &route, resolved, then_interact, ticket, true);
+        start(
+            lua,
+            nav,
+            &route,
+            resolved,
+            any_height,
+            then_interact,
+            ticket,
+            true,
+        );
         return Ok((Some(route), resolved));
     }
     let plan = route_to(nav, me, to, any_height, Purpose::Walk { ticket })?;
     click_to_move(lua);
     match plan {
         Plan::Ready(route, _) | Plan::Held(route, _, _) => {
-            start(lua, nav, &route, to, then_interact, ticket, false);
+            start(
+                lua,
+                nav,
+                &route,
+                to,
+                any_height,
+                then_interact,
+                ticket,
+                false,
+            );
             Ok((Some(route), to))
         }
         Plan::Asked => {
@@ -326,8 +353,10 @@ pub(crate) fn install(lua: &Lua, nav: &Handles, world: &world::Handles) -> mlua:
                 // Under a contract the point asked for: the route's end is the navmesh's.
                 let goal = if contract { walk.asked } else { walk.goal };
                 t.set("goal", goal.map(|g| vec![g[0], g[1], g[2]]))?;
-                // The point asked for, so a caller can tell its own walk from another's.
+                // The point asked for, so a caller can tell its own walk from another's, and
+                // whether `z` was omitted so resuming it preserves floor search.
                 t.set("asked", walk.asked.map(|g| vec![g[0], g[1], g[2]]))?;
+                t.set("any_height", walk.asked_any_height)?;
                 // A walk a cinematic holds says so, whatever else it noted.
                 let note = match (&walk.note, cinematic) {
                     (Some(note), true) if note.as_str() != world::CINEMATIC_NOTE => {

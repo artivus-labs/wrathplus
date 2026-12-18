@@ -326,6 +326,28 @@ fn losing_and_low_it_drinks_the_potion_it_carries() {
         "use Minor Healing Potion"
     );
     assert_eq!(text(&script, "return tostring(Combat.active)"), "0xC");
+    // The 2 s throttle logs its skip once rather than staying silent or flooding the log.
+    assert_eq!(
+        text(
+            &script,
+            "local n = 0 for _, l in ipairs(Survive.log) do if l:find('skipped heal item', 1, true) then n = n + 1 end end return tostring(n)"
+        ),
+        "1"
+    );
+    // A potion on a held combat cooldown (`enabled == 0`, even after 60 s) is not read as ready.
+    script
+        .run(
+            "now = now + 70 \
+             GetContainerItemCooldown = function() return 1, 60, 0 end",
+        )
+        .unwrap();
+    assert_eq!(
+        text(
+            &script,
+            "local b = Survive.item('Healing Potion') return tostring(b)"
+        ),
+        "nil"
+    );
 }
 
 #[test]

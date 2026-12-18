@@ -362,15 +362,26 @@ fn status_names_the_source_in_use() {
 fn a_target_without_a_height_asks_the_realm_to_find_the_floor() {
     let rig = Rig::in_world();
     rig.lua.load("AgentMoveTo(150, 260)").exec().unwrap();
+    assert!(rig
+        .lua
+        .load("return AgentWalk().any_height")
+        .eval::<bool>()
+        .unwrap());
     assert_eq!(rig.realm(&[]), ["P 1 h 100.0 200.0 30.0 150.0 260.0 30.0"]);
-    // The floor it found becomes the goal: a later fresh route asks for it, height known.
+    // The floor it found becomes the goal: a later fresh route asks for it, height known,
+    // while `AgentWalk().any_height` still remembers z was omitted so a resumed walk searches floors.
     rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,650"]);
     let walk = rig.nav.walk.lock().unwrap();
     assert_eq!(
-        (walk.goal, walk.any_height),
-        (Some([150.0, 260.0, 95.0]), false)
+        (walk.goal, walk.any_height, walk.asked_any_height),
+        (Some([150.0, 260.0, 95.0]), false, true)
     );
     drop(walk);
+    assert!(rig
+        .lua
+        .load("return AgentWalk().any_height")
+        .eval::<bool>()
+        .unwrap());
     // AgentPath too; a guid's height is known.
     rig.later(1.0);
     rig.lua.load("AgentPath(150, 260)").exec().unwrap();

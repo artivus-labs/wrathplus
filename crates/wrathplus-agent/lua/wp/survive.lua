@@ -257,9 +257,9 @@ function S.item(spell, name)
         local min_level = GetItemInfo and select(5, GetItemInfo(link)) or 0
         local hit = (spell and use == spell) or (name and item and item:find(name, 1, true))
         if hit and (min_level or 0) <= level() then
-          local start, duration = 0, 0
-          if GetContainerItemCooldown then start, duration = GetContainerItemCooldown(bag, slot) end
-          if not start or start == 0 or start + (duration or 0) <= now() then return bag, slot, item end
+          local start, duration, enabled = 0, 0, 1
+          if GetContainerItemCooldown then start, duration, enabled = GetContainerItemCooldown(bag, slot) end
+          if not start or start == 0 or (enabled ~= 0 and start + (duration or 0) <= now()) then return bag, slot, item end
         end
       end
     end
@@ -284,16 +284,22 @@ end
 
 -- When a heal item was last used: its cooldown starts only once the server's answer lands, so
 -- until then the bags still read it ready and another use would only be refused.
-local healed_at = -math.huge
+local healed_at, heal_skip_noted = -math.huge, false
 
 -- Drink a healthstone, else a healing potion. Returns what was used.
 function S.heal_item()
-  if now() - healed_at < 2 then return nil end
+  if now() - healed_at < 2 then
+    if not heal_skip_noted then
+      heal_skip_noted = true
+      note("skipped heal item: waiting for cooldown")
+    end
+    return nil
+  end
   local bag, slot, item = S.item(nil, "Healthstone")
   if not bag then bag, slot, item = S.item("Healing Potion") end
   if not bag then return nil end
   UseContainerItem(bag, slot)
-  healed_at = now()
+  healed_at, heal_skip_noted = now(), false
   note("used " .. tostring(item))
   return item
 end

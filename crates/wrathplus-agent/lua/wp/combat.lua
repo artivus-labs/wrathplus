@@ -128,9 +128,19 @@ local function same(a, b)
   return a ~= nil and b ~= nil and math.abs(a[1] - b[1]) + math.abs(a[2] - b[2]) < 1
 end
 
+-- The target point of a walk, omitting z when the original call used `any_height` so resuming
+-- re-runs floor search.
+local function walk_point(w)
+  local p = w and w.asked
+  if not p then return nil end
+  return { p[1], p[2], (not w.any_height) and p[3] or nil }
+end
+
 -- The point of a walk in progress that Combat did not send, else nil.
 local function theirs()
-  local goal = moving() and AgentWalk().asked
+  local w = AgentWalk()
+  if not (w and (w.status == "walking" or w.status == "routing")) then return nil end
+  local goal = walk_point(w)
   if goal and not same(goal, asked) then return goal end
 end
 
@@ -237,7 +247,11 @@ local function done(outcome, why, attackers)
   local goal = theirs()
   if AgentStop and not goal then AgentStop() end
   if resume and not goal and (outcome == "killed" or outcome == "lost") then
-    AgentMoveTo(resume[1], resume[2], resume[3])
+    if resume[3] ~= nil then
+      AgentMoveTo(resume[1], resume[2], resume[3])
+    else
+      AgentMoveTo(resume[1], resume[2])
+    end
   end
   resume, asked, prior = nil, nil, nil
   if Agent and Agent.signal then
@@ -408,7 +422,8 @@ end
 local function loot_kill(u, now)
   died_at = died_at or now
   -- A walk someone else started over the corpse leaves it: the latest AgentMoveTo wins.
-  if not C.loot or attacker(30) or theirs() then return done("killed") end
+  if not C.loot or attacker(30) then return done("killed") end
+  if theirs() then return done("killed", "loot left: your walk") end
   if not u.lootable then
     -- Opened and emptied, or never ours: done once the flag has had time to arrive.
     if opened_at or now - died_at >= C.loot_wait then return done("killed") end
@@ -532,6 +547,7 @@ local function tick(now)
     -- first (a caster's reach is its range).
     local other = attacker(C.reach + 1, C.active, true)
     if other then
+      keep_theirs()
       local walk_on = resume
       done("stopped")
       begin(other)
@@ -669,7 +685,11 @@ frame:SetScript("OnUpdate", function(_, dt)
     if foe then
       local walk = AgentWalk()
       begin(foe)
-      resume = walk and (walk.status == "walking" or walk.status == "routing") and walk.goal or nil
+      if walk and (walk.status == "walking" or walk.status == "routing") then
+        resume = walk.any_height and (walk_point(walk) or (walk.goal and { walk.goal[1], walk.goal[2] })) or walk.goal
+      else
+        resume = nil
+      end
     end
   end
 end)
