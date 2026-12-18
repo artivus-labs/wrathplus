@@ -146,7 +146,7 @@ return {
   money = GetMoney and GetMoney() or 0,
   dead = UnitIsDeadOrGhost("player") and true or false,
   combat = UnitAffectingCombat and (UnitAffectingCombat("player") and true or false) or false,
-  party = GetNumPartyMembers and GetNumPartyMembers() or 0,
+  party = math.max(GetNumPartyMembers and GetNumPartyMembers() or 0, GetNumRaidMembers and GetNumRaidMembers() or 0),
   partyGuids = partyGuids,
   completed = completed,
   had_goals = had_goals,
