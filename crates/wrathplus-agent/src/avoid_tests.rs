@@ -97,3 +97,33 @@ fn mobs_at_the_walks_goal_are_where_it_is_going_not_in_its_way() {
     assert_eq!(avoided(&script), "0xB 21");
     assert_eq!(script.eval::<i64>("return #Agent.questions()").unwrap(), 0);
 }
+
+#[test]
+fn avoid_skips_reroute_during_combat_and_preserves_any_height_outside_it() {
+    let mut script = avoiding();
+    // During an active fight, circles still update but Avoid does not ask or re-route Combat's walk.
+    script.run("Combat = { active = '0xTARGET' }").unwrap();
+    script.tick(1.1);
+    assert_eq!(avoided(&script), "0xW 22, 0xB 21");
+    assert_eq!(script.eval::<i64>("return #Agent.questions()").unwrap(), 0);
+
+    // Outside combat, an `any_height` walk re-routes using `asked` without passing z.
+    script
+        .run(
+            "Combat.active = nil \
+             moved_z = 'unset' \
+             AgentMoveTo = function(x, y, z) calls[#calls + 1] = string.format('move %d,%d', x, y) moved_z = tostring(z) return {} end \
+             AgentWalk = function() return { status = 'walking', goal = { 120, 0, 50 }, asked = { 120, 0, 0 }, any_height = true, route = { { 120, 0, 50 } } } end",
+        )
+        .unwrap();
+    script.tick(1.1);
+    script
+        .run("Agent.resolve(Agent.questions()[1].id, 'around')")
+        .unwrap();
+    assert_eq!(
+        script
+            .eval::<String>("return table.concat(calls, ' | ') .. ' z=' .. moved_z")
+            .unwrap(),
+        "move 120,0 z=nil"
+    );
+}

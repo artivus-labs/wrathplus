@@ -19,7 +19,7 @@ AgentWalk = function() return { status = walking and "walking" or "arrived" } en
 AgentInteract = function(g) calls[#calls + 1] = "swing " .. g end
 UnitIsDeadOrGhost = function() return false end
 signals = {}
-AgentSignal = function(name, guid, outcome) signals[#signals + 1] = name .. " " .. guid .. " " .. outcome end
+AgentSignal = function(name, guid, outcome, why) signals[#signals + 1] = name .. " " .. guid .. " " .. outcome .. (why and (" " .. why) or "") end
 "#;
 
 fn combat() -> UiScript {
@@ -84,10 +84,12 @@ fn a_kill_is_looted_before_the_fight_is_over() {
              GetNumLootItems = function() return 2 end \
              LootSlot = function(i) looted[#looted + 1] = i end \
              CloseLoot = function() closed, open, wolf.lootable = true, false, false end \
+             Combat.auto_reach, Combat.reach = false, 30 \
              Combat.engage('0xW') wolf.dead, wolf.lootable, wolf.distance = true, true, 8",
         )
         .unwrap();
-    // Out of reach: walk to the corpse first.
+    // Out of reach, a caster's 30 yd included (an `AgentInteract` from there walks a route of its
+    // own that Combat would not know): walk to the corpse first.
     script.tick(0.25);
     assert_eq!(calls(&script), "target 0xW | move 20");
     let state: String = script.eval("return Combat.state").unwrap();
@@ -234,6 +236,51 @@ fn a_walk_a_defensive_fight_broke_off_is_walked_on_after_it() {
         script.tick(0.25);
     }
     assert_eq!(calls(&script), "");
+    // One started in reach is stopped for the fight and walked on after it.
+    script.run("wolf.dead, walking = false, false").unwrap();
+    script.tick(0.25);
+    script.run("calls = {} walking = true").unwrap();
+    script.tick(0.25);
+    script.run("wolf.dead = true").unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    assert_eq!(calls(&script), "stop | swing 0xW | stop | move 10");
+    // One started over a lootable corpse leaves it: no open, no stop, and says why.
+    script.run("wolf.dead, walking = false, false").unwrap();
+    script.tick(0.25);
+    script
+        .run("calls, signals = {}, {} wolf.dead, wolf.lootable, walking = true, true, true")
+        .unwrap();
+    script.tick(0.25);
+    assert_eq!(calls(&script), "");
+    assert!(script.eval::<bool>("return Combat.engaged('0xW')").unwrap());
+    assert_eq!(
+        script
+            .eval::<String>("return table.concat(signals, ' | ')")
+            .unwrap(),
+        "COMBAT_DONE 0xW killed loot left: your walk"
+    );
+    // A swing that walks its own route (from beyond 3 yd) is Combat's walk, not one to walk on to.
+    script
+        .run(
+            "walking, asked_at = false, { 10, 20, 0 } wolf.dead, wolf.lootable = false, false \
+             AgentWalk = function() return { status = walking and 'walking' or 'arrived', asked = asked_at } end \
+             AgentInteract = function(g) calls[#calls + 1] = 'swing ' .. g walking, asked_at = true, { 20, 0, 0 } end",
+        )
+        .unwrap();
+    script.tick(0.25);
+    script
+        .run("calls = {} walking, asked_at = true, { 10, 20, 0 }")
+        .unwrap();
+    for _ in 0..3 {
+        script.tick(0.25);
+    }
+    script.run("wolf.dead = true").unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    assert_eq!(calls(&script), "stop | swing 0xW | stop | stop | move 10");
 }
 
 #[test]
@@ -367,4 +414,64 @@ fn engaging_under_a_cinematic_says_why_nobody_is_in_sight() {
     let (ok, why): (bool, String) = script.eval("return Combat.engage('0xW')").unwrap();
     assert!(!ok);
     assert_eq!(why, "not in sight");
+}
+
+#[test]
+fn resumed_walk_preserves_any_height_and_survives_defend_switch() {
+    let mut script = combat();
+    // 1. A planner walk with `any_height = true` resumes without z so floor search still runs.
+    script
+        .run(
+            "resumed_args = {} \
+             AgentMoveTo = function(x, y, z) resumed_args[#resumed_args + 1] = { x, y, z } calls[#calls + 1] = 'move ' .. x end \
+             UnitGUID = function() return '0xME' end \
+             wolf.distance, wolf.in_combat, wolf.target, wolf.reaction = 2, true, '0xME', 'hostile' \
+             walking = false \
+             AgentWalk = function() return { status = walking and 'walking' or 'arrived', asked = { 10, 20, 50 }, any_height = true } end",
+        )
+        .unwrap();
+    script.tick(0.25); // defend starts fight with wolf
+    script.run("walking = true").unwrap();
+    script.tick(0.25); // in-reach stop saves planner walk with any_height = true
+    script.run("walking = false wolf.dead = true").unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    let (x, y, has_z): (f64, f64, bool) = script
+        .eval("local r = resumed_args[#resumed_args] return r[1], r[2], r[3] ~= nil")
+        .unwrap();
+    assert_eq!((x, y, has_z), (10.0, 20.0, false));
+
+    // 2. Switching from a distant chase target to a closer attacker mid-fight preserves an
+    //    in-flight planner walk instead of losing it into `prior`.
+    script
+        .run(
+            "resumed_args, calls = {}, {} \
+             far_mob = { guid = '0xF', name = 'Far Wolf', kind = 'unit', reaction = 'hostile', level = 5, x = 20, y = 0, z = 0, distance = 20, health = 100, health_max = 100, dead = false } \
+             close_mob = { guid = '0xC', name = 'Close Wolf', kind = 'unit', reaction = 'hostile', level = 5, x = 2, y = 0, z = 0, distance = 2, health = 100, health_max = 100, dead = false, in_combat = true, target = '0xME' } \
+             nearby = { far_mob } \
+             AgentNearby = function() return nearby end \
+             walking = false \
+             Combat.engage('0xF') \
+             walking = true \
+             AgentWalk = function() return { status = walking and 'walking' or 'arrived', asked = { 300, 400, 12 }, any_height = true } end \
+             nearby = { far_mob, close_mob }",
+        )
+        .unwrap();
+    // Tick switches from far_mob to close_mob while the planner walk is in flight.
+    script.tick(0.25);
+    assert_eq!(
+        script.eval::<String>("return Combat.active").unwrap(),
+        "0xC"
+    );
+    // In-reach stop on close_mob halts the walk; killing close_mob must still resume it.
+    script.tick(0.25);
+    script.run("walking = false close_mob.dead = true").unwrap();
+    for _ in 0..7 {
+        script.tick(0.25);
+    }
+    let (x, y, has_z): (f64, f64, bool) = script
+        .eval("local r = resumed_args[#resumed_args] return r[1], r[2], r[3] ~= nil")
+        .unwrap();
+    assert_eq!((x, y, has_z), (300.0, 400.0, false));
 }

@@ -17,7 +17,7 @@
 //! (`local`, `realm`, `none`); `AgentMoveTo(x, y[, z] | guid)` starts
 //! walking; `AgentInteract(guid)` from farther than a few
 //! yards walks the route, then interacts; `AgentStop()`; `AgentWalk()` → `{status,
-//! remaining, goal, asked, note, route, interact}` (`route`: the corners still ahead; `interact`: the
+//! remaining, goal, asked, any_height, note, route, interact}` (`route`: the corners still ahead; `interact`: the
 //! guid the walk ends talking to) with status `idle`, `routing` (the realm's route is on its way),
 //! `walking`, `arrived`, `stopped`, `failed` (refused, or no route) or `stuck` (a corner not
 //! reached). Each end but `stopped` is put on the event stream as `AGENT_WALK_DONE` with the
@@ -89,6 +89,9 @@ pub(crate) struct Walk {
     rerouting: bool,
     /// The goal's height is the player's, a guess: the route search may look on other levels.
     any_height: bool,
+    /// Whether the caller omitted `z` (`AgentMoveTo(x, y)`), kept across the whole walk for
+    /// `AgentWalk().any_height` so resuming the walk preserves floor search.
+    asked_any_height: bool,
     /// Where this walk bumped into something the navmesh does not know (`[x, y, radius]`): each
     /// fresh route goes round them, with `AgentAvoid`'s circles.
     bumps: Vec<[f32; 3]>,
@@ -99,6 +102,8 @@ pub(crate) struct Walk {
     pushing: Option<f64>,
     /// Where click-to-move last gained ground and when, for [`walker::stalled`].
     gained: Option<([f32; 3], f64)>,
+    /// A new walk whose first corner is not clicked yet ([`walker::step`]).
+    fresh: bool,
     /// True while walking a 3D flight route via `AutoMove::fly_to` (`CAN_FLY` granted).
     flying: bool,
 }
@@ -542,13 +547,14 @@ fn renew(lua: &mlua::Lua, walk: &mut Walk, then_interact: Option<u64>, ticket: u
     if walk.pushing.take().is_some() {
         let _ = lua.load(PUSH_END).exec();
     }
-    walk.stop = false;
+    (walk.stop, walk.fresh) = (false, true);
     walk.corner = None;
     walk.retried = false;
     walk.replans = 0;
     walk.bumps.clear();
     walk.settle = SETTLE;
     walk.gained = None;
+    walk.asked_any_height = false;
     walk.flying = false;
     walk.then_interact = then_interact;
     walk.ticket = ticket;
@@ -556,11 +562,13 @@ fn renew(lua: &mlua::Lua, walk: &mut Walk, then_interact: Option<u64>, ticket: u
 }
 
 /// Start walking (or 3D flying) a route asked for `asked`, and interact with `then_interact` on arrival.
+#[allow(clippy::too_many_arguments)]
 fn start(
     lua: &mlua::Lua,
     nav: &Handles,
     route: &Route,
     asked: [f32; 3],
+    any_height: bool,
     then_interact: Option<u64>,
     ticket: u32,
     flying: bool,
@@ -574,6 +582,7 @@ fn start(
     walk.goal = route.points.last().copied();
     walk.asked = Some(asked);
     walk.any_height = false;
+    walk.asked_any_height = any_height;
     walk.flying = flying;
     walk.status = "walking";
     walk.note = if flying { None } else { note_for(route, false) };
@@ -596,6 +605,7 @@ fn begin_routing(
     walk.goal = Some(goal);
     walk.asked = Some(goal);
     walk.any_height = any_height;
+    walk.asked_any_height = any_height;
     walk.status = "routing";
     walk.note = None;
 }

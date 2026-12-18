@@ -5,6 +5,8 @@
 --                        as it moves), keep facing it, auto-attack and cast the Rotation
 --                        (wp.rotation, from the approach on, so Charge opens), until it dies, is
 --                        lost, or Combat.stop() is called. Returns true if the fight started.
+--                        A walk someone else starts during the fight is walked on after it, and
+--                        one started over the corpse leaves the loot.
 --                        A pull Survive.pull_ok calls unsafe (too high a level, an elite, more
 --                        hostiles in joining distance, our health or a broken weapon, a spot we
 --                        just died at) is refused: false and why (also Combat.refused, and
@@ -118,11 +120,50 @@ local function moving()
   return s == "walking" or s == "routing"
 end
 
--- Where Combat last sent the walker itself: any other goal is someone else's walk.
-local asked
+-- Where Combat last sent the walker itself: any other goal is someone else's walk. `prior` is the
+-- walk in progress when the fight began; `resume` the walk to walk on to after it.
+local asked, prior, resume
+
+local function same(a, b)
+  return a ~= nil and b ~= nil and math.abs(a[1] - b[1]) + math.abs(a[2] - b[2]) < 1
+end
+
+-- The target point of a walk, omitting z when the original call used `any_height` so resuming
+-- re-runs floor search.
+local function walk_point(w)
+  local p = w and w.asked
+  if not p then return nil end
+  return { p[1], p[2], (not w.any_height) and p[3] or nil }
+end
+
+-- The point of a walk in progress that Combat did not send, else nil.
+local function theirs()
+  local w = AgentWalk()
+  if not (w and (w.status == "walking" or w.status == "routing")) then return nil end
+  local goal = walk_point(w)
+  if goal and not same(goal, asked) then return goal end
+end
+
+-- About to stop or replace the walk in progress: one someone started during the fight is walked on
+-- after it (the latest AgentMoveTo wins).
+local function keep_theirs()
+  local goal = C.active and theirs()
+  if goal and not same(goal, prior) then resume = goal end
+end
+
 local function walk_to(x, y, z)
+  keep_theirs()
   asked = { x, y }
   AgentMoveTo(x, y, z)
+end
+
+-- `AgentInteract` from farther than this walks a route of its own (nav `INTERACT_DIRECT`).
+local LOOT_REACH = 3
+
+-- Combat's own `AgentInteract` on the unit: a route it walks is Combat's walk too.
+local function interact(u)
+  asked = { u.x, u.y }
+  AgentInteract(u.guid)
 end
 
 local function find(guid)
@@ -179,8 +220,6 @@ local function review(reason)
   return text
 end
 
--- The goal of a walk a defensive fight broke off, to walk on to after it.
-local resume
 -- How the last fights ended, by guid (the last ten).
 local ended, ended_order = {}, {}
 
@@ -205,13 +244,16 @@ local function done(outcome, why, attackers)
   end
   if outcome == "killed" and Survive then Survive.fight_won(target_health, seconds, name_of) end
   -- A walk someone else started during the fight stands: the latest AgentMoveTo wins.
-  local goal = moving() and AgentWalk().asked
-  local theirs = goal and not (asked and math.abs(goal[1] - asked[1]) + math.abs(goal[2] - asked[2]) < 1)
-  if AgentStop and not theirs then AgentStop() end
-  if resume and not theirs and (outcome == "killed" or outcome == "lost") then
-    AgentMoveTo(resume[1], resume[2], resume[3])
+  local goal = theirs()
+  if AgentStop and not goal then AgentStop() end
+  if resume and not goal and (outcome == "killed" or outcome == "lost") then
+    if resume[3] ~= nil then
+      AgentMoveTo(resume[1], resume[2], resume[3])
+    else
+      AgentMoveTo(resume[1], resume[2])
+    end
   end
-  resume, asked = nil, nil
+  resume, asked, prior = nil, nil, nil
   if Agent and Agent.signal then
     if why then Agent.signal("COMBAT_DONE", guid, outcome, why) else Agent.signal("COMBAT_DONE", guid, outcome) end
     if outcome == "died" then
@@ -227,6 +269,7 @@ local function begin(u)
   C.active, aimed, swung, seen_at, faced = u.guid, nil, nil, GetTime(), nil
   C.last, C.fleeing, hurt_hp, hurt_at, still, chase_at = nil, nil, nil, nil, nil, nil
   name_of, started, hp_at_start, target_health = u.name, GetTime(), UnitHealth("player"), u.health_max
+  prior = moving() and AgentWalk().asked or nil
   if C.auto_reach then
     local _, class = UnitClass("player")
     local range = Rotation and Rotation.RANGE and Rotation.RANGE[class or ""]
@@ -378,14 +421,16 @@ end
 -- The kill is down: loot it (walk over, open it; LOOT_OPENED below takes everything), then end.
 local function loot_kill(u, now)
   died_at = died_at or now
+  -- A walk someone else started over the corpse leaves it: the latest AgentMoveTo wins.
   if not C.loot or attacker(30) then return done("killed") end
+  if theirs() then return done("killed", "loot left: your walk") end
   if not u.lootable then
     -- Opened and emptied, or never ours: done once the flag has had time to arrive.
     if opened_at or now - died_at >= C.loot_wait then return done("killed") end
     C.state = "waiting to loot " .. (u.name or "the kill")
     return
   end
-  if u.distance > C.reach then
+  if u.distance > LOOT_REACH then
     if C.loot_stall and now - died_at >= C.loot_stall then return done("killed") end
     if not moving() then walk_to(u.x, u.y, u.z) end
     C.state = "walking to loot " .. (u.name or "the kill")
@@ -399,7 +444,7 @@ local function loot_kill(u, now)
     if emptied_at and now - emptied_at >= 1 then CloseLoot() end
   elseif not opened_at or now - opened_at >= 2 then
     opened_at, opens = now, opens + 1
-    AgentInteract(C.active)
+    interact(u)
   end
   C.state = "looting " .. (u.name or "the kill")
 end
@@ -502,6 +547,7 @@ local function tick(now)
     -- first (a caster's reach is its range).
     local other = attacker(C.reach + 1, C.active, true)
     if other then
+      keep_theirs()
       local walk_on = resume
       done("stopped")
       begin(other)
@@ -533,7 +579,10 @@ local function tick(now)
   end
   chase_at = nil
   -- In reach: stop the chase, a route still coming from the realm included.
-  if moving() then AgentStop() end
+  if moving() then
+    keep_theirs()
+    AgentStop()
+  end
   aimed = nil
   if C.ranged then
     -- From range: turn to it (a cast needs facing), without the attack's walk into melee.
@@ -544,14 +593,14 @@ local function tick(now)
     -- A hunter with the mob on top of it swings back.
     if swings(u) and (not swung or now - swung >= 1.5) then
       swung = now
-      AgentInteract(C.active)
+      interact(u)
     end
   else
     -- In melee: the right-click attack faces the unit and starts auto-attack; between swings,
     -- turn again as soon as it steps out of our front arc (mobs shuffle round us).
     if not swung or now - swung >= 1.5 then
       swung, faced = now, now
-      AgentInteract(C.active)
+      interact(u)
     elseif AgentFace and turned_away(u) and (not faced or now - faced >= 0.4) then
       faced = now
       AgentFace(C.active)
@@ -565,7 +614,7 @@ local function tick(now)
     if AgentFace then AgentFace(C.active) end
     if swings(u) then
       swung = now
-      if StartAttack then StartAttack() else AgentInteract(C.active) end
+      if StartAttack then StartAttack() else interact(u) end
     elseif UnitGUID and UnitGUID("target") ~= C.active then
       -- From range the rotation's casts are the attack: a melee swing would only walk in or be
       -- refused as too far. They need the unit targeted (and faced, above); the rotation runs below.
@@ -636,7 +685,11 @@ frame:SetScript("OnUpdate", function(_, dt)
     if foe then
       local walk = AgentWalk()
       begin(foe)
-      resume = walk and (walk.status == "walking" or walk.status == "routing") and walk.goal or nil
+      if walk and (walk.status == "walking" or walk.status == "routing") then
+        resume = walk.any_height and (walk_point(walk) or (walk.goal and { walk.goal[1], walk.goal[2] })) or walk.goal
+      else
+        resume = nil
+      end
     end
   end
 end)

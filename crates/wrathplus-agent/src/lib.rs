@@ -188,7 +188,8 @@ impl Plugin for AgentPlugin {
             (
                 world::snapshot,
                 world::apply_orders,
-                nav::walk,
+                // A stop ends the walker's click before this frame's orders arm a face or a swing.
+                nav::walk.before(world::apply_orders),
                 quest_poi::mirror,
                 zones::load,
                 taxi::load,

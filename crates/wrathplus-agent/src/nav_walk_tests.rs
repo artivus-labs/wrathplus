@@ -85,9 +85,13 @@ fn a_stopped_or_replaced_walk_ignores_the_route_it_no_longer_wants() {
     let mut rig = Rig::in_world();
     rig.lua.load("AgentMoveTo(150, 260, 31)").exec().unwrap();
     rig.realm(&[]);
+    rig.walk();
+    // A click still running ends with the stop, not at its corner.
+    rig.feet.busy = true;
     rig.lua.load("AgentStop()").exec().unwrap();
     rig.walk();
     assert_eq!(rig.status(), "stopped");
+    assert!(!rig.feet.busy);
     rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,10"]);
     rig.walk();
     assert_eq!(rig.status(), "stopped");
@@ -105,6 +109,8 @@ fn a_stopped_or_replaced_walk_ignores_the_route_it_no_longer_wants() {
         ["P 3 - 100.0 200.0 30.0 160.0 260.0 31.0"]
     );
     assert_eq!(rig.status(), "routing");
+    // Its route clicks at once, over a click the walk before it left running.
+    rig.feet.busy = true;
     rig.realm(&["r 3 1 1 c 1000,2000,300 600,600,10"]);
     rig.walk();
     assert_eq!(rig.feet.clicks, [[160.0, 260.0, 31.0]]);
@@ -356,15 +362,26 @@ fn status_names_the_source_in_use() {
 fn a_target_without_a_height_asks_the_realm_to_find_the_floor() {
     let rig = Rig::in_world();
     rig.lua.load("AgentMoveTo(150, 260)").exec().unwrap();
+    assert!(rig
+        .lua
+        .load("return AgentWalk().any_height")
+        .eval::<bool>()
+        .unwrap());
     assert_eq!(rig.realm(&[]), ["P 1 h 100.0 200.0 30.0 150.0 260.0 30.0"]);
-    // The floor it found becomes the goal: a later fresh route asks for it, height known.
+    // The floor it found becomes the goal: a later fresh route asks for it, height known,
+    // while `AgentWalk().any_height` still remembers z was omitted so a resumed walk searches floors.
     rig.realm(&["r 1 1 1 c 1000,2000,300 500,600,650"]);
     let walk = rig.nav.walk.lock().unwrap();
     assert_eq!(
-        (walk.goal, walk.any_height),
-        (Some([150.0, 260.0, 95.0]), false)
+        (walk.goal, walk.any_height, walk.asked_any_height),
+        (Some([150.0, 260.0, 95.0]), false, true)
     );
     drop(walk);
+    assert!(rig
+        .lua
+        .load("return AgentWalk().any_height")
+        .eval::<bool>()
+        .unwrap());
     // AgentPath too; a guid's height is known.
     rig.later(1.0);
     rig.lua.load("AgentPath(150, 260)").exec().unwrap();

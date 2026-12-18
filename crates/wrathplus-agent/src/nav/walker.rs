@@ -114,6 +114,7 @@ pub(crate) trait Mover {
     fn can_fly(&self) -> bool;
     fn position(&self) -> Vec3;
     fn walk_to_ground(&mut self, to: Vec3) -> bool;
+    fn halt(&mut self);
     fn fly_to(&mut self, to: Vec3) -> bool;
     /// Run a key verb chunk ([`PUSH`], [`PUSH_END`]); false when there is no VM to run it in.
     fn keys(&mut self, chunk: &str) -> bool;
@@ -139,6 +140,9 @@ impl Mover for Click<'_, '_, '_> {
     }
     fn walk_to_ground(&mut self, to: Vec3) -> bool {
         self.auto.walk_to_ground(to)
+    }
+    fn halt(&mut self) {
+        self.auto.halt();
     }
     fn fly_to(&mut self, to: Vec3) -> bool {
         self.auto.fly_to(to)
@@ -223,6 +227,10 @@ pub(crate) fn step(nav: &Handles, mover: &mut impl Mover, held: bool) {
         }
         walk.pushing = None;
     }
+    // A stop of a walk under way ends its click too, short of the corner.
+    if walk.stop && matches!(walk.status, "walking" | "routing") && mover.walking() {
+        mover.halt();
+    }
     if walk.stop {
         walk.stop = false;
         walk.queue.clear();
@@ -243,7 +251,9 @@ pub(crate) fn step(nav: &Handles, mover: &mut impl Mover, held: bool) {
         return;
     }
     let at = mover.position();
-    if mover.walking() && !stalled(walk, to_wow(at), nav.now()) {
+    // A new walk's first corner is clicked over the old walk's click, not after it.
+    let fresh = std::mem::take(&mut walk.fresh);
+    if mover.walking() && !fresh && !stalled(walk, to_wow(at), nav.now()) {
         return;
     }
     walk.gained = None;

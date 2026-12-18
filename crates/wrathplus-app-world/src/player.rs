@@ -444,6 +444,11 @@ impl AutoMove<'_, '_> {
         self.player.modes.rooted
     }
 
+    /// End the click-to-move walk in flight, as the player's own movement key does.
+    pub fn halt(&mut self) {
+        self.approach.stop();
+    }
+
     /// Flight granted (`SMSG_MOVE_SET_CAN_FLY`): flying mounts and Icecrown's Spectral Gryphon.
     pub fn can_fly(&self) -> bool {
         self.player.modes.can_fly

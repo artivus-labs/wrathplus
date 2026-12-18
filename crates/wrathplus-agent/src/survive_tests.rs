@@ -309,13 +309,14 @@ fn losing_and_low_it_drinks_the_potion_it_carries() {
     script
         .run(
             "coyote = mob('0xC', 'Coyote', 11, 2, 0, { in_combat = true, target = '0xME' }) \
-             units = { coyote } combat = true bag = { 'Minor Healing Potion' } \
+             units = { coyote } combat = true bag = { 'Minor Healing Potion', 'Minor Healing Potion' } \
              usable.Hamstring = false \
              Combat.engage('0xC')",
         )
         .unwrap();
     // 20 a second in, 5 out: we last 12 s, it lasts 40. Too much to outrun without a snare
-    // (14 s at our heels), so it fights on, and at 40% drinks.
+    // (14 s at our heels), so it fights on, and at 40% drinks one, not a second while the first's
+    // cooldown is still on its way.
     fight(&mut script, 7, 20.0, 5.0, "coyote");
     assert_eq!(text(&script, "return did('use')"), "");
     assert_eq!(text(&script, "return tostring(Combat.fleeing)"), "nil");
@@ -325,6 +326,28 @@ fn losing_and_low_it_drinks_the_potion_it_carries() {
         "use Minor Healing Potion"
     );
     assert_eq!(text(&script, "return tostring(Combat.active)"), "0xC");
+    // The 2 s throttle logs its skip once rather than staying silent or flooding the log.
+    assert_eq!(
+        text(
+            &script,
+            "local n = 0 for _, l in ipairs(Survive.log) do if l:find('skipped heal item', 1, true) then n = n + 1 end end return tostring(n)"
+        ),
+        "1"
+    );
+    // A potion on a held combat cooldown (`enabled == 0`, even after 60 s) is not read as ready.
+    script
+        .run(
+            "now = now + 70 \
+             GetContainerItemCooldown = function() return 1, 60, 0 end",
+        )
+        .unwrap();
+    assert_eq!(
+        text(
+            &script,
+            "local b = Survive.item('Healing Potion') return tostring(b)"
+        ),
+        "nil"
+    );
 }
 
 #[test]

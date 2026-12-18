@@ -60,10 +60,17 @@ end
 
 -- Walk on to the same goal (or interaction) over a route that now goes round.
 local function reroute(walk)
+  if Combat and Combat.active then return end
   if walk.interact then
     AgentInteract(walk.interact)
-  elseif walk.goal then
-    AgentMoveTo(walk.goal[1], walk.goal[2], walk.goal[3])
+  else
+    local p = walk.asked or walk.goal
+    if not p then return end
+    if walk.any_height then
+      AgentMoveTo(p[1], p[2])
+    else
+      AgentMoveTo(p[1], p[2], p[3])
+    end
   end
 end
 
@@ -118,7 +125,7 @@ local function tick(now)
   local zones = circles(now, bound and walk.goal or nil)
   M.zones = zones
   AgentAvoid(zones)
-  if decided or not (Agent and Agent.decide) then return end
+  if decided or (Combat and Combat.active) or not (Agent and Agent.decide) then return end
   local me = AgentPosition()
   if walk.status ~= "walking" or not walk.route or not me then return end
   local threats = {}

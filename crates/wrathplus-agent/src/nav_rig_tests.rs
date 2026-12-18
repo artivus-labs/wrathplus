@@ -52,6 +52,9 @@ impl Mover for Feet {
         }
         true
     }
+    fn halt(&mut self) {
+        self.busy = false;
+    }
     fn fly_to(&mut self, to: Vec3) -> bool {
         if !self.can_fly {
             return false;
