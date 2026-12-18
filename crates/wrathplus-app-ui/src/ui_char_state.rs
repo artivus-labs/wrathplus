@@ -235,7 +235,7 @@ fn flag_events((was, was_hidden): Watched, (now, hidden): Watched) -> Vec<&'stat
     events
 }
 
-fn feed_char_state(
+pub(crate) fn feed_char_state(
     script: Option<NonSendMut<UiScript>>,
     world: CharSources,
     session: SessionSources,
