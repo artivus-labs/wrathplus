@@ -791,10 +791,13 @@ export class LightSquadManager {
 
     if (group && group.inGroup !== false && Array.isArray(group.members) && group.members.length > 0) {
       const memberGuids = new Set<string>();
-      const memberNames = new Set<string>();
+      const nameOnlyMembers = new Set<string>();
       for (const m of group.members) {
-        if (typeof m?.guid === "string" && m.guid.length > 0) memberGuids.add(m.guid);
-        if (typeof m?.name === "string" && m.name.trim().length > 0) memberNames.add(m.name.trim().toLowerCase());
+        if (typeof m?.guid === "string" && m.guid.length > 0) {
+          memberGuids.add(m.guid);
+        } else if (typeof m?.name === "string" && m.name.trim().length > 0) {
+          nameOnlyMembers.add(m.name.trim().toLowerCase());
+        }
       }
 
       for (const u of unitsOf(c)) {
@@ -802,7 +805,7 @@ export class LightSquadManager {
         if (u.reaction === "hostile" || (u.reaction !== undefined && u.reaction !== "friendly")) continue;
         const inCurrentGroup =
           memberGuids.has(u.guid) ||
-          (typeof u.name === "string" && memberNames.has(u.name.trim().toLowerCase()));
+          (typeof u.name === "string" && nameOnlyMembers.has(u.name.trim().toLowerCase()));
         if (!inCurrentGroup) continue;
         if (typeof u.health !== "number" || typeof u.maxHealth !== "number" || u.maxHealth <= 0 || u.health >= u.maxHealth) {
           continue;
@@ -850,6 +853,17 @@ export class LightSquadManager {
     this.healthTimer.unref?.();
   }
 
+  private markHealthy(attempts: number): void {
+    this.writeHealthEvent({
+      state: "healthy",
+      online: this.onlineCount,
+      total: this.seats.length,
+      attempts,
+      updatedAt: new Date().toISOString(),
+    });
+    this.startHealthMonitor();
+  }
+
   private async runBoundedRecovery(initialReason: string): Promise<void> {
     if (this.recoveryPromise || this.closedPermanently || this.intentionalLogout || this.terminalLossEmitted) return;
     const startEpoch = this.epoch;
@@ -863,13 +877,7 @@ export class LightSquadManager {
             return;
           }
           if (this.onlineCount > 0) {
-            this.writeHealthEvent({
-              state: "healthy",
-              online: this.onlineCount,
-              total: this.seats.length,
-              attempts: attempt - 1,
-              updatedAt: new Date().toISOString(),
-            });
+            this.markHealthy(attempt - 1);
             return;
           }
           this.writeHealthEvent({
@@ -891,13 +899,7 @@ export class LightSquadManager {
             return;
           }
           if (this.onlineCount > 0) {
-            this.writeHealthEvent({
-              state: "healthy",
-              online: this.onlineCount,
-              total: this.seats.length,
-              attempts: attempt,
-              updatedAt: new Date().toISOString(),
-            });
+            this.markHealthy(attempt);
             return;
           }
         }
@@ -906,13 +908,7 @@ export class LightSquadManager {
           return;
         }
         if (this.onlineCount > 0) {
-          this.writeHealthEvent({
-            state: "healthy",
-            online: this.onlineCount,
-            total: this.seats.length,
-            attempts: this.maxRecoveryAttempts,
-            updatedAt: new Date().toISOString(),
-          });
+          this.markHealthy(this.maxRecoveryAttempts);
           return;
         }
 
@@ -964,14 +960,7 @@ export class LightSquadManager {
         const seats = await Promise.all(this.seats.map((s) => this.ensureLoggedIn(s, loginEpoch)));
         const okCount = seats.filter((r) => r.ok).length;
         if (okCount > 0) {
-          this.writeHealthEvent({
-            state: "healthy",
-            online: this.onlineCount,
-            total: seats.length,
-            attempts: 0,
-            updatedAt: new Date().toISOString(),
-          });
-          this.startHealthMonitor();
+          this.markHealthy(0);
           return { text: safeJson({ okCount, total: seats.length, seats }, this.moduleSecret) };
         }
         // All logins failed: trigger bounded automatic recovery so persistent failure signals the runner.

@@ -897,6 +897,92 @@ describe("hardened WrathBench light-squad MCP & hybrid party safeguards", () => 
       expect(runnerRes.endReason).toBe("error");
       expect(runnerRes.error).toContain("0/1 online");
       await mgrPersistent.logoutAll(true);
+
+      // 4) Regression: initial all-fail -> automatic background recovery succeeds -> all sockets close
+      //    WITHOUT any intervening tool calls -> subsequent retries fail -> exactly 1 terminal signal
+      //    AND open runLightSquad SDK stream is interrupted!
+      const recoverThenDropFile = join(tmpDir, "recover-then-drop.json");
+      let connectAttempt = 0;
+      let recoveredSocket: ReturnType<typeof makeFakeClient> | null = null;
+      const terminalSignals: SquadHealthEvent[] = [];
+
+      const mgrRecoverDrop = new LightSquadManager({
+        seats: [{ member: "protpaladin", character: "Tankraidc", account: "EVAL02", role: "protection Paladin (tank)", roleKind: "tank" }],
+        moduleUrl: "http://127.0.0.1:8086",
+        moduleSecret: "sec",
+        healthFile: recoverThenDropFile,
+        healthCheckIntervalMs: 10,
+        maxRecoveryAttempts: 1,
+        recoveryIntervalMs: 10,
+        onTerminalHealthLoss: (ev) => {
+          terminalSignals.push(ev);
+        },
+        connectClient: async () => {
+          connectAttempt += 1;
+          // Attempt 1 (initial login_squad) fails; Attempt 2 (automatic recovery) succeeds; Attempt 3+ fail!
+          if (connectAttempt === 2) {
+            recoveredSocket = makeFakeClient({ map: 631 });
+            return recoveredSocket;
+          }
+          throw new Error(`connect failure #${connectAttempt}`);
+        },
+        log: () => {},
+      });
+
+      const firstLogin = await mgrRecoverDrop.handleTool("login_squad");
+      expect(firstLogin.isError).toBe(true);
+      expect(mgrRecoverDrop.onlineCount).toBe(0);
+
+      // Wait for automatic background recovery (attempt 2) to succeed without any tool call!
+      for (let i = 0; i < 30 && mgrRecoverDrop.onlineCount === 0; i++) {
+        await Bun.sleep(10);
+      }
+      expect(mgrRecoverDrop.onlineCount).toBe(1);
+      expect(mgrRecoverDrop.currentHealthState).toBe("healthy");
+      expect(terminalSignals).toHaveLength(0);
+
+      let streamInterrupted = false;
+      const openRunnerPromise = runLightSquad({
+        driver: "claude",
+        evalId: ICECROWN_CITADEL_25_EVAL_ID,
+        evalName: "Icecrown Citadel (25-Player)",
+        lightMembers: light,
+        wrathplusMembers: wp,
+        wrathbenchDir: "/tmp/wrathbench",
+        moduleSecret: "sec",
+        model: "sonnet",
+        maxDurationMs: 60_000,
+        signal: new AbortController().signal,
+        healthFile: recoverThenDropFile,
+        healthPollMs: 10,
+        log: () => {},
+        queryFn: ({ options }) => {
+          options?.abortController?.signal.addEventListener("abort", () => {
+            streamInterrupted = true;
+          });
+          return (async function* () {
+            yield {
+              type: "assistant",
+              message: { content: [{ type: "text", text: "standing by" }] },
+            } as never;
+            await new Promise(() => {});
+          })();
+        },
+      });
+
+      // Close the auto-recovered socket WITHOUT issuing any further tool calls!
+      await Bun.sleep(15);
+      recoveredSocket!.closedFlag = true;
+
+      const openRunnerRes = await openRunnerPromise;
+      await Bun.sleep(50);
+      expect(terminalSignals).toHaveLength(1);
+      expect(terminalSignals[0]!.state).toBe("lost");
+      expect(connectAttempt).toBe(3); // 1 initial fail + 1 auto-recover ok + 1 post-drop fail
+      expect(streamInterrupted).toBe(true);
+      expect(openRunnerRes.status).toBe("error");
+      expect(openRunnerRes.endReason).toBe("error");
+      await mgrRecoverDrop.logoutAll(true);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -937,7 +1023,8 @@ describe("hardened WrathBench light-squad MCP & hybrid party safeguards", () => 
     expect(healerSelfLowest.castCalls.length).toBeGreaterThanOrEqual(1);
     expect(healerSelfLowest.castCalls.every((c) => c.targetGuid === "42")).toBe(true);
 
-    // Case B: Self at 80%, 3D raid member Tankraidb at 25%, hostile outsider at 1%, friendly outsider at 2%, hostile spoof matching name at 1% -> MUST heal Tankraidb ("10")!
+    // Case B: Self at 80%, 3D raid member Tankraidb at 25%, hostile outsider at 1%, friendly outsider at 2%,
+    // hostile spoof matching name at 1%, AND friendly conflicting-GUID outsider matching display name at 1% -> MUST heal actual Tankraidb ("10")!
     const healerTankLowest = makeFakeClient({
       guid: "42",
       map: 631,
@@ -947,6 +1034,7 @@ describe("hardened WrathBench light-squad MCP & hybrid party safeguards", () => 
       units: [
         { guid: "99", name: "EnemyRogue", type: "player", reaction: "hostile", health: 300, maxHealth: 30000, dead: false },
         { guid: "98", name: "Tankraidb", type: "player", reaction: "hostile", health: 300, maxHealth: 30000, dead: false }, // hostile!
+        { guid: "999", name: "Tankraidb", type: "player", reaction: "friendly", health: 300, maxHealth: 30000, dead: false }, // friendly conflicting GUID!
         { guid: "88", name: "FriendlyOutsider", type: "player", reaction: "friendly", health: 600, maxHealth: 30000, dead: false },
         { guid: "10", name: "Tankraidb", type: "player", reaction: "friendly", health: 10000, maxHealth: 40000, dead: false }, // 25% 3D tank
       ],
