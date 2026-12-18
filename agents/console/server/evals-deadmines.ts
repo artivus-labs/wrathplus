@@ -17,13 +17,15 @@ export interface DungeonBoss {
 export interface PartyMemberSpec {
   member: string;
   role: "tank" | "healer" | "damage";
+  /** Optional talent tree spec for level-80 raid loadouts (`WrathBench/infra/fixtures/raid-loadouts.ts`). */
+  spec?: string;
   race: number;
   class: number;
   raceName: string;
   className: string;
-  /** Default staged character name from WrathBench `stage-party.ts --example`. */
+  /** Default staged character name from WrathBench `stage-party.ts`. */
   character: string;
-  /** Default account name from WrathBench `DEFAULT_PARTY_ACCOUNTS`. */
+  /** Default account name from WrathBench `DEFAULT_PARTY_ACCOUNTS` / `DEFAULT_RAID_ACCOUNTS`. */
   account: string;
 }
 

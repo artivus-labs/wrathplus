@@ -48,6 +48,10 @@ const AREA_NAMES: Record<number, string> = {
   34: "Echo Ridge Mine",
   59: "Northshire Vineyards",
   87: "Goldshire",
+  210: "Icecrown",
+  1581: "The Deadmines",
+  4812: "Icecrown Citadel",
+  4889: "Light's Hammer",
 };
 
 export function normalizeLoopbackOrigin(raw: string): string | null {

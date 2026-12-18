@@ -3,7 +3,16 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { DEADMINES_EVAL_ID, getEval, listEvalRuns, NORTHSHIRE_EVAL_ID, scoreSessionDir, type EvalScore } from "../../../console/server/evals.ts";
+import {
+  DEADMINES_EVAL_ID,
+  getEval,
+  ICECROWN_CITADEL_25_EVAL_ID,
+  ICECROWN_CITADEL_EVAL_ID,
+  listEvalRuns,
+  NORTHSHIRE_EVAL_ID,
+  scoreSessionDir,
+  type EvalScore,
+} from "../../../console/server/evals.ts";
 import { targets, tokenFor } from "../dashboard.ts";
 import { stateHome, urlOf } from "../manager.ts";
 import { parseAutoRecordCli } from "./auto-record.ts";
@@ -13,15 +22,15 @@ import { EVAL_DRIVERS, runEval } from "./runner.ts";
 
 const EVAL_USAGE = `Usage:
   bun run agent eval list
-  bun run agent eval score <wrath-session-dir> [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}]
-  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
+  bun run agent eval score <wrath-session-dir> [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}]
+  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                          [--agent <name> | --url <http://127.0.0.1:PORT> --token-file <path>]
                          [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>] [--max-cost-usd <n>]
                          [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
                          [--record-on-boss <entry|name|any,...>] [--record-on-boss-kill <entry|name|any,...>]
                          [--record-seconds <n>] [--record-scale <0.1..1>]
                          [--allow-autoplay] [--allow-existing] [--no-contract] [--effort low|medium|high|max]
-  bun run agent eval party [--eval ${DEADMINES_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
+  bun run agent eval party [--eval ${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                            [--server 127.0.0.1:3724] [--realm WrathBench] [--binary <path>] [--data <path>] [--mmaps <path>]
                            [--headed tank,healer] [--plus] [--members tank,healer,...] [--base-port 17991]
                            [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
