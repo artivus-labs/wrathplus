@@ -4,8 +4,10 @@
 //! periodic misses, and a cast's own miss list, as `SPELL_MISSED` or, for a ranged-weapon spell
 //! (`AttributesEx3 & 0x8000`, `0x751beb`), `RANGE_MISSED`: `SMSG_SPELL_GO`'s handler (`0x80ea7f`)
 //! for a spell with no `Speed`, the missile's landing (`0x701050`, `0x703080`) for one with.
-//! Labelled: a missile's miss is logged at the launch; a reflected cast's own outcome
-//! (`0x80eb25`) is not built, the wire reader dropping its byte.
+//! The damage builder `0x751c40` takes the same prefix for a direct hit (`0x751cd4`). Labelled: a
+//! missile's miss is logged at the launch; a reflected cast's own outcome (`0x80eb25`) is not
+//! built, the wire reader dropping its byte; the damage builder's zero-damage leg (`0x751d39`,
+//! a whole hit absorbed, blocked or resisted logged as a miss) is not built.
 use super::{event, AuraGate, Fill, NativeCombatLog, V};
 
 /// AzerothCore `SpellMissInfo`, which is the miss-type table `0xadbfac` index for index.
@@ -22,11 +24,17 @@ pub(super) fn cast_miss_logged(d: &wrathplus_formats::SpellDisplay) -> bool {
     d.speed != 0.0 || d.attributes_ex2 & 0x80 == 0
 }
 
-/// The builder's event for a cast's miss (`0x751beb`): `RANGE_MISSED` for a ranged-weapon spell.
-pub(super) fn cast_miss_event(d: &wrathplus_formats::SpellDisplay) -> u8 {
-    match d.attributes_ex3 & 0x8000 {
-        0 => event::SPELL_MISSED,
-        _ => event::RANGE_MISSED,
+/// The miss and damage builders' prefix (`0x751beb`, `0x751cd4`): for a ranged-weapon spell a
+/// cast's miss is `RANGE_MISSED` and a direct hit `RANGE_DAMAGE`; a periodic tick stays periodic.
+pub(super) fn ranged_event(
+    event: u8,
+    aura: Option<AuraGate>,
+    d: &wrathplus_formats::SpellDisplay,
+) -> u8 {
+    match (d.attributes_ex3 & 0x8000 != 0, event, aura) {
+        (true, event::SPELL_DAMAGE, _) => event::RANGE_DAMAGE,
+        (true, _, Some(AuraGate::CastMiss)) => event::RANGE_MISSED,
+        _ => event,
     }
 }
 

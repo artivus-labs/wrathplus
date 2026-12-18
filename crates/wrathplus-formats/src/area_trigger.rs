@@ -70,6 +70,17 @@ pub struct AreaTriggerCatalog {
 }
 
 impl AreaTriggerCatalog {
+    /// Build a catalog from explicit rows (for unit tests without client MPQs).
+    pub fn from_rows(rows: impl IntoIterator<Item = AreaTriggerRow>) -> Self {
+        let mut by_map: HashMap<u32, Vec<AreaTriggerRow>> = HashMap::new();
+        let mut len = 0;
+        for row in rows {
+            by_map.entry(row.map_id).or_default().push(row);
+            len += 1;
+        }
+        Self { by_map, len }
+    }
+
     /// The triggers on `map_id`, in file order.
     pub fn on_map(&self, map_id: u32) -> &[AreaTriggerRow] {
         self.by_map.get(&map_id).map_or(&[], |v| v.as_slice())

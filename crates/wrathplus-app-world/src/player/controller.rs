@@ -81,8 +81,9 @@ pub(super) fn control(
         Res<scoped_view::ScopedView>,
         // The loading cover blanks input at the source; a gesture in flight is unwound below.
         Res<crate::loading_screen::LoadingScreen>,
-        // `IsFalling`'s bit, published for the StaticPopup host; `Option` for harnesses.
+        // `IsFalling` + one-shot AreaTrigger heartbeat flush (`Option` for harnesses).
         Option<ResMut<super::Falling>>,
+        Option<ResMut<crate::app_core::player::AreaTriggerHeartbeatFlush>>,
     ),
     mut commands: Commands,
     mut player: ResMut<Player>,
@@ -130,7 +131,7 @@ pub(super) fn control(
     let self_guid = speed_capsule.7 .0;
     let scoped = &speed_capsule.8;
     let covered = speed_capsule.9.covering();
-    let mut falling = speed_capsule.10;
+    let (mut falling, mut trigger_flush) = (speed_capsule.10, speed_capsule.11);
     // Far sight turns the auto-follow off: our facing is not "behind" for a body we only watch.
     let follow_cfg = camera::FollowConfig {
         style: if view_subject.remote.is_some() {
@@ -341,7 +342,7 @@ pub(super) fn control(
             if let Some(limit) = wrath_limit {
                 wrath_ground_gate.report(limit);
                 player.autorun = false;
-                player.auto_forward = false;
+                flight::clear_auto(&mut player);
                 player.horiz_vel = Vec3::ZERO;
                 player.vel_y = 0.0;
             }
@@ -525,7 +526,7 @@ pub(super) fn control(
         // `Jump` (`0x513bd0`) inlines `0x5144e0` and `0x514560`, which is `may_translate` term for
         // term: health, root and stand state 7. Hover's refusal is the movement handler's
         // (`0x7c623a`), which keeps the mounted flourish reachable while hovering.
-        let mut want_jump = binds.fired(crate::app_core::state::Input::Jump) && may_translate;
+        let (auto_takeoff, mut want_jump) = flight::jump_intent(binds, &player, may_translate);
 
         // Swim or walk, latched with hysteresis at the `0x6030c0` boundary against flicker.
         let surface_y = wrath_surface;
@@ -565,8 +566,7 @@ pub(super) fn control(
         // translation is. The water, a knockback and the grant's loss land a flier (`0x98c240`);
         // the ascend key held in the air takes off (`0x989890`), and a flier's jump is refused
         // (`0x9883f0`), so its Space is the ascend alone.
-        let ascend = binds.pressed(crate::app_core::state::Input::Ascend) && may_translate;
-        let descend = binds.pressed(crate::app_core::state::Input::Descend) && may_translate;
+        let (ascend, descend) = flight::vertical_inputs(binds, &player, may_translate);
         // Climbing out of the water with the grant: a flier keeps flying through the surface, and
         // a swimmer at the surface takes off (`0x989890` clears SWIMMING; the trigger is the same
         // labelled inference as the air take-off, `super::flight`).
@@ -619,7 +619,7 @@ pub(super) fn control(
         // plays MountSpecial (94) locally, then sends `CMSG_MOUNTSPECIAL_ANIM`; moving jumps;
         // turning in place eats the press. Airborne, the press falls through and the mover drops
         // it (the reference's ground-clearance test `0x605650`; the airborne arc stands in).
-        if want_jump && !moving && !swimming && player.airborne_since.is_none() {
+        if want_jump && !moving && !swimming && !auto_takeoff && player.airborne_since.is_none() {
             if let Ok((e, .., store, _, _, _, _, _)) = body.single() {
                 if store.is_some_and(|s| s.0.unit_mount_display_id() != 0) {
                     want_jump = false;
@@ -875,18 +875,17 @@ pub(super) fn control(
             net.14 .0 = true;
         }
 
-        // Stream the movement: a `MSG_MOVE_*` per axis transition, the jump and fall edges and a
-        // 500 ms heartbeat, which vmangos relays to nearby players.
         let wire_transport = movement_net::wire_transport(&player);
-        movement_net::stream_self_movement(
+        let flush_trigger = trigger_flush
+            .as_deref_mut()
+            .is_some_and(|f| std::mem::take(&mut f.0));
+        movement_net::stream_self_movement_flushing(
             &net.0 .0,
             &mut player,
             move_flags_now,
             swim_pitch,
             movement_net::ArcEdges {
                 jumped,
-                // Wire launches send no `MSG_MOVE_JUMP`: the hover grant's jump sends nothing
-                // (`0x61a620`) and a knockback sends its ack instead.
                 wire_launch: knocked || wire_jump,
                 air_nudged,
                 landed,
@@ -894,9 +893,9 @@ pub(super) fn control(
             },
             now,
             &speed_acks,
-            // Acked only if flown: under root the reference drops the record unacked (`0x615c71`).
             knockback.filter(|_| knocked),
             wire_transport,
+            flush_trigger,
         );
         // The skipped rest, for the mover we drive (`0x6e9b20`). Labelled: `0x717d90`'s transport
         // and `[mover+0x7cc] & 0x200` gates, the paused-mover branch (`0x6f13e0`) and the movement

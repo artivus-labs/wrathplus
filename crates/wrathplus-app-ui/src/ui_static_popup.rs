@@ -46,7 +46,6 @@
 
 use bevy::prelude::*;
 
-use wrathplus_protocol::wrath_instance_control::Packet;
 use wrathplus_ui::script::ScriptValue as V;
 use wrathplus_ui::script::{UiScript, WrathPopupRequest, WrathPopupState};
 
@@ -80,7 +79,7 @@ fn end_session(In(event): In<wrathplus_protocol::SessionEvent>, mut held: ResMut
 /// granter (`SMSG_PROPOSE_LEVEL_GRANT`), with whether its `LEVEL_GRANT_PROPOSED` is still owed
 /// (it fires once the granter's name is known).
 #[derive(Resource, Default)]
-pub(crate) struct InstanceLock {
+pub struct InstanceLock {
     lock: Option<PendingLock>,
     granter: Option<u64>,
     grant_owed: bool,
@@ -88,6 +87,8 @@ pub(crate) struct InstanceLock {
     pub(crate) difficulty: Option<u32>,
     /// Its second word (`0xbd1980`), `GetInstanceInfo`'s dynamic difficulty.
     pub(crate) dynamic_difficulty: u32,
+    /// Set by `SMSG_INSTANCE_DIFFICULTY`; drained when `PLAYER_DIFFICULTY_CHANGED` fires.
+    pub(crate) difficulty_changed: bool,
 }
 
 #[path = "ui_static_popup_lock.rs"]
@@ -318,9 +319,6 @@ pub(crate) struct Memo {
 #[derive(bevy::ecs::system::SystemParam)]
 #[allow(clippy::type_complexity)] // Bevy system parameters / a closure table, kept inline
 pub(crate) struct PopupInputs<'w, 's> {
-    packets: Option<
-        ResMut<'w, crate::net::wrath_instance_control_capture::NativeInstanceControlPackets>,
-    >,
     progress: Option<Res<'w, crate::net::wrath_notices::WrathProgress>>,
     social: Option<Res<'w, crate::app_core::interaction::SocialState>>,
     names: Option<Res<'w, crate::names::NameCache>>,
@@ -372,7 +370,6 @@ pub(crate) fn drive(
     inputs: PopupInputs,
 ) {
     let PopupInputs {
-        packets,
         refer,
         forwards: (mut placements, mut enchant_resume, mut socket_resume),
         auras: (auras, spells, self_guid),
@@ -398,21 +395,6 @@ pub(crate) fn drive(
     let Some(mut lock) = lock else {
         return;
     };
-    let mut packets = packets;
-    // `SMSG_INSTANCE_DIFFICULTY`: the instance's difficulty, `IsInLFGDungeon`'s location half.
-    if let Some(p) = packets.as_mut() {
-        p.0.retain(|packet| match *packet {
-            Packet::InstanceDifficulty {
-                difficulty,
-                dynamic_heroic,
-            } => {
-                lock.difficulty = Some(difficulty);
-                lock.dynamic_difficulty = dynamic_heroic;
-                false
-            }
-            _ => true,
-        });
-    }
     let raw = instance_state.map_or_else(Vec::new, |mut s| s.take_lock_changes());
     for change in lock_changes(raw, script.now()) {
         let event = if change.is_some() {

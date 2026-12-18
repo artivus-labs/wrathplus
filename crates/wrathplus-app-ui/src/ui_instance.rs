@@ -331,6 +331,7 @@ pub mod net {
     pub fn take_native(
         packets: Option<ResMut<NativeInstanceControlPackets>>,
         mut state: ResMut<InstanceState>,
+        mut lock: Option<ResMut<crate::ui_static_popup::InstanceLock>>,
     ) {
         let Some(mut packets) = packets else {
             return;
@@ -338,6 +339,17 @@ pub mod net {
         let state = &mut *state;
         packets.0.retain(|packet| {
             match *packet {
+                Packet::InstanceDifficulty {
+                    difficulty,
+                    dynamic_heroic,
+                } => {
+                    let Some(lock) = lock.as_deref_mut() else {
+                        return true;
+                    };
+                    lock.difficulty = Some(difficulty);
+                    lock.dynamic_difficulty = dynamic_heroic;
+                    lock.difficulty_changed = true;
+                }
                 Packet::RaidMessage {
                     kind,
                     map,
@@ -579,15 +591,37 @@ fn fire_entering_battleground(
     }
 }
 
+/// `PLAYER_DIFFICULTY_CHANGED`: fired after `SMSG_INSTANCE_DIFFICULTY` once both [`feed_instance`]
+/// (`GetInstanceInfo`) and [`crate::ui_char_state::feed_char_state`] (`GetInstanceDifficulty`) have
+/// published the new values to the VM.
+pub fn fire_difficulty_changed(
+    script: Option<NonSendMut<UiScript>>,
+    lock: Option<ResMut<crate::ui_static_popup::InstanceLock>>,
+) {
+    let Some(mut lock) = lock else {
+        return;
+    };
+    if !std::mem::take(&mut lock.difficulty_changed) {
+        return;
+    }
+    if let Some(mut script) = script {
+        script.fire_event("PLAYER_DIFFICULTY_CHANGED", Vec::new());
+    }
+}
+
 /// Drop the witness at logout, as the next login may be another character. The three globals stay,
 /// as the reference keeps them (`0x495d00` runs only on `SMSG_INSTANCE_RESET`): its bind term is
 /// re-sent at the next world entry, where ours has no server to correct it.
 fn clear_witness_on_logout(
     mut state: ResMut<InstanceState>,
+    mut lock: Option<ResMut<crate::ui_static_popup::InstanceLock>>,
     mut logged_out: MessageReader<crate::net::LoggedOutMessage>,
 ) {
     if logged_out.read().next().is_some() {
         state.forget_witness();
+        if let Some(lock) = lock.as_deref_mut() {
+            lock.difficulty_changed = false;
+        }
     }
 }
 
@@ -605,8 +639,15 @@ impl Plugin for UiInstancePlugin {
                 clear_witness_on_logout.before(track_instance_state),
                 track_instance_state.before(feed_instance),
                 // The welcome is a one-shot event: it waits for the interface.
+                // Before `UnitFeed` so `PLAYER_ENTERING_WORLD` reads the entered map's difficulty.
                 feed_instance
                     .in_set(UiFeed)
+                    .before(crate::app_core::schedule::UnitFeed)
+                    .run_if(crate::app_core::ui_state::ingame_ui_up),
+                fire_difficulty_changed
+                    .in_set(UiFeed)
+                    .after(feed_instance)
+                    .after(crate::ui_char_state::feed_char_state)
                     .run_if(crate::app_core::ui_state::ingame_ui_up),
                 fire_entering_battleground
                     .in_set(crate::app_core::schedule::UnitFeed)

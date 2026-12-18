@@ -2,6 +2,18 @@ use super::*;
 use wrathplus_protocol::wrath_transfer::{Packet, Token};
 
 impl MovementAuthorityHandle {
+    pub(super) fn order_generation(&self) -> u64 {
+        let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.order_generation
+    }
+
+    pub(super) fn is_current_order_generation(&self, generation: u64) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.epoch == self.epoch
+            && state.self_guid == self.self_guid
+            && state.order_generation == generation
+    }
+
     /// Called by the reader before publishing the transfer. Serialize against socket writes.
     pub(super) fn observe_transfer(&self, packet: &Packet) -> Result<Option<Token>> {
         let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -37,6 +49,10 @@ impl MovementAuthorityHandle {
         state.ground_pose = None;
         state.taxi_spline = None;
         state.pending_orders.clear();
+        state.order_generation = state
+            .order_generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Wrath movement-authority order generation exhausted"))?;
         state.last_order_counter = None;
         state.rooted = false;
         state.transfer_waiting = true;
@@ -59,13 +75,16 @@ impl MovementAuthorityHandle {
     }
 
     /// Admission occurs after revocation and before any App-visible event.
+    /// Returns the new movement-authority order generation so the writer can discard older orders.
     pub(super) fn publish_transfer(
         &self,
         packet: Packet,
         publish: impl FnOnce(SessionEvent) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let token = self.observe_transfer(&packet)?;
-        publish(SessionEvent::WrathTransfer { packet, token })
+        let generation = self.order_generation();
+        publish(SessionEvent::WrathTransfer { packet, token })?;
+        Ok(generation)
     }
 
     pub(super) fn send_worldport_ack(
@@ -87,6 +106,79 @@ impl MovementAuthorityHandle {
         state.transfer_waiting = false;
         Ok(())
     }
+}
+
+pub(super) fn send_pending_authority(
+    active: &mut WrathWriterSwap,
+    pending: StampedAuthorityOrder,
+) -> Result<UnsetAckResult> {
+    match pending.order {
+        PendingAuthorityOrder::UnsetCanFly(order) => {
+            send_unset_can_fly(active, order, pending.generation)
+        }
+        PendingAuthorityOrder::ForceRoot { order, rooted } => {
+            send_force_root(active, order, rooted, pending.generation)
+        }
+        PendingAuthorityOrder::Mover(order) => send_mover_ack(active, order, pending.generation),
+    }
+}
+
+pub(super) fn queue_or_send_authority(
+    active: &mut WrathWriterSwap,
+    pending: StampedAuthorityOrder,
+    queue: &mut std::collections::VecDeque<StampedAuthorityOrder>,
+    timeout: &mut Receiver<Instant>,
+) -> Result<()> {
+    queue.retain(|entry| {
+        active
+            .authority
+            .is_current_order_generation(entry.generation)
+    });
+    if queue.is_empty() {
+        *timeout = crossbeam_channel::never();
+    }
+    if !active
+        .authority
+        .is_current_order_generation(pending.generation)
+    {
+        return Ok(());
+    }
+    // Once a pose or teleport snap is waiting, preserve receipt order without probing later orders.
+    if !queue.is_empty() {
+        if queue.len() == MAX_PENDING_PRE_SELF_ORDERS {
+            bail!("too many Wrath movement orders before self pose");
+        }
+        queue.push_back(pending);
+        return Ok(());
+    }
+    match send_pending_authority(active, pending)? {
+        UnsetAckResult::PendingSelfPose | UnsetAckResult::PendingTeleport => {
+            *timeout = crossbeam_channel::after(PRE_SELF_ORDER_TIMEOUT);
+            queue.push_back(pending);
+        }
+        UnsetAckResult::Sent | UnsetAckResult::Stale => {}
+    }
+    Ok(())
+}
+
+/// Retry only the queued head after a self pose or controller teleport ACK makes progress.
+pub(super) fn drain_authority_queue(
+    queue: &mut std::collections::VecDeque<StampedAuthorityOrder>,
+    timeout: &mut Receiver<Instant>,
+    mut send: impl FnMut(StampedAuthorityOrder) -> Result<UnsetAckResult>,
+) -> Result<()> {
+    while let Some(&pending) = queue.front() {
+        match send(pending)? {
+            UnsetAckResult::Sent | UnsetAckResult::Stale => {
+                queue.pop_front();
+            }
+            UnsetAckResult::PendingSelfPose | UnsetAckResult::PendingTeleport => break,
+        }
+    }
+    if queue.is_empty() {
+        *timeout = crossbeam_channel::never();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -253,10 +345,10 @@ mod tests {
             mover_guid: 7,
             counter: 1,
         };
-        authority.raise_unset_barrier(order).unwrap();
+        let generation = authority.raise_unset_barrier(order).unwrap().unwrap();
         assert_eq!(
             authority
-                .send_unset_ack(order, 2, |_| panic!("no fresh pose"))
+                .send_unset_ack(order, generation, 2, |_| panic!("no fresh pose"))
                 .unwrap(),
             UnsetAckResult::PendingSelfPose
         );
@@ -264,7 +356,7 @@ mod tests {
         let mut ack = Vec::new();
         assert_eq!(
             authority
-                .send_unset_ack(order, 2, |body| {
+                .send_unset_ack(order, generation, 2, |body| {
                     ack = body.to_vec();
                     Ok(())
                 })
@@ -334,5 +426,171 @@ mod tests {
         .unwrap();
         new.send_worldport_ack(current, || panic!("retired token"))
             .unwrap();
+    }
+
+    #[test]
+    fn pre_transfer_in_flight_orders_are_stale_after_transfer_pending_and_never_disconnect() {
+        // Reproduces the cross-map RepopMe() reader-vs-writer race: the reader queues movement
+        // authority orders (ForceRoot / UnsetCanFly / Mover) and immediately processes
+        // SMSG_TRANSFER_PENDING / SMSG_NEW_WORLD before the writer thread dequeues those orders.
+        for packet in [
+            Packet::Pending {
+                map_id: 0,
+                transport: None,
+            },
+            port(),
+            Packet::Aborted {
+                map_id: 0,
+                reason: 0,
+                argument: None,
+            },
+        ] {
+            let shared = Arc::new(MovementAuthority::default());
+            let authority = shared.install(10, 7);
+            self_create(&authority);
+
+            let root = ForceRootOrder {
+                mover_guid: 7,
+                counter: 1,
+            };
+            let unset = UnsetCanFlyOrder {
+                mover_guid: 7,
+                counter: 2,
+            };
+            let speed = MoverOrder::Speed {
+                mover_guid: 7,
+                kind: wrath_authority::SpeedOrderKind::Run,
+                counter: 3,
+                speed: 7.0,
+            };
+            let gen_root = authority.raise_root_barrier(root, true).unwrap().unwrap();
+            let gen_unset = authority.raise_unset_barrier(unset).unwrap().unwrap();
+            let gen_speed = authority.raise_mover_barrier(speed).unwrap().unwrap();
+            assert_eq!((gen_root, gen_unset, gen_speed), (0, 0, 0));
+
+            // Reader processes transfer before writer dequeues any of the three orders.
+            let mut published = Vec::new();
+            let next_gen = authority
+                .publish_transfer(packet.clone(), |ev| {
+                    published.push(ev);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(next_gen, 1);
+            assert!(!authority.is_current_order_generation(0));
+            assert!(authority.is_current_order_generation(1));
+
+            // Writer wakes up with the pre-transfer orders: every one returns Stale, sends zero
+            // bytes, and does NOT fail or disconnect the session.
+            assert_eq!(
+                authority
+                    .send_root_ack(root, true, gen_root, 10, |_, _| panic!("stale root write"))
+                    .unwrap(),
+                UnsetAckResult::Stale
+            );
+            assert_eq!(
+                authority
+                    .send_unset_ack(unset, gen_unset, 11, |_| panic!("stale unset write"))
+                    .unwrap(),
+                UnsetAckResult::Stale
+            );
+            assert_eq!(
+                authority
+                    .send_mover_ack(speed, gen_speed, 12, |_, _| panic!("stale mover write"))
+                    .unwrap(),
+                UnsetAckResult::Stale
+            );
+
+            // Complete the transfer and confirm post-transfer orders still enforce strict ordering.
+            let token = authority.observe_transfer(&port()).unwrap().unwrap();
+            authority.send_worldport_ack(token, || Ok(())).unwrap();
+            self_create(&authority);
+            let post_root = ForceRootOrder {
+                mover_guid: 7,
+                counter: 1,
+            };
+            let post_gen = authority
+                .raise_root_barrier(post_root, true)
+                .unwrap()
+                .unwrap();
+            assert!(post_gen > gen_root);
+            let mut sent = Vec::new();
+            assert_eq!(
+                authority
+                    .send_root_ack(post_root, true, post_gen, 20, |op, body| {
+                        sent.push((op, body.to_vec()));
+                        Ok(())
+                    })
+                    .unwrap(),
+                UnsetAckResult::Sent
+            );
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, wrath_authority::CMSG_FORCE_MOVE_ROOT_ACK);
+
+            // Same-generation duplicate/out-of-order ACK remains strictly fatal.
+            assert!(authority
+                .send_root_ack(post_root, true, post_gen, 21, |_, _| panic!("dup"))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn writer_queue_drops_stale_pre_transfer_entries_and_cancels_timeout() {
+        let shared = Arc::new(MovementAuthority::default());
+        let authority = shared.install(11, 7);
+        let pre_root = ForceRootOrder {
+            mover_guid: 7,
+            counter: 1,
+        };
+        let pre_gen = authority
+            .raise_root_barrier(pre_root, true)
+            .unwrap()
+            .unwrap();
+        let mut queue = std::collections::VecDeque::from([StampedAuthorityOrder {
+            generation: pre_gen,
+            order: PendingAuthorityOrder::ForceRoot {
+                order: pre_root,
+                rooted: true,
+            },
+        }]);
+        let mut timeout = crossbeam_channel::after(PRE_SELF_ORDER_TIMEOUT);
+
+        // Transfer clears pending_orders and bumps order_generation.
+        let token = authority.observe_transfer(&port()).unwrap().unwrap();
+        authority.send_worldport_ack(token, || Ok(())).unwrap();
+        self_create(&authority);
+
+        // New post-transfer order arrives.
+        let post_root = ForceRootOrder {
+            mover_guid: 7,
+            counter: 1,
+        };
+        let post_gen = authority
+            .raise_root_barrier(post_root, false)
+            .unwrap()
+            .unwrap();
+        queue.push_back(StampedAuthorityOrder {
+            generation: post_gen,
+            order: PendingAuthorityOrder::ForceRoot {
+                order: post_root,
+                rooted: false,
+            },
+        });
+
+        let mut sent = Vec::new();
+        drain_authority_queue(&mut queue, &mut timeout, |stamped| match stamped.order {
+            PendingAuthorityOrder::ForceRoot { order, rooted } => {
+                authority.send_root_ack(order, rooted, stamped.generation, 50, |op, body| {
+                    sent.push((op, body.to_vec()));
+                    Ok(())
+                })
+            }
+            _ => unreachable!(),
+        })
+        .unwrap();
+
+        assert!(queue.is_empty());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, wrath_authority::CMSG_FORCE_MOVE_UNROOT_ACK);
     }
 }

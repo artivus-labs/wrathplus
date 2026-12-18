@@ -25,10 +25,18 @@ import {
 import { appendEvalActivity, writeEvalClientLink } from "../../../console/server/eval-live.ts";
 import { loadAttached } from "../agent-config.ts";
 import { acquireClientLock, canonicalClientUrl, clearRunning, loadAgents, markRunning, runningOf, urlOf } from "../manager.ts";
+import {
+  EvalAutoRecorder,
+  hasAutoRecordTriggers,
+  needsBossCombatLog,
+  type AutoRecordConfig,
+  type AutoRecordHub,
+} from "./auto-record.ts";
 import { claudeDriver } from "./drivers/claude.ts";
 import { codexDriver } from "./drivers/codex.ts";
+import { createBudgetAllocator } from "./drivers/shared.ts";
 import { stubDriver } from "./drivers/stub.ts";
-import type { DriverProgress, EvalDriver, EvalRunnerSummary } from "./types.ts";
+import type { BudgetAllocator, DriverProgress, EvalDriver, EvalRunnerSummary } from "./types.ts";
 
 export const EVAL_DRIVERS: Readonly<Record<string, EvalDriver>> = {
   stub: stubDriver,
@@ -61,6 +69,12 @@ export interface RunEvalOptions {
   idleMs?: number;
   /** Optional max turns cap (for quick smoke runs). */
   maxTurns?: number;
+  /** Optional per-run USD cost cap; rejected before launch on drivers without USD metering. */
+  maxCostUsd?: number;
+  /** Optional shared budget allocator (used by party launcher to hand out disjoint member slices). */
+  budget?: BudgetAllocator;
+  /** Optional callback notified whenever the driver reports an updated cumulative cost (USD). */
+  onCostUpdate?: (costUsd: number) => void;
   /** Optional character name to create/enter at character select or verify in world. */
   character?: string;
   /** Create a brand-new character at CharSelect (refuses if character already exists). */
@@ -85,6 +99,12 @@ export interface RunEvalOptions {
   sharedKilledBosses?: Set<number>;
   /** Optional callback fired when this client observes a credited dungeon boss kill. */
   onBossKill?: (kill: { entry: number; name: string; observedMs: number; killerGuid: string; victimGuid: string }) => void;
+  /** Optional event-triggered automatic MP4 recording config. */
+  autoRecord?: AutoRecordConfig;
+  /** Optional shared hub for broadcasting/receiving boss auto-record triggers across a party. */
+  autoRecordHub?: AutoRecordHub;
+  /** Extra boss entries to observe and broadcast on `autoRecordHub` (e.g. non-recording party members). */
+  autoRecordWatchBossEntries?: readonly number[];
   log?: (line: string) => void;
 }
 
@@ -506,6 +526,22 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
   const drivers = options.drivers ?? EVAL_DRIVERS;
   const driver = drivers[options.driver];
   if (!driver) throw new Error(`unknown driver "${options.driver}" (available: ${Object.keys(drivers).join(", ")})`);
+  if (options.maxCostUsd !== undefined) {
+    if (!(Number.isFinite(options.maxCostUsd) && options.maxCostUsd > 0)) {
+      throw new Error("--max-cost-usd must be > 0");
+    }
+    if (!driver.supportsCostBudget) {
+      const supported = Object.values(drivers)
+        .filter((d) => d.supportsCostBudget)
+        .map((d) => d.id);
+      throw new Error(
+        `--max-cost-usd is not supported for driver "${driver.id}" (no live USD cost metering; supported: ${supported.join(", ") || "none"})`,
+      );
+    }
+  }
+  if (options.budget && !driver.supportsCostBudget) {
+    throw new Error(`shared cost budget is not supported for driver "${driver.id}"`);
+  }
 
   const log = options.log ?? ((line) => console.log(line));
   const contract = options.contract === undefined ? "wrathbench" : options.contract;
@@ -588,7 +624,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let baselineQuests: Set<number> | null = !allowExisting
       ? new Set()
       : initialQuestConfirmed
-        ? new Set(initialSnap.completed ?? [])
+        ? new Set(Array.isArray(initialSnap.completed) ? initialSnap.completed : [])
         : null;
     let questEventCursor = initialCursor;
     let startCumXp: number | null = cumulativeXp(initialSnap.level ?? 1, initialSnap.xp ?? 0);
@@ -609,8 +645,32 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let goalBossKilledAtMs: number | null = null;
     const killedBossEntries = options.sharedKilledBosses ?? new Set<number>();
     const dungeonBossByEntry = new Map((evalDef.dungeon?.bosses ?? []).map((b) => [b.entry, b.name]));
+    const watchedBossEntries = new Set<number>([
+      ...(options.autoRecord?.bossEntries ?? []),
+      ...(options.autoRecordWatchBossEntries ?? []),
+    ]);
+    const watchedBossKillEntries = new Set<number>([
+      ...(options.autoRecord?.bossKillEntries ?? []),
+      ...(options.autoRecordWatchBossEntries ?? []),
+    ]);
+    const watchCombatLog = Boolean(
+      evalDef.dungeon || needsBossCombatLog(options.autoRecord) || watchedBossEntries.size > 0,
+    );
+    const engagedBossEntries = new Set<number>();
+    const autoRecorder = hasAutoRecordTriggers(options.autoRecord)
+      ? new EvalAutoRecorder({
+          home: options.home,
+          runId,
+          source: { url: options.url, token: options.token },
+          config: options.autoRecord!,
+          dungeonBossEntries: new Set(dungeonBossByEntry.keys()),
+          instanceMap: evalDef.dungeon?.instanceMap,
+          log: recordLog,
+        })
+      : null;
+    let unsubAutoRecordHub: (() => void) | null = null;
     let combatLogCursor: number | undefined;
-    if (evalDef.dungeon) {
+    if (watchCombatLog) {
       try {
         const ev0 = await clientGet(options.url, options.token, contract, "/events?names=COMBAT_LOG_EVENT_UNFILTERED&limit=1");
         if (ev0.ok) {
@@ -774,13 +834,19 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           }
         }
 
-        if (evalDef.dungeon) {
+        if (watchCombatLog) {
           const selfGuidLower = typeof snap?.guid === "string" && snap.guid ? snap.guid.toLowerCase() : "";
           const partyGuidSet = new Set(
             (Array.isArray(snap?.partyGuids) ? snap.partyGuids : [])
               .filter((g): g is string => typeof g === "string" && g.length > 0)
               .map((g) => g.toLowerCase()),
           );
+          const isGroupMember = (guidLower: string, flags: number): boolean =>
+            (selfGuidLower !== "" && guidLower === selfGuidLower) ||
+            (guidLower !== "" && partyGuidSet.has(guidLower)) ||
+            (flags & COMBATLOG_AFFILIATION_GROUP) !== 0;
+          const isRelevantBoss = (entry: number): boolean =>
+            dungeonBossByEntry.has(entry) || watchedBossEntries.has(entry);
           try {
             const q = combatLogCursor !== undefined ? `since=${combatLogCursor}&` : "";
             const clRes = await clientGet(
@@ -797,44 +863,71 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
               };
               if (typeof clBody.next === "number") combatLogCursor = clBody.next;
               for (const ev of clBody.events ?? []) {
-                // Only credit attributable PARTY_KILL events (never uncredited UNIT_DIED from foreign kills).
-                if (ev.args?.[1] !== "PARTY_KILL") continue;
-                const killerGuid = typeof ev.args?.[2] === "string" ? ev.args[2] : "";
+                const subevent = ev.args?.[1];
+                const sourceGuid = typeof ev.args?.[2] === "string" ? ev.args[2] : "";
+                const sourceName = typeof ev.args?.[3] === "string" ? ev.args[3] : "";
                 const sourceFlags = typeof ev.args?.[4] === "number" ? ev.args[4] : 0;
-                const victimGuid = typeof ev.args?.[5] === "string" ? ev.args[5] : "";
-                const entry = creatureEntryFromGuid(victimGuid);
-                if (entry === null || !dungeonBossByEntry.has(entry)) continue;
-                const killerLower = killerGuid.toLowerCase();
-                const isSelf = selfGuidLower !== "" && killerLower === selfGuidLower;
-                const isMember =
-                  isSelf ||
-                  (killerLower !== "" && partyGuidSet.has(killerLower)) ||
-                  (sourceFlags & COMBATLOG_AFFILIATION_GROUP) !== 0;
-                if (!isMember) continue;
-                if (!killedBossEntries.has(entry)) {
+                const destGuid = typeof ev.args?.[5] === "string" ? ev.args[5] : "";
+                const destName = typeof ev.args?.[6] === "string" ? ev.args[6] : "";
+                const destFlags = typeof ev.args?.[7] === "number" ? ev.args[7] : 0;
+                const sourceLower = sourceGuid.toLowerCase();
+                const destLower = destGuid.toLowerCase();
+
+                // Detect boss engagement for auto-recording (group member attacking or attacked by a boss).
+                if (subevent !== "PARTY_KILL" && (autoRecorder || options.autoRecordHub)) {
+                  const srcEntry = creatureEntryFromGuid(sourceGuid);
+                  const dstEntry = creatureEntryFromGuid(destGuid);
+                  let engagedEntry: number | null = null;
+                  let engagedRawName = "";
+                  if (srcEntry !== null && isRelevantBoss(srcEntry) && isGroupMember(destLower, destFlags)) {
+                    engagedEntry = srcEntry;
+                    engagedRawName = sourceName;
+                  } else if (dstEntry !== null && isRelevantBoss(dstEntry) && isGroupMember(sourceLower, sourceFlags)) {
+                    engagedEntry = dstEntry;
+                    engagedRawName = destName;
+                  }
+                  if (engagedEntry !== null && !engagedBossEntries.has(engagedEntry)) {
+                    engagedBossEntries.add(engagedEntry);
+                    const bossName = dungeonBossByEntry.get(engagedEntry) ?? (engagedRawName || `Boss #${engagedEntry}`);
+                    autoRecorder?.onBossEngage(engagedEntry, bossName);
+                    options.autoRecordHub?.emit({ kind: "boss-engage", entry: engagedEntry, name: bossName });
+                  }
+                }
+
+                // Only credit attributable PARTY_KILL events (never uncredited UNIT_DIED from foreign kills).
+                if (subevent !== "PARTY_KILL") continue;
+                const entry = creatureEntryFromGuid(destGuid);
+                if (entry === null) continue;
+                const isDungeonBoss = dungeonBossByEntry.has(entry);
+                const isWatchedKill = watchedBossKillEntries.has(entry) || watchedBossEntries.has(entry);
+                if (!isDungeonBoss && !isWatchedKill) continue;
+                if (!isGroupMember(sourceLower, sourceFlags)) continue;
+                const bossName = dungeonBossByEntry.get(entry) ?? (destName || `Boss #${entry}`);
+                if (isDungeonBoss && !killedBossEntries.has(entry)) {
                   killedBossEntries.add(entry);
-                  const bossName = dungeonBossByEntry.get(entry) ?? `Boss #${entry}`;
                   lastGameplayActivityMs = observedMs;
                   recordLog(`[eval] boss defeated: ${bossName} (#${entry})`);
                   if (options.partyEventsFile) {
                     try {
                       appendFileSync(
                         options.partyEventsFile,
-                        `${JSON.stringify({ ts: observedMs, killerGuid, victimGuid, entry, name: bossName, member: true })}\n`,
+                        `${JSON.stringify({ ts: observedMs, killerGuid: sourceGuid, victimGuid: destGuid, entry, name: bossName, member: true })}\n`,
                         { mode: 0o600 },
                       );
                     } catch {
                       // Best-effort party event sync.
                     }
                   }
-                  options.onBossKill?.({ entry, name: bossName, observedMs, killerGuid, victimGuid });
+                  options.onBossKill?.({ entry, name: bossName, observedMs, killerGuid: sourceGuid, victimGuid: destGuid });
                 }
+                autoRecorder?.onBossKill(entry, bossName);
+                options.autoRecordHub?.emit({ kind: "boss-kill", entry, name: bossName });
               }
             }
           } catch {
             // Retry next poll.
           }
-          if (killedBossEntries.has(evalDef.dungeon.goalBossEntry) && !goalBossKilled) {
+          if (evalDef.dungeon && killedBossEntries.has(evalDef.dungeon.goalBossEntry) && !goalBossKilled) {
             goalBossKilled = true;
             goalBossKilledAtMs = Math.max(0, observedMs - startedMs);
             const goalName = dungeonBossByEntry.get(evalDef.dungeon.goalBossEntry) ?? "Final Boss";
@@ -884,6 +977,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
               log(`[eval] entered Goldshire (area ${w.area_id}) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
             }
           }
+          autoRecorder?.onWorld(w);
         }
 
         latestScore = scoreEval(evalDef.id, buildMetrics(observedMs), new Date(observedMs));
@@ -945,6 +1039,17 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       runRecord.tokens = p.tokens;
       runRecord.hasSession = existsSync(join(sessionDir, "session.json"));
       writeEvalRun(options.home, runRecord);
+      if (typeof p.costUsd === "number" && Number.isFinite(p.costUsd)) {
+        options.onCostUpdate?.(p.costUsd);
+        if (
+          options.maxCostUsd !== undefined &&
+          p.costUsd >= options.maxCostUsd &&
+          !abortController.signal.aborted
+        ) {
+          recordLog(`[eval] cost limit reached ($${p.costUsd.toFixed(2)} >= $${options.maxCostUsd.toFixed(2)})`);
+          triggerStop("max-cost", Math.min(Date.now(), deadlineAtMs));
+        }
+      }
     };
 
     recordLog(
@@ -952,6 +1057,13 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         `autoplay=${autoplay ? "on" : "off"} standard=${standard ? "yes" : "no"} cap=${(maxDurationMs / 60_000).toFixed(1)}m` +
         `${createdFresh ? " (fresh char created)" : ""}`,
     );
+    if (autoRecorder && !abortController.signal.aborted) {
+      unsubAutoRecordHub = options.autoRecordHub
+        ? options.autoRecordHub.register((ev) => autoRecorder.onBroadcast(ev))
+        : null;
+      autoRecorder.onStart();
+      autoRecorder.onWorld(w0);
+    }
     let driverRes = {
       turns: runRecord.turns,
       toolCalls: runRecord.toolCalls,
@@ -966,7 +1078,22 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       endReason: string;
       error?: string;
     };
-    const driverEvalDef = options.promptOverride ? { ...evalDef, prompt: options.promptOverride } : evalDef;
+    const budget =
+      options.budget ??
+      (options.maxCostUsd !== undefined
+        ? createBudgetAllocator(options.maxCostUsd, 1, (spent) => {
+            if (!abortController.signal.aborted) {
+              recordLog(`[eval] cost limit reached ($${spent.toFixed(2)} >= $${options.maxCostUsd!.toFixed(2)})`);
+              triggerStop("max-cost", Math.min(Date.now(), deadlineAtMs));
+            }
+          })
+        : undefined);
+
+    const driverEvalDef = {
+      ...evalDef,
+      maxDurationMs,
+      ...(options.promptOverride ? { prompt: options.promptOverride } : {}),
+    };
     try {
       if (!abortController.signal.aborted) {
         driverRes = await driver.run({
@@ -984,6 +1111,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           partyEventsFile: options.partyEventsFile,
           party: options.party,
           maxTurns: options.maxTurns,
+          budget,
           signal: abortController.signal,
           latestScore: () => latestScore,
           onProgress,
@@ -1029,6 +1157,8 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       process.off("SIGINT", onSig);
       process.off("SIGTERM", onSig);
       options.externalSignal?.removeEventListener("abort", onExternalAbort);
+      unsubAutoRecordHub?.();
+      if (autoRecorder) await autoRecorder.stop();
     }
 
     const effectiveEndMs = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : Math.min(Date.now(), deadlineAtMs);

@@ -101,6 +101,8 @@ pub(crate) struct Walk {
     gained: Option<([f32; 3], f64)>,
     /// A new walk whose first corner is not clicked yet ([`walker::step`]).
     fresh: bool,
+    /// True while walking a 3D flight route via `AutoMove::fly_to` (`CAN_FLY` granted).
+    flying: bool,
 }
 
 /// One of `AgentPath`'s answers from the realm, kept for the calls that read it.
@@ -230,6 +232,54 @@ fn to_wow(b: Vec3) -> [f32; 3] {
 
 fn level(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn dist3d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Horizontal distance past which a 3D flight climbs to a cruise altitude before cruising.
+pub(super) const FLY_CRUISE_MIN_DIST: f32 = 15.0;
+/// Altitude added above `max(start.z, goal.z)` for a cruise leg, clearing cliffs and walls.
+pub(super) const FLY_CRUISE_CLEARANCE: f32 = 25.0;
+/// Grounded fliers stay on the ground navmesh for short, flat walks within these bounds.
+pub(super) const FLY_DIRECT_MAX_DIST: f32 = 25.0;
+pub(super) const FLY_DIRECT_MAX_DZ: f32 = 8.0;
+
+/// Builds a client-local 3D flight route from `from` to `to`: direct for short hops, or
+/// climb → cruise → descend over cliffs and obstacles.
+pub(super) fn flight_route(from: [f32; 3], to: [f32; 3]) -> Route {
+    let mut points = vec![from];
+    if level(from, to) > FLY_CRUISE_MIN_DIST {
+        let cruise_z = from[2].max(to[2]) + FLY_CRUISE_CLEARANCE;
+        if from[2] < cruise_z - 2.0 {
+            points.push([from[0], from[1], cruise_z]);
+        }
+        points.push([to[0], to[1], cruise_z]);
+    }
+    points.push(to);
+    Route {
+        points,
+        complete: true,
+        steep: false,
+    }
+}
+
+/// Peeks a local mmaps endpoint height for a 2D target without touching the realm.
+pub(super) fn local_height(mesh: &Mutex<Mesh>, me: world::Me, to: [f32; 3]) -> Option<f32> {
+    let mut mesh = mesh.lock().ok()?;
+    let nav = mesh.local(me.map).ok()?;
+    nav.set_avoid(&[]);
+    if let Ok(r) = nav.route(me.pos, to) {
+        if r.complete {
+            return r.points.last().map(|p| p[2]);
+        }
+    }
+    heights(to[2])
+        .filter_map(|z| nav.route(me.pos, [to[0], to[1], z]).ok())
+        .find(|r| r.complete)
+        .and_then(|r| r.points.last().map(|p| p[2]))
 }
 
 /// A route now (local mmaps or cached realm answer), or asked of the realm: its [`Outcome`] comes
@@ -501,12 +551,13 @@ fn renew(lua: &mlua::Lua, walk: &mut Walk, then_interact: Option<u64>, ticket: u
     walk.bumps.clear();
     walk.settle = SETTLE;
     walk.gained = None;
+    walk.flying = false;
     walk.then_interact = then_interact;
     walk.ticket = ticket;
     (walk.leg, walk.leg_from, walk.rerouting) = (false, None, false);
 }
 
-/// Start walking a route asked for `asked`, and interact with `then_interact` on arrival.
+/// Start walking (or 3D flying) a route asked for `asked`, and interact with `then_interact` on arrival.
 fn start(
     lua: &mlua::Lua,
     nav: &Handles,
@@ -514,6 +565,7 @@ fn start(
     asked: [f32; 3],
     then_interact: Option<u64>,
     ticket: u32,
+    flying: bool,
 ) {
     let Ok(mut walk) = nav.walk.lock() else {
         return;
@@ -524,8 +576,9 @@ fn start(
     walk.goal = route.points.last().copied();
     walk.asked = Some(asked);
     walk.any_height = false;
+    walk.flying = flying;
     walk.status = "walking";
-    walk.note = note_for(route, false);
+    walk.note = if flying { None } else { note_for(route, false) };
 }
 
 /// The realm has been asked for the walk's route: `routing` until [`pump`] brings it.
@@ -638,6 +691,9 @@ fn apply(nav: &Handles, outcome: Outcome) {
 #[cfg(test)]
 #[path = "nav_contract_tests.rs"]
 mod contract_tests;
+#[cfg(test)]
+#[path = "nav_fly_tests.rs"]
+mod fly_tests;
 #[cfg(test)]
 #[path = "nav_path_tests.rs"]
 mod path_tests;

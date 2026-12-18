@@ -383,3 +383,28 @@ test("proxyStream cancels stalled upstream headers promptly when eval keepAlive 
     slow.stop(true);
   }
 });
+
+test("ffmpeg runs in its own POSIX process group so foreground SIGINT lets stop() finalize the clip", async () => {
+  if (process.platform === "win32") return;
+  const dir = mkdtempSync(join(tmpdir(), "wp-rec-pgid-"));
+  const pgidFile = join(dir, "pgid.txt");
+  const script = join(dir, "pgid-ffmpeg");
+  writeFileSync(
+    script,
+    `#!/bin/sh\nfor a; do out=$a; done\nps -o pid=,pgid= -p $$ > "${pgidFile}"\ncat > "$out"\n`,
+  );
+  chmodSync(script, 0o755);
+
+  const file = join(dir, "clip.mp4");
+  const rec = startRecording(source, file, { seconds: 5, ffmpeg: script });
+  await Bun.sleep(250);
+  rec.stop();
+  const res = await rec.done;
+  expect(res.file).toBe(file);
+  expect(res.error).toBeUndefined();
+  expect(existsSync(file)).toBe(true);
+  const [childPid, childPgid] = readFileSync(pgidFile, "utf8").trim().split(/\s+/).map(Number);
+  expect(childPid).toBeGreaterThan(0);
+  expect(childPgid).toBe(childPid);
+  expect(childPgid).not.toBe(process.pid);
+});

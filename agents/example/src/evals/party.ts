@@ -4,7 +4,18 @@
 // runs all drivers concurrently with shared boss-kill / victory sync, and cleans up on exit.
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import {
   buildDeadminesPrompt,
@@ -15,9 +26,17 @@ import {
   type EvalScore,
   type PartyMemberSpec,
 } from "../../../console/server/evals.ts";
-import { abortableSleep } from "./drivers/shared.ts";
-import { runEval, type RunEvalOptions } from "./runner.ts";
-import type { EvalRunnerSummary } from "./types.ts";
+import { needsRestart } from "../manager.ts";
+import {
+  createAutoRecordHub,
+  describeAutoRecordTriggers,
+  hasAutoRecordTriggers,
+  selectAutoRecordMembers,
+  type AutoRecordConfig,
+} from "./auto-record.ts";
+import { abortableSleep, abortCodeFromEndReason, createBudgetAllocator } from "./drivers/shared.ts";
+import { EVAL_DRIVERS, runEval, type RunEvalOptions } from "./runner.ts";
+import type { EvalDriver, EvalRunnerSummary } from "./types.ts";
 
 export interface RunPartyEvalOptions {
   home: string;
@@ -53,12 +72,22 @@ export interface RunPartyEvalOptions {
   maxDurationMs?: number;
   idleMs?: number;
   maxTurns?: number;
+  /** Optional combined USD cost cap across all party members; aborts the party once reached. */
+  maxCostUsd?: number;
   /** Password lookup per account (defaults to account name, matching WrathBench bootstrap). */
   passwordFor?: (account: string) => string;
   /** Optional external cancellation signal (e.g. parent orchestrator or tests). */
   signal?: AbortSignal;
   /** Readiness timeout per client in ms (default 45_000). */
   readinessTimeoutMs?: number;
+  /** Interval in ms between client health checks for auto-reconnect (default 10_000). */
+  reconnectPollMs?: number;
+  /** Maximum automatic client restarts per member after a disconnect or crash (default 5; 0 disables). */
+  maxClientRestarts?: number;
+  /** Optional event-triggered automatic MP4 recording config. */
+  autoRecord?: AutoRecordConfig;
+  /** Party members to record when `autoRecord` is set (default: first tank + first healer, or "all"). */
+  recordMembers?: readonly string[];
   /** Optional client spawner override (testing). */
   spawnClient?: (
     spec: PartyMemberSpec,
@@ -67,7 +96,10 @@ export interface RunPartyEvalOptions {
     options: RunPartyEvalOptions,
     headed: boolean,
     contract: string | null,
+    existing?: ReuseMemberClient,
   ) => SpawnedClient;
+  /** Optional driver registry override (testing). */
+  drivers?: Readonly<Record<string, EvalDriver>>;
   /** Optional member eval runner override (testing). */
   runMemberEval?: (opts: RunEvalOptions) => Promise<EvalRunnerSummary>;
   log?: (line: string) => void;
@@ -99,8 +131,17 @@ export interface PartyEvalSummary {
   }>;
 }
 
+export interface ReuseMemberClient {
+  token: string;
+  tokenFile: string;
+  homeDir: string;
+  /** 1-based spawn attempt (attempt 2 writes `client.restart-1.log`, etc.). */
+  attempt: number;
+}
+
 export interface SpawnedClientProc {
   readonly exitCode: number | null;
+  readonly signalCode?: number | NodeJS.Signals | null;
   readonly exited: Promise<number>;
   kill(signal?: number | NodeJS.Signals): void;
 }
@@ -224,6 +265,67 @@ export async function stageDeadminesParty(
   }
 }
 
+function procExited(proc: SpawnedClientProc): boolean {
+  return proc.exitCode !== null || (proc.signalCode ?? null) !== null;
+}
+
+async function stopClientProc(proc: SpawnedClientProc, killAfterMs = 4_000): Promise<void> {
+  if (procExited(proc)) {
+    await Promise.race([proc.exited, Bun.sleep(500)]).catch(() => {});
+    return;
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // Already exited.
+  }
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  try {
+    await Promise.race([
+      proc.exited.catch(() => {}),
+      new Promise<void>((resolve) => {
+        killTimer = setTimeout(() => {
+          timedOut = true;
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+          resolve();
+        }, killAfterMs);
+      }),
+    ]);
+  } finally {
+    if (killTimer !== undefined) clearTimeout(killTimer);
+  }
+  if (timedOut) {
+    await Promise.race([proc.exited, Bun.sleep(1_000)]).catch(() => {});
+  }
+}
+
+async function fetchClientStatus(
+  client: SpawnedClient,
+  contract: string | null,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const reqSig = signal ? AbortSignal.any([signal, AbortSignal.timeout(3_000)]) : AbortSignal.timeout(3_000);
+    const res = await fetch(`${client.url}/status`, {
+      headers: {
+        Authorization: `Bearer ${client.token}`,
+        ...(contract ? { "X-Agent-Contract": contract } : {}),
+      },
+      signal: reqSig,
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as unknown;
+    return body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function waitForClientInWorld(
   client: SpawnedClient,
   contract: string | null,
@@ -235,40 +337,85 @@ async function waitForClientInWorld(
     if (signal?.aborted) {
       throw new Error(`cancelled waiting for ${client.spec.character} (${String(signal.reason ?? "aborted")})`);
     }
-    if (client.proc.exitCode !== null) {
-      throw new Error(`client for ${client.spec.character} exited early with code ${client.proc.exitCode}`);
+    if (procExited(client.proc)) {
+      const detail = client.proc.signalCode ?? `code ${client.proc.exitCode}`;
+      throw new Error(`client for ${client.spec.character} exited early (${detail})`);
     }
-    try {
-      const reqSig = signal ? AbortSignal.any([signal, AbortSignal.timeout(3_000)]) : AbortSignal.timeout(3_000);
-      const res = await fetch(`${client.url}/status`, {
-        headers: {
-          Authorization: `Bearer ${client.token}`,
-          ...(contract ? { "X-Agent-Contract": contract } : {}),
-        },
-        signal: reqSig,
-      });
-      if (res.ok) {
-        const body = (await res.json()) as { in_world?: boolean; player?: { name?: string } | null };
-        if (body.in_world && body.player) return;
-      }
-    } catch {
-      if (signal?.aborted) {
-        throw new Error(`cancelled waiting for ${client.spec.character} (${String(signal.reason ?? "aborted")})`);
-      }
-      // Starting up.
+    const body = await fetchClientStatus(client, contract, signal);
+    if (signal?.aborted) {
+      throw new Error(`cancelled waiting for ${client.spec.character} (${String(signal.reason ?? "aborted")})`);
     }
+    if (body?.in_world && body.player) return;
     await abortableSleep(500, signal);
   }
   throw new Error(`timed out waiting for ${client.spec.character} (${client.url}) to enter world`);
 }
 
+/** Log filename inside a member's `WRATHPLUS_HOME` for a 1-based spawn attempt (preserves prior logs on restart). */
+export function clientLogNameForAttempt(attempt: number): string {
+  return attempt <= 1 ? "client.log" : `client.restart-${attempt - 1}.log`;
+}
+
+const CLIENT_LOG_RE = /^client(?:\.restart-(\d+))?\.log$/;
+
+/** Preserve every member's `client*.log` files into `logsDir` (mode 0600) before temporary token dirs are wiped.
+ *  Never copies bearer tokens, `config.toml`, or symlinks. */
+export function preservePartyClientLogs(
+  spawned: readonly SpawnedClient[],
+  logsDir: string,
+  warn?: (line: string) => void,
+): string[] {
+  const saved: string[] = [];
+  let dirCreated = false;
+  for (const client of spawned) {
+    if (!existsSync(client.homeDir)) continue;
+    let entries: string[];
+    try {
+      entries = readdirSync(client.homeDir);
+    } catch (err) {
+      warn?.(
+        `[party] warning: could not list client logs for ${client.spec.member}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      continue;
+    }
+    const matches = entries
+      .map((name) => {
+        const m = CLIENT_LOG_RE.exec(name);
+        return m ? { name, restartIndex: m[1] ? Number(m[1]) : 0 } : null;
+      })
+      .filter((x): x is { name: string; restartIndex: number } => x !== null)
+      .sort((a, b) => a.restartIndex - b.restartIndex);
+
+    for (const { name, restartIndex } of matches) {
+      const src = join(client.homeDir, name);
+      try {
+        if (!lstatSync(src).isFile()) continue;
+        if (!dirCreated) {
+          mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+          dirCreated = true;
+        }
+        const suffix = restartIndex === 0 ? ".log" : `.restart-${restartIndex}.log`;
+        const dst = join(logsDir, `${client.spec.member}${suffix}`);
+        copyFileSync(src, dst);
+        chmodSync(dst, 0o600);
+        saved.push(dst);
+      } catch (err) {
+        warn?.(
+          `[party] warning: could not preserve ${client.spec.member}/${name}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+  return saved;
+}
+
 /** Prepare a member client's isolated `WRATHPLUS_HOME` directory (token file + optional Plus profile). */
 export function prepareMemberClientHome(
   homeDir: string,
-  options: { plus?: boolean },
+  options: { plus?: boolean; token?: string },
 ): { token: string; tokenFile: string } {
   mkdirSync(homeDir, { recursive: true, mode: 0o700 });
-  const token = randomBytes(24).toString("hex");
+  const token = options.token ?? randomBytes(24).toString("hex");
   const tokenFile = join(homeDir, "token");
   writeFileSync(tokenFile, token, { mode: 0o600 });
 
@@ -285,9 +432,13 @@ function spawnMemberClient(
   options: RunPartyEvalOptions,
   headed: boolean,
   contract: string | null,
+  existing?: ReuseMemberClient,
 ): SpawnedClient {
-  const homeDir = join(partyClientsRoot, spec.member);
-  const { token, tokenFile } = prepareMemberClientHome(homeDir, { plus: options.plus });
+  const homeDir = existing?.homeDir ?? join(partyClientsRoot, spec.member);
+  const { token, tokenFile } = prepareMemberClientHome(homeDir, {
+    plus: options.plus,
+    token: existing?.token,
+  });
 
   const password = options.passwordFor ? options.passwordFor(spec.account) : spec.account;
   const pwEnvKey = `WP_PARTY_PW_${spec.member.toUpperCase()}`;
@@ -311,6 +462,7 @@ function spawnMemberClient(
 
   const env: Record<string, string | undefined> = {
     ...process.env,
+    WOW_ALLOW_ACCOUNT: "1",
     WOW_DATA: options.dataDir,
     WOW_CLIENT_PROFILE: "wrath",
     WOW_LOCALE: "enUS",
@@ -325,12 +477,19 @@ function spawnMemberClient(
     env.WOW_HEADLESS = "1";
   }
 
-  const logPath = join(homeDir, "client.log");
-  const proc = Bun.spawn(args, {
-    env,
-    stdout: Bun.file(logPath),
-    stderr: Bun.file(logPath),
-  });
+  const logPath = join(homeDir, clientLogNameForAttempt(existing?.attempt ?? 1));
+  const logFd = openSync(logPath, "w", 0o600);
+  chmodSync(logPath, 0o600);
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(args, {
+      env,
+      stdout: logFd,
+      stderr: logFd,
+    });
+  } finally {
+    closeSync(logFd);
+  }
 
   return {
     spec,
@@ -344,12 +503,131 @@ function spawnMemberClient(
   };
 }
 
+/** Watch a live party client and automatically restart it into the same character (reusing port
+ *  and bearer token) if it crashes or drops back to the `Login` screen. */
+async function keepPartyClient(
+  client: SpawnedClient,
+  contract: string | null,
+  partyClientsRoot: string,
+  options: RunPartyEvalOptions,
+  spawnFn: NonNullable<RunPartyEvalOptions["spawnClient"]>,
+  readinessTimeoutMs: number,
+  signal: AbortSignal,
+  log: (line: string) => void,
+  onTerminalFailure: (reason: string) => void,
+): Promise<void> {
+  const maxRestarts = options.maxClientRestarts ?? 5;
+  if (maxRestarts <= 0) return;
+  const pollMs = Math.max(20, options.reconnectPollMs ?? 10_000);
+  let wasInWorld = true;
+  let restarts = 0;
+
+  while (!signal.aborted) {
+    await abortableSleep(pollMs, signal);
+    if (signal.aborted) return;
+
+    const exitedBefore = procExited(client.proc);
+    let status: Record<string, unknown> | null = null;
+    if (!exitedBefore) {
+      status = await fetchClientStatus(client, contract, signal);
+      if (signal.aborted) return;
+      if (status?.in_world) wasInWorld = true;
+    }
+    const exited = exitedBefore || procExited(client.proc);
+    if (!needsRestart(status, wasInWorld, exited)) continue;
+
+    if (restarts >= maxRestarts) {
+      log(
+        `[party] ${client.spec.character} (${client.spec.member}) ${exited ? "exited" : "dropped to Login"} ` +
+          `after ${maxRestarts} restart(s) — stopping party`,
+      );
+      onTerminalFailure("client-reconnect-exhausted");
+      return;
+    }
+
+    restarts++;
+    const reason = exited
+      ? `exited (${client.proc.signalCode ?? `code ${client.proc.exitCode}`})`
+      : "dropped to Login screen";
+    log(
+      `[party] ${client.spec.character} (${client.spec.member}) ${reason} — restarting client (attempt ${restarts}/${maxRestarts})...`,
+    );
+
+    await stopClientProc(client.proc);
+    if (signal.aborted) return;
+
+    try {
+      const next = spawnFn(client.spec, client.port, partyClientsRoot, options, client.headed, contract, {
+        token: client.token,
+        tokenFile: client.tokenFile,
+        homeDir: client.homeDir,
+        attempt: restarts + 1,
+      });
+      client.proc = next.proc;
+    } catch (err) {
+      if (signal.aborted) return;
+      log(
+        `[party] reconnect spawn ${restarts}/${maxRestarts} for ${client.spec.character} (${client.spec.member}) failed: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+      if (restarts >= maxRestarts) {
+        log(
+          `[party] ${client.spec.character} (${client.spec.member}) exhausted ${maxRestarts} restart(s) — stopping party`,
+        );
+        onTerminalFailure("client-reconnect-exhausted");
+        return;
+      }
+      continue;
+    }
+
+    try {
+      await waitForClientInWorld(client, contract, readinessTimeoutMs, signal);
+      if (signal.aborted) return;
+      wasInWorld = true;
+      log(`[party] reconnected in world: ${client.spec.character} (${client.spec.member}, restart #${restarts})`);
+    } catch (err) {
+      if (signal.aborted) return;
+      log(
+        `[party] reconnect attempt ${restarts}/${maxRestarts} for ${client.spec.character} (${client.spec.member}) failed: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+      await stopClientProc(client.proc);
+      if (signal.aborted) return;
+      if (restarts >= maxRestarts) {
+        log(
+          `[party] ${client.spec.character} (${client.spec.member}) exhausted ${maxRestarts} restart(s) — stopping party`,
+        );
+        onTerminalFailure("client-reconnect-exhausted");
+        return;
+      }
+    }
+  }
+}
+
 /** Run a coordinated multi-agent party eval (default: 5-man `deadmines@1`). */
 export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyEvalSummary> {
   const evalId = options.evalId ?? DEADMINES_EVAL_ID;
   const evalDef = getEval(evalId);
   if (!evalDef || !evalDef.dungeon) {
     throw new Error(`eval "${evalId}" is not a dungeon/party eval (expected ${DEADMINES_EVAL_ID})`);
+  }
+  const drivers = options.drivers ?? EVAL_DRIVERS;
+  const driver = drivers[options.driver];
+  if (!driver) {
+    throw new Error(`unknown driver "${options.driver}" (available: ${Object.keys(drivers).join(", ")})`);
+  }
+  if (options.maxCostUsd !== undefined) {
+    if (!(Number.isFinite(options.maxCostUsd) && options.maxCostUsd > 0)) {
+      throw new Error("--max-cost-usd must be > 0");
+    }
+    if (!driver.supportsCostBudget) {
+      const supported = Object.values(drivers)
+        .filter((d) => d.supportsCostBudget)
+        .map((d) => d.id);
+      throw new Error(
+        `--max-cost-usd is not supported for driver "${driver.id}" (no live USD cost metering; supported: ${supported.join(", ") || "none"})`,
+      );
+    }
   }
   if (!options.spawnClient) {
     if (!existsSync(options.binary)) {
@@ -363,6 +641,13 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
   const log = options.log ?? ((line) => console.log(line));
   const contract = options.contract === undefined ? "wrathbench" : options.contract;
   const members = selectPartyMembers(DEADMINES_MEMBERS, options.memberFilter);
+  const recordMemberSet = hasAutoRecordTriggers(options.autoRecord)
+    ? selectAutoRecordMembers(members, options.recordMembers)
+    : null;
+  const autoRecordHub = recordMemberSet ? createAutoRecordHub() : undefined;
+  const watchBossEntries = options.autoRecord
+    ? [...new Set([...(options.autoRecord.bossEntries ?? []), ...(options.autoRecord.bossKillEntries ?? [])])]
+    : undefined;
   const headedSet = new Set((options.headedMembers ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean));
   const basePort = options.basePort ?? 17991;
   const partyId = makePartyId(evalId, options.driver, options.model);
@@ -376,9 +661,12 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
   }
 
   const partyClientsRoot = join(evalsDir(options.home), "party-clients", partyId);
+  const partyLogsDir = join(evalsDir(options.home), "party-logs", partyId);
   mkdirSync(partyClientsRoot, { recursive: true, mode: 0o700 });
   const partyEventsFile = join(partyClientsRoot, "party-kills.jsonl");
   const spawned: SpawnedClient[] = [];
+  const watchdogAborts: AbortController[] = [];
+  const watchdogTasks: Promise<void>[] = [];
 
   // Install cancellation BEFORE spawning any client so SIGINT/SIGTERM during readiness always cleans up.
   const sharedAbort = new AbortController();
@@ -406,7 +694,8 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     }
     log(
       `[party] launching ${members.length} WrathPlus client(s) for ${partyId} ` +
-        `(server=${options.server}, realm=${options.realm}, headed=[${[...headedSet].join(",") || "none"}]${options.plus ? ", plus" : ""})`,
+        `(server=${options.server}, realm=${options.realm}, headed=[${[...headedSet].join(",") || "none"}]${options.plus ? ", plus" : ""}` +
+        `${recordMemberSet && options.autoRecord ? `, auto-record=[${[...recordMemberSet].join(",")}] on ${describeAutoRecordTriggers(options.autoRecord)}` : ""})`,
     );
     for (let i = 0; i < members.length; i++) {
       if (sharedAbort.signal.aborted) {
@@ -433,13 +722,73 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     if (firstReadyError) throw firstReadyError.reason;
 
     const sharedKilledBosses = new Set<number>();
+    const memberCosts = new Map<string, number>();
+    const partyBudget =
+      options.maxCostUsd !== undefined
+        ? createBudgetAllocator(options.maxCostUsd, members.length, (spent) => {
+            if (!sharedAbort.signal.aborted) {
+              log(
+                `[party] combined cost limit reached ($${spent.toFixed(2)} >= $${options.maxCostUsd!.toFixed(2)}) — stopping all party members`,
+              );
+              sharedAbort.abort("max-cost");
+            }
+          })
+        : undefined;
+    const checkCombinedCost = (member: string, costUsd: number | null | undefined) => {
+      if (typeof costUsd !== "number" || !Number.isFinite(costUsd)) return;
+      memberCosts.set(member, costUsd);
+      if (options.maxCostUsd === undefined || sharedAbort.signal.aborted) return;
+      let combined = 0;
+      for (const c of memberCosts.values()) combined += c;
+      if (combined >= options.maxCostUsd) {
+        log(
+          `[party] combined cost limit reached ($${combined.toFixed(2)} >= $${options.maxCostUsd.toFixed(2)}) — stopping all party members`,
+        );
+        sharedAbort.abort("max-cost");
+      }
+    };
 
     // Use allSettled + shared abort on any member failure so every started sibling finishes
     // finalization (MCP close, session flush, ownership release) BEFORE clients are torn down.
     const settled = await Promise.allSettled(
       spawned.map(async (client) => {
+        const memberWatchdogAbort = new AbortController();
+        const abortMemberWatchdog = () => {
+          if (!memberWatchdogAbort.signal.aborted) memberWatchdogAbort.abort(sharedAbort.signal.reason ?? "party-stop");
+        };
+        watchdogAborts.push(memberWatchdogAbort);
+        if (sharedAbort.signal.aborted) abortMemberWatchdog();
+        else sharedAbort.signal.addEventListener("abort", abortMemberWatchdog, { once: true });
+
+        const onWatchdogFailure = (reason: string) => {
+          if (!sharedAbort.signal.aborted) sharedAbort.abort(reason);
+        };
+        const watchdogTask = keepPartyClient(
+          client,
+          contract,
+          partyClientsRoot,
+          options,
+          spawnFn,
+          readinessTimeoutMs,
+          memberWatchdogAbort.signal,
+          log,
+          onWatchdogFailure,
+        ).catch((err) => {
+          if (memberWatchdogAbort.signal.aborted) return;
+          log(
+            `[party] client watchdog error for ${client.spec.character} (${client.spec.member}): ` +
+              `${err instanceof Error ? err.message : String(err)} — stopping party`,
+          );
+          onWatchdogFailure("client-watchdog-error");
+        });
+        watchdogTasks.push(watchdogTask);
+
         try {
-          const promptOverride = buildDeadminesPrompt(client.spec, members);
+          const promptOverride = buildDeadminesPrompt(
+            client.spec,
+            members,
+            options.maxDurationMs ?? evalDef.maxDurationMs,
+          );
           const summary = await runMemberFn({
             home: options.home,
             evalId,
@@ -456,12 +805,18 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             maxDurationMs: options.maxDurationMs,
             idleMs: options.idleMs,
             maxTurns: options.maxTurns,
+            budget: partyBudget,
+            drivers: options.drivers,
             character: client.spec.character,
             promptOverride,
             party: { id: partyId, member: client.spec.member, role: client.spec.role, size: members.length },
             partyEventsFile,
             externalSignal: sharedAbort.signal,
             sharedKilledBosses,
+            autoRecord: recordMemberSet?.has(client.spec.member.toLowerCase()) ? options.autoRecord : undefined,
+            autoRecordHub,
+            autoRecordWatchBossEntries: watchBossEntries,
+            onCostUpdate: (costUsd) => checkCombinedCost(client.spec.member, costUsd),
             onBossKill: ({ entry, name }) => {
               log(`[party] ${client.spec.character} observed boss kill: ${name} (#${entry})`);
               if (entry === evalDef.dungeon!.goalBossEntry && !sharedAbort.signal.aborted) {
@@ -471,10 +826,22 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
             },
             log: (line) => log(`[${client.spec.member}] ${line}`),
           });
+          checkCombinedCost(client.spec.member, summary.run.costUsd);
+          const abortCode = abortCodeFromEndReason(summary.run.endReason);
+          if (!sharedAbort.signal.aborted && !summary.score.passed && abortCode) {
+            log(
+              `[party] ${client.spec.character} (${client.spec.member}) ended early (${summary.run.endReason}) — stopping remaining party members`,
+            );
+            sharedAbort.abort(`member-${abortCode}`);
+          }
           return { client, summary };
         } catch (err) {
           if (!sharedAbort.signal.aborted) sharedAbort.abort("member-failed");
           throw err;
+        } finally {
+          sharedAbort.signal.removeEventListener("abort", abortMemberWatchdog);
+          if (!memberWatchdogAbort.signal.aborted) memberWatchdogAbort.abort("member-finished");
+          await watchdogTask;
         }
       }),
     );
@@ -521,16 +888,16 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     process.off("SIGINT", onSig);
     process.off("SIGTERM", onSig);
     options.signal?.removeEventListener("abort", onExternalAbort);
-    for (const c of spawned) {
-      try {
-        c.proc.kill("SIGTERM");
-      } catch {
-        // Already exited.
-      }
+    for (const ac of watchdogAborts) {
+      if (!ac.signal.aborted) ac.abort("party-cleanup");
     }
-    await Promise.all(
-      spawned.map((c) => Promise.race([c.proc.exited, Bun.sleep(4_000).then(() => c.proc.kill("SIGKILL"))]).catch(() => {})),
-    );
+    await Promise.allSettled(watchdogTasks);
+    await Promise.all(spawned.map((c) => stopClientProc(c.proc)));
+    // Preserve member client*.log files (never bearer tokens) before wiping temporary client dirs.
+    const savedLogs = preservePartyClientLogs(spawned, partyLogsDir, log);
+    if (savedLogs.length > 0) {
+      log(`[party] saved ${savedLogs.length} client log(s) to ${partyLogsDir}`);
+    }
     // Remove per-run bearer tokens & temporary client dirs once clients have exited.
     try {
       rmSync(partyClientsRoot, { recursive: true, force: true });

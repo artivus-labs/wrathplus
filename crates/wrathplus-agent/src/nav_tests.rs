@@ -18,6 +18,7 @@ fn targets_come_from_coordinates_or_a_nearby_guid() {
         }],
         corpse: None,
         cinematic: false,
+        ..Default::default()
     };
     let args = |code: &str| lua.load(code).eval::<MultiValue>().unwrap();
     assert_eq!(

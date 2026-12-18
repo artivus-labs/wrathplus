@@ -23,6 +23,8 @@ pub(super) struct Feet {
     /// Click-to-move never ends by itself: still running wherever the last click left us.
     pub(super) busy: bool,
     pub(super) rooted: bool,
+    pub(super) can_fly: bool,
+    pub(super) flights: Vec<[f32; 3]>,
 }
 
 impl Mover for Feet {
@@ -31,6 +33,9 @@ impl Mover for Feet {
     }
     fn rooted(&self) -> bool {
         self.rooted
+    }
+    fn can_fly(&self) -> bool {
+        self.can_fly
     }
     fn position(&self) -> Vec3 {
         to_bevy(self.at)
@@ -49,6 +54,21 @@ impl Mover for Feet {
     }
     fn halt(&mut self) {
         self.busy = false;
+    }
+    fn fly_to(&mut self, to: Vec3) -> bool {
+        if !self.can_fly {
+            return false;
+        }
+        if self.refuse > 0 {
+            self.refuse -= 1;
+            return false;
+        }
+        let to = to_wow(to);
+        self.flights.push(to);
+        if self.wall != Some(to) {
+            self.at = to;
+        }
+        true
     }
     fn keys(&mut self, chunk: &str) -> bool {
         if self.vm {

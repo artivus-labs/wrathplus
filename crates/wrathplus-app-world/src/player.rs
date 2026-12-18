@@ -227,6 +227,11 @@ impl Plugin for PlayerPlugin {
                 if let Some(mut player) = world.get_resource_mut::<Player>() {
                     *player = Player::default();
                 }
+                if let Some(mut flush) =
+                    world.get_resource_mut::<crate::app_core::player::AreaTriggerHeartbeatFlush>()
+                {
+                    flush.0 = false;
+                }
             });
         net::register(app);
         follow::plugin(app);
@@ -442,5 +447,15 @@ impl AutoMove<'_, '_> {
     /// End the click-to-move walk in flight, as the player's own movement key does.
     pub fn halt(&mut self) {
         self.approach.stop();
+    }
+
+    /// Flight granted (`SMSG_MOVE_SET_CAN_FLY`): flying mounts and Icecrown's Spectral Gryphon.
+    pub fn can_fly(&self) -> bool {
+        self.player.modes.can_fly
+    }
+
+    /// Currently airborne in 3D flight (`MOVEMENTFLAG_FLYING`).
+    pub fn flying(&self) -> bool {
+        self.player.flying
     }
 }

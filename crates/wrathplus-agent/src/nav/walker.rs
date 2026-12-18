@@ -3,7 +3,7 @@
 //! ends (the next leg). A fresh route comes at once from local mmaps, or is asked of the realm
 //! (the walk is `routing` until it lands).
 
-use super::{level, route_in, to_bevy, to_wow, Handles, Mesh, NavLink, Plan, Walk};
+use super::{dist3d, level, route_in, to_bevy, to_wow, Handles, Mesh, NavLink, Plan, Walk};
 use crate::nav::realm::Purpose;
 use crate::world;
 use bevy::prelude::*;
@@ -12,6 +12,12 @@ use wrathplus_app_world::player::AutoMove;
 
 /// How often a stuck walk is routed again from where the player stands before it gives up.
 pub(super) const REPLANS: u8 = 2;
+/// How many obstacle climb-overs a 3D flight tries before giving up.
+const FLY_CLIMB_RETRIES: u8 = 4;
+/// Vertical gain (yards) per obstacle climb-over during a 3D flight.
+const FLY_CLIMB_STEP: f32 = 30.0;
+/// Vertical tolerance (yards) when landing on terrain at the final flight waypoint.
+const FLY_LAND_Z_TOLERANCE: f32 = 4.0;
 /// How close (yards, level) a corner counts as reached: click-to-move stops half a yard short.
 const REACHED: f32 = 2.0;
 /// A leg of a long walk must end at least this far (yards) from where the last one did, or the
@@ -84,8 +90,15 @@ const STALL_YARDS: f32 = 1.5;
 
 /// Whether the walk in flight has stalled at `at`; marks the ground gained so far.
 fn stalled(walk: &mut Walk, at: [f32; 3], now: f64) -> bool {
+    let moved = |from| {
+        if walk.flying {
+            dist3d(from, at)
+        } else {
+            level(from, at)
+        }
+    };
     match walk.gained {
-        Some((from, since)) if level(from, at) < STALL_YARDS => now - since >= STALL_SECS,
+        Some((from, since)) if moved(from) < STALL_YARDS => now - since >= STALL_SECS,
         _ => {
             walk.gained = Some((at, now));
             false
@@ -98,9 +111,11 @@ fn stalled(walk: &mut Walk, at: [f32; 3], now: f64) -> bool {
 pub(crate) trait Mover {
     fn walking(&self) -> bool;
     fn rooted(&self) -> bool;
+    fn can_fly(&self) -> bool;
     fn position(&self) -> Vec3;
     fn walk_to_ground(&mut self, to: Vec3) -> bool;
     fn halt(&mut self);
+    fn fly_to(&mut self, to: Vec3) -> bool;
     /// Run a key verb chunk ([`PUSH`], [`PUSH_END`]); false when there is no VM to run it in.
     fn keys(&mut self, chunk: &str) -> bool;
 }
@@ -117,6 +132,9 @@ impl Mover for Click<'_, '_, '_> {
     fn rooted(&self) -> bool {
         self.auto.rooted()
     }
+    fn can_fly(&self) -> bool {
+        self.auto.can_fly()
+    }
     fn position(&self) -> Vec3 {
         self.auto.position()
     }
@@ -125,6 +143,9 @@ impl Mover for Click<'_, '_, '_> {
     }
     fn halt(&mut self) {
         self.auto.halt();
+    }
+    fn fly_to(&mut self, to: Vec3) -> bool {
+        self.auto.fly_to(to)
     }
     fn keys(&mut self, chunk: &str) -> bool {
         self.script.is_some_and(|s| s.run(chunk).is_ok())
@@ -237,59 +258,101 @@ pub(crate) fn step(nav: &Handles, mover: &mut impl Mover, held: bool) {
     }
     walk.gained = None;
     if let Some(corner) = walk.corner {
-        let short = to_bevy(corner).xz().distance(at.xz());
-        if short > REACHED {
-            if !walk.retried {
-                walk.retried = true;
-                walk.queue.push_front(corner);
-                if mover.keys(PUSH) {
-                    walk.pushing = Some(nav.now() + f64::from(push_secs(short)));
-                    // The second try starts from wherever the push ends.
-                    walk.corner = None;
+        if walk.flying {
+            let here = to_wow(at);
+            let short = to_bevy(corner).distance(at);
+            let landed_at_goal = walk.queue.is_empty()
+                && level(here, corner) <= REACHED
+                && (here[2] - corner[2]).abs() <= FLY_LAND_Z_TOLERANCE;
+            if short > REACHED && !landed_at_goal {
+                if !mover.can_fly() {
+                    end(walk, "failed", "flight grant lost during flight".into());
+                    nav.walk_done("failed");
                     return;
                 }
-            } else if let Some(plan) = (walk.replans < REPLANS)
-                .then_some(walk.goal)
-                .flatten()
-                .and_then(|goal| {
-                    let purpose = Purpose::Walk {
-                        ticket: walk.ticket,
-                    };
-                    let me = me_at(walk, at);
-                    route_round(
-                        &nav.mesh,
-                        &mut walk.bumps,
-                        me,
-                        corner,
-                        goal,
-                        purpose,
-                        nav.now(),
-                    )
-                    .ok()
-                })
-            {
-                // As a player clicks again after bumping a doorframe: a fresh route from here.
-                walk.replans += 1;
-                take(walk, plan);
-                return;
-            } else {
+                if walk.replans < FLY_CLIMB_RETRIES {
+                    walk.replans += 1;
+                    let climb_z = here[2].max(corner[2]) + FLY_CLIMB_STEP;
+                    if walk.queue.is_empty() {
+                        walk.queue.push_front(corner);
+                        walk.queue.push_front([corner[0], corner[1], climb_z]);
+                    } else {
+                        walk.queue.push_front([corner[0], corner[1], climb_z]);
+                    }
+                    walk.queue.push_front([here[0], here[1], climb_z]);
+                    walk.corner = None;
+                    walk.retried = false;
+                    return;
+                }
                 let note = format!(
-                    "click-to-move stopped {short:.0} yd short of the corner at ({:.0}, {:.0}, {:.0}), twice, after {} fresh routes",
+                    "flight stopped {short:.0} yd short of ({:.0}, {:.0}, {:.0}) after {} climbs",
                     corner[0], corner[1], corner[2], walk.replans
                 );
                 end(walk, "stuck", note);
                 nav.walk_done("stuck");
                 return;
             }
-        } else {
             walk.retried = false;
+        } else {
+            let short = to_bevy(corner).xz().distance(at.xz());
+            if short > REACHED {
+                if !walk.retried {
+                    walk.retried = true;
+                    walk.queue.push_front(corner);
+                    if mover.keys(PUSH) {
+                        walk.pushing = Some(nav.now() + f64::from(push_secs(short)));
+                        // The second try starts from wherever the push ends.
+                        walk.corner = None;
+                        return;
+                    }
+                } else if let Some(plan) = (walk.replans < REPLANS)
+                    .then_some(walk.goal)
+                    .flatten()
+                    .and_then(|goal| {
+                        let purpose = Purpose::Walk {
+                            ticket: walk.ticket,
+                        };
+                        let me = me_at(walk, at);
+                        route_round(
+                            &nav.mesh,
+                            &mut walk.bumps,
+                            me,
+                            corner,
+                            goal,
+                            purpose,
+                            nav.now(),
+                        )
+                        .ok()
+                    })
+                {
+                    // As a player clicks again after bumping a doorframe: a fresh route from here.
+                    walk.replans += 1;
+                    take(walk, plan);
+                    return;
+                } else {
+                    let note = format!(
+                        "click-to-move stopped {short:.0} yd short of the corner at ({:.0}, {:.0}, {:.0}), twice, after {} fresh routes",
+                        corner[0], corner[1], corner[2], walk.replans
+                    );
+                    end(walk, "stuck", note);
+                    nav.walk_done("stuck");
+                    return;
+                }
+            } else {
+                walk.retried = false;
+            }
         }
     }
     let before = walk.corner;
     walk.corner = walk.queue.front().copied();
     match walk.queue.pop_front() {
         Some(point) => {
-            if mover.walk_to_ground(to_bevy(point)) {
+            let started = if walk.flying {
+                mover.fly_to(to_bevy(point))
+            } else {
+                mover.walk_to_ground(to_bevy(point))
+            };
+            if started {
                 walk.settle = 0;
             } else if walk.settle > 0 {
                 // Not taken yet: the same step again next frame.
@@ -297,7 +360,11 @@ pub(crate) fn step(nav: &Handles, mover: &mut impl Mover, held: bool) {
                 walk.queue.push_front(point);
                 walk.corner = before;
             } else {
-                let note = "click-to-move refused the walk (dead, controlled, or autoInteract off)";
+                let note = if walk.flying {
+                    "3D flight refused (dead, controlled, autoInteract off, or flight grant lost)"
+                } else {
+                    "click-to-move refused the walk (dead, controlled, or autoInteract off)"
+                };
                 end(walk, "failed", note.into());
                 nav.walk_done("failed");
             }

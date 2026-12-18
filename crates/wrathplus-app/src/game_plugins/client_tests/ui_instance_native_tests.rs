@@ -42,3 +42,45 @@ fn the_native_packets_reach_the_one_consumer() {
         }
     ));
 }
+
+#[test]
+fn instance_difficulty_reaches_lua_feeds_before_player_difficulty_changed() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut app = crate::game_plugins::schedule_tests::headless_client();
+    app.insert_non_send_resource(wrathplus_ui::script::UiScript::new().unwrap());
+    app.world_mut()
+        .non_send_resource_mut::<wrathplus_ui::script::UiScript>()
+        .run(
+            r#"DIFF_EVENTS = 0
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("PLAYER_DIFFICULTY_CHANGED")
+            f:SetScript("OnEvent", function()
+                DIFF_EVENTS = DIFF_EVENTS + 1
+            end)"#,
+        )
+        .unwrap();
+
+    let events = vec![wrathplus_protocol::SessionEvent::WrathInstanceControl {
+        packet: Packet::InstanceDifficulty {
+            difficulty: 1,
+            dynamic_heroic: 0,
+        },
+    }];
+    crate::net::handlers::dispatch(app.world_mut(), events);
+    app.world_mut()
+        .run_system_once(crate::ui_instance::net::take_native)
+        .unwrap();
+    app.world_mut()
+        .run_system_once(crate::ui_instance::fire_difficulty_changed)
+        .unwrap();
+
+    let count: i64 = app
+        .world_mut()
+        .non_send_resource_mut::<wrathplus_ui::script::UiScript>()
+        .eval("return DIFF_EVENTS")
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "SMSG_INSTANCE_DIFFICULTY fires PLAYER_DIFFICULTY_CHANGED"
+    );
+}
