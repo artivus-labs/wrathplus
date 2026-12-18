@@ -1,4 +1,5 @@
 export * from "./types.ts";
+export * from "./auto-record.ts";
 export * from "./runner.ts";
 export * from "./party.ts";
 export { stubDriver } from "./drivers/stub.ts";
