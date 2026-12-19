@@ -32,7 +32,7 @@ const EVAL_USAGE = `Usage:
                          [--allow-autoplay] [--allow-existing] [--no-contract] [--effort low|medium|high|max]
   bun run agent eval party [--eval ${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                            [--server 127.0.0.1:3724] [--realm WrathBench] [--binary <path>] [--data <path>] [--mmaps <path>]
-                           [--headed tank,healer] [--plus] [--members tank,healer,...] [--base-port 17991]
+                           [--headed tank,healer] [--plus] [--members tank,healer,...] [--hybrid] [--light-module-url <url>] [--light-model <id>] [--base-port 17991]
                            [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
                            [--record-on-boss <entry|name|any,...>] [--record-on-boss-kill <entry|name|any,...>]
                            [--record-members tank,healer|all] [--record-seconds <n>] [--record-scale <0.1..1>]
@@ -107,6 +107,9 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
         headed: { type: "string" },
         plus: { type: "boolean" },
         members: { type: "string" },
+        hybrid: { type: "boolean" },
+        "light-module-url": { type: "string" },
+        "light-model": { type: "string" },
         "base-port": { type: "string" },
         stage: { type: "boolean" },
         "wrathbench-dir": { type: "string" },
@@ -182,6 +185,9 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       headedMembers,
       plus: Boolean(values.plus),
       memberFilter,
+      hybrid: Boolean(values.hybrid),
+      ...(values["light-module-url"] ? { lightModuleUrl: values["light-module-url"] } : {}),
+      ...(values["light-model"] ? { lightModel: values["light-model"] } : {}),
       stage: Boolean(values.stage),
       wrathbenchDir: resolve(wbDirRaw),
       wrathbenchNetwork: values["wrathbench-network"],

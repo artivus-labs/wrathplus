@@ -40,6 +40,13 @@ import {
   type AutoRecordConfig,
 } from "./auto-record.ts";
 import { abortableSleep, abortCodeFromEndReason, createBudgetAllocator } from "./drivers/shared.ts";
+import {
+  isSupportedHybridDriver,
+  runLightSquad,
+  SUPPORTED_HYBRID_DRIVERS,
+  type LightSquadResult,
+  type RunLightSquadOptions,
+} from "./light-squad-runner.ts";
 import { EVAL_DRIVERS, runEval, type RunEvalOptions } from "./runner.ts";
 import type { EvalDriver, EvalRunnerSummary } from "./types.ts";
 
@@ -65,9 +72,15 @@ export interface RunPartyEvalOptions {
   plus?: boolean;
   /** Optional subset of members to launch (defaults to all 5 Deadmines members). */
   memberFilter?: readonly string[];
+  /** Run unselected roster members as WrathBench light clients alongside WrathPlus 3D clients. */
+  hybrid?: boolean;
+  /** Override WrathBench mod-agent URL for `--hybrid` (default `http://127.0.0.1:8086`). */
+  lightModuleUrl?: string;
+  /** Override model for the `--hybrid` light-client squad coordinator (defaults to `model`). */
+  lightModel?: string;
   /** Run WrathBench's `infra/fixtures/stage-party.ts` via Docker before launching clients. */
   stage?: boolean;
-  /** Path to the WrathBench repository checkout (for `--stage`). */
+  /** Path to the WrathBench repository checkout (for `--stage` and `--hybrid`). */
   wrathbenchDir?: string;
   /** Docker network for WrathBench's stack when staging (default `wrathbench_wrathbench`). */
   wrathbenchNetwork?: string;
@@ -107,6 +120,8 @@ export interface RunPartyEvalOptions {
   drivers?: Readonly<Record<string, EvalDriver>>;
   /** Optional member eval runner override (testing). */
   runMemberEval?: (opts: RunEvalOptions) => Promise<EvalRunnerSummary>;
+  /** Optional hybrid light-squad runner override (testing). */
+  runLightSquad?: (opts: RunLightSquadOptions) => Promise<LightSquadResult>;
   log?: (line: string) => void;
 }
 
@@ -120,6 +135,16 @@ export interface PartyEvalSummary {
   passed: boolean;
   killedBossEntries: number[];
   totalCostUsd: number;
+  /** True when at least one paid participant ended without reporting final spend (e.g. mid-query abort). */
+  costIncomplete?: boolean;
+  lightSquad?: {
+    seats: number;
+    status: LightSquadResult["status"];
+    endReason?: LightSquadResult["endReason"];
+    turns: number;
+    costUsd: number | null;
+    error?: string;
+  };
   members: Array<{
     member: string;
     role: string;
@@ -181,6 +206,15 @@ export function selectPartyMembers(
     throw new Error(`no party members matched --members=${filter.join(",")} (available: ${all.map((m) => m.member).join(", ")})`);
   }
   return selected;
+}
+
+/** Return the roster seats not selected for WrathPlus 3D clients (used by `--hybrid`). */
+export function selectHybridLightMembers(
+  all: readonly PartyMemberSpec[],
+  selected: readonly PartyMemberSpec[],
+): PartyMemberSpec[] {
+  const chosen = new Set(selected.map((m) => m.character.toLowerCase()));
+  return all.filter((m) => !chosen.has(m.character.toLowerCase()));
 }
 
 function partySpecForEval(evalId: string): {
@@ -682,8 +716,24 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
   const contract = options.contract === undefined ? "wrathbench" : options.contract;
   const spec = partySpecForEval(evalId);
   const members = selectPartyMembers(spec.members, options.memberFilter);
+  const lightMembers = options.hybrid ? selectHybridLightMembers(spec.members, members) : [];
+  if (options.hybrid) {
+    if (!isSupportedHybridDriver(options.driver)) {
+      throw new Error(
+        `--hybrid does not support --driver "${options.driver}" (supported hybrid drivers: ${SUPPORTED_HYBRID_DRIVERS.join(", ")})`,
+      );
+    }
+    if (lightMembers.length === 0) {
+      throw new Error(
+        `--hybrid requires --members <subset> so remaining roster seats run as WrathBench light clients (all ${spec.members.length} seats are currently on WrathPlus)`,
+      );
+    }
+    if (!options.wrathbenchDir) {
+      throw new Error("pass --wrathbench-dir <path> (or set WRATHBENCH_DIR) when using --hybrid");
+    }
+  }
   const promptRoster =
-    evalId === ICECROWN_CITADEL_EVAL_ID || evalId === ICECROWN_CITADEL_25_EVAL_ID ? spec.members : members;
+    options.hybrid || evalId === ICECROWN_CITADEL_EVAL_ID || evalId === ICECROWN_CITADEL_25_EVAL_ID ? spec.members : members;
   const recordMemberSet = hasAutoRecordTriggers(options.autoRecord)
     ? selectAutoRecordMembers(members, options.recordMembers)
     : null;
@@ -700,7 +750,8 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     if (!options.wrathbenchDir) {
       throw new Error("pass --wrathbench-dir <path> (or set WRATHBENCH_DIR) when using --stage");
     }
-    await stageDeadminesParty(options.wrathbenchDir, options.wrathbenchNetwork ?? "wrathbench_wrathbench", members, partyId, log, {
+    const stageRoster = options.hybrid ? spec.members : members;
+    await stageDeadminesParty(options.wrathbenchDir, options.wrathbenchNetwork ?? "wrathbench_wrathbench", stageRoster, partyId, log, {
       scenario: spec.scenario,
       level: spec.level,
       label: evalDef.title,
@@ -714,6 +765,9 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
   const spawned: SpawnedClient[] = [];
   const watchdogAborts: AbortController[] = [];
   const watchdogTasks: Promise<void>[] = [];
+  const lightSquadAbort = new AbortController();
+  let lightSquadPromise: Promise<LightSquadResult> | null = null;
+  let partyFinishing = false;
 
   // Install cancellation BEFORE spawning any client so SIGINT/SIGTERM during readiness always cleans up.
   const sharedAbort = new AbortController();
@@ -770,9 +824,11 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
 
     const sharedKilledBosses = new Set<number>();
     const memberCosts = new Map<string, number>();
+    const hasPaidLightSquad = Boolean(options.hybrid && lightMembers.length > 0 && options.driver !== "stub");
+    const budgetSlots = hasPaidLightSquad ? members.length + 1 : members.length;
     const partyBudget =
       options.maxCostUsd !== undefined
-        ? createBudgetAllocator(options.maxCostUsd, members.length, (spent) => {
+        ? createBudgetAllocator(options.maxCostUsd, budgetSlots, (spent) => {
             if (!sharedAbort.signal.aborted) {
               log(
                 `[party] combined cost limit reached ($${spent.toFixed(2)} >= $${options.maxCostUsd!.toFixed(2)}) — stopping all party members`,
@@ -794,6 +850,61 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
         sharedAbort.abort("max-cost");
       }
     };
+
+    const abortLightSquad = () => {
+      if (!lightSquadAbort.signal.aborted) lightSquadAbort.abort(sharedAbort.signal.reason ?? "party-stop");
+    };
+    if (sharedAbort.signal.aborted) abortLightSquad();
+    else sharedAbort.signal.addEventListener("abort", abortLightSquad, { once: true });
+
+    const runLightSquadFn = options.runLightSquad ?? runLightSquad;
+    if (options.hybrid && lightMembers.length > 0) {
+      const rawLightPromise = runLightSquadFn({
+        driver: options.driver,
+        evalId,
+        evalName: evalDef.title,
+        lightMembers,
+        wrathplusMembers: members,
+        wrathbenchDir: options.wrathbenchDir!,
+        moduleUrl: options.lightModuleUrl,
+        model: options.lightModel ?? options.model,
+        maxDurationMs: options.maxDurationMs ?? evalDef.maxDurationMs,
+        signal: lightSquadAbort.signal,
+        ...(hasPaidLightSquad && partyBudget ? { budget: partyBudget } : {}),
+        onCost: (usd) => checkCombinedCost("light-squad", usd),
+        log,
+      });
+
+      // Observe the light-squad promise immediately at launch: any error, rejection, budget
+      // exhaustion, or premature loss of the required squad aborts the active 3D party so paid
+      // members finalize cleanly instead of continuing without their raid.
+      lightSquadPromise = rawLightPromise.then(
+        (res): LightSquadResult => {
+          if (res.costUsd !== null) checkCombinedCost("light-squad", res.costUsd);
+          if (!partyFinishing && !sharedAbort.signal.aborted) {
+            if (res.endReason === "max-cost") {
+              log("[party] hybrid light-squad hit cost limit — stopping all party members");
+              sharedAbort.abort("max-cost");
+            } else if (res.status === "error") {
+              log(`[party] hybrid light-squad failed (${res.error ?? "error"}) — stopping all party members`);
+              sharedAbort.abort("light-squad-error");
+            } else {
+              log(`[party] hybrid light-squad ended early (${res.status}) — stopping remaining party members`);
+              sharedAbort.abort("light-squad-ended");
+            }
+          }
+          return res;
+        },
+        (err): LightSquadResult => {
+          const detail = err instanceof Error ? err.message : String(err);
+          if (!partyFinishing && !sharedAbort.signal.aborted) {
+            log(`[party] hybrid light-squad rejected (${detail}) — stopping all party members`);
+            sharedAbort.abort("light-squad-error");
+          }
+          return { status: "error", endReason: "error", turns: 0, costUsd: null, error: detail };
+        },
+      );
+    }
 
     // Use allSettled + shared abort on any member failure so every started sibling finishes
     // finalization (MCP close, session flush, ownership release) BEFORE clients are torn down.
@@ -897,9 +1008,23 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     if (firstMemberError) throw firstMemberError.reason;
     const results = settled.map((r) => (r as PromiseFulfilledResult<{ client: SpawnedClient; summary: EvalRunnerSummary }>).value);
 
+    // Stop the hybrid light-client squad cleanly once all WrathPlus members finish.
+    partyFinishing = true;
+    let lightSquadResult: LightSquadResult | null = null;
+    if (lightSquadPromise) {
+      if (!lightSquadAbort.signal.aborted) lightSquadAbort.abort("party-finished");
+      const pending = lightSquadPromise;
+      lightSquadPromise = null;
+      lightSquadResult = await pending;
+    }
+
     const endedAt = new Date().toISOString();
     const passed = results.some((r) => r.summary.score.passed) || sharedKilledBosses.has(evalDef.dungeon.goalBossEntry);
-    const totalCostUsd = results.reduce((acc, r) => acc + (r.summary.run.costUsd ?? 0), 0);
+    const totalCostUsd =
+      results.reduce((acc, r) => acc + (r.summary.run.costUsd ?? 0), 0) + (lightSquadResult?.costUsd ?? 0);
+    const costIncomplete =
+      results.some((r) => r.summary.run.costUsd === null) ||
+      (lightSquadResult !== null && lightSquadResult.costUsd === null);
 
     const summary: PartyEvalSummary = {
       partyId,
@@ -911,6 +1036,19 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
       passed,
       killedBossEntries: [...sharedKilledBosses].sort((a, b) => a - b),
       totalCostUsd: Math.round(totalCostUsd * 10_000) / 10_000,
+      ...(costIncomplete ? { costIncomplete: true } : {}),
+      ...(lightSquadResult
+        ? {
+            lightSquad: {
+              seats: lightMembers.length,
+              status: lightSquadResult.status,
+              ...(lightSquadResult.endReason ? { endReason: lightSquadResult.endReason } : {}),
+              turns: lightSquadResult.turns,
+              costUsd: lightSquadResult.costUsd,
+              ...(lightSquadResult.error ? { error: lightSquadResult.error } : {}),
+            },
+          }
+        : {}),
       members: results.map(({ client, summary: s }) => ({
         member: client.spec.member,
         role: client.spec.role,
@@ -932,9 +1070,14 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
     });
     return summary;
   } finally {
+    partyFinishing = true;
     process.off("SIGINT", onSig);
     process.off("SIGTERM", onSig);
     options.signal?.removeEventListener("abort", onExternalAbort);
+    if (!lightSquadAbort.signal.aborted) lightSquadAbort.abort("party-cleanup");
+    if (lightSquadPromise) {
+      await lightSquadPromise.catch(() => undefined);
+    }
     for (const ac of watchdogAborts) {
       if (!ac.signal.aborted) ac.abort("party-cleanup");
     }
@@ -955,13 +1098,21 @@ export async function runPartyEval(options: RunPartyEvalOptions): Promise<PartyE
 }
 
 export function formatPartySummary(summary: PartyEvalSummary, scores?: Map<string, EvalScore>): string {
+  const costSuffix = summary.costIncomplete ? " (partial)" : "";
   const lines = [
-    `Party: ${summary.partyId}  |  Eval: ${summary.evalId}  |  ${summary.passed ? "PASSED" : "INCOMPLETE"}  |  Bosses: ${summary.killedBossEntries.length}  |  Total cost: $${summary.totalCostUsd.toFixed(2)}`,
+    `Party: ${summary.partyId}  |  Eval: ${summary.evalId}  |  ${summary.passed ? "PASSED" : "INCOMPLETE"}  |  Bosses: ${summary.killedBossEntries.length}  |  Total cost: $${summary.totalCostUsd.toFixed(2)}${costSuffix}`,
   ];
   for (const m of summary.members) {
     const extra = scores?.get(m.runId)?.rubric.goal.detail;
     lines.push(
       `  ${m.member.padEnd(8)} (${m.character.padEnd(11)})  ${m.status.padEnd(8)} ${m.score.toFixed(1).padStart(5)}/100  deaths=${m.deaths}  turns=${m.turns}  calls=${m.toolCalls}  run=${m.runId}${extra ? `  [${extra}]` : ""}`,
+    );
+  }
+  if (summary.lightSquad) {
+    const ls = summary.lightSquad;
+    const lsCost = ls.costUsd !== null ? `cost=$${ls.costUsd.toFixed(2)}` : "cost=unknown";
+    lines.push(
+      `  light-squad (${ls.seats} seats)  ${ls.status.padEnd(8)} turns=${ls.turns}  ${lsCost}${ls.error ? `  [${ls.error}]` : ""}`,
     );
   }
   return lines.join("\n");
