@@ -67,6 +67,20 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
       `Continue working toward defeating ${goalBoss}. ${actionRule}`,
     ].join("\n");
   }
+  if (ctx.evalDef.profession) {
+    const owned = new Set(s.metrics.ownedTargetItemIds ?? []);
+    const missing = ctx.evalDef.profession.targetItems.filter((it) => !owned.has(it.id)).map((it) => it.name);
+    const skillText = ctx.evalDef.profession.requiredSkills
+      .map((req) => `${req.name} ${s.metrics.professions?.[req.name]?.rank ?? 0}/${req.targetRank}`)
+      .join(", ");
+    return [
+      `Status check (${remMin.toFixed(1)} min remaining) — ${ctx.evalDef.title}:`,
+      `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
+      `- Professions: ${skillText}`,
+      `- Armor set crafted: ${s.coreQuestsDone}/${s.coreQuestsTotal}${missing.length ? ` (missing: ${missing.join(", ")})` : ""}`,
+      `Continue gathering ore/stone, leveling skills, and crafting the remaining armor pieces. ${actionRule}`,
+    ].join("\n");
+  }
   const doneTitles = s.quests.filter((q) => q.done).map((q) => q.title);
   return [
     `Status check (${remMin.toFixed(1)} min remaining):`,
@@ -101,6 +115,9 @@ export function asNumber(v: unknown): number {
 export function scoreProgressFingerprint(score: EvalScore | null): string {
   if (!score) return "none";
   const m = score.metrics;
+  const profSum = m.professions
+    ? Object.values(m.professions).reduce((acc, p) => acc + (p?.rank ?? 0), 0)
+    : 0;
   return [
     score.total,
     m.level,
@@ -109,6 +126,8 @@ export function scoreProgressFingerprint(score: EvalScore | null): string {
     m.completedQuestIds.length,
     m.enteredInstance ? 1 : 0,
     m.killedBossEntries?.length ?? 0,
+    m.ownedTargetItemIds?.length ?? 0,
+    profSum,
   ].join("|");
 }
 
