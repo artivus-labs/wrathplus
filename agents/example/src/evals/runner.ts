@@ -7,6 +7,8 @@ import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   ARENA_PVP_LOADOUTS,
+  ARENA_TEAM_ALPHA,
+  ARENA_TEAM_BETA,
   arenaMemberByCharacter,
   creatureEntryFromGuid,
   cumulativeXp,
@@ -47,6 +49,60 @@ export const EVAL_DRIVERS: Readonly<Record<string, EvalDriver>> = {
   claude: claudeDriver,
   codex: codexDriver,
 };
+
+export type ArenaRosterStatus = "none" | "missing-rows" | "foreign-player" | "faction-mismatch" | "verified";
+
+/** Transient, privacy-safe verification summary of an official 3v3 Arena scoreboard (zero raw player names). */
+export interface ArenaRosterVerification {
+  status: ArenaRosterStatus;
+  alphaFaction: number | null;
+  betaFaction: number | null;
+}
+
+const EXPECTED_ALPHA_NAMES = new Set(ARENA_TEAM_ALPHA.map((m) => m.character.toLowerCase()));
+const EXPECTED_BETA_NAMES = new Set(ARENA_TEAM_BETA.map((m) => m.character.toLowerCase()));
+const EXPECTED_ARENA_NAMES = new Set([...EXPECTED_ALPHA_NAMES, ...EXPECTED_BETA_NAMES]);
+
+/** Verify transient in-memory scoreboard rows against the expected 6 combatants and opposing faction partition. */
+export function verifyArenaBoardRoster(
+  rows: readonly { name?: string; faction?: number }[] | null | undefined,
+): ArenaRosterVerification {
+  if (!rows || rows.length === 0) {
+    return { status: "none", alphaFaction: null, betaFaction: null };
+  }
+  const seenExpected = new Set<string>();
+  const alphaFactions = new Set<number>();
+  const betaFactions = new Set<number>();
+
+  for (const row of rows) {
+    const rawName = typeof row?.name === "string" ? row.name.trim() : "";
+    const faction = row?.faction;
+    if (!rawName || (faction !== 0 && faction !== 1)) continue;
+    const lower = rawName.toLowerCase();
+    if (!EXPECTED_ARENA_NAMES.has(lower)) {
+      return { status: "foreign-player", alphaFaction: null, betaFaction: null };
+    }
+    seenExpected.add(lower);
+    if (EXPECTED_ALPHA_NAMES.has(lower)) alphaFactions.add(faction);
+    else betaFactions.add(faction);
+  }
+
+  if (seenExpected.size === 0) {
+    return { status: "none", alphaFaction: null, betaFaction: null };
+  }
+  if (alphaFactions.size > 1 || betaFactions.size > 1) {
+    return { status: "faction-mismatch", alphaFaction: null, betaFaction: null };
+  }
+  const alphaFaction = alphaFactions.size === 1 ? [...alphaFactions][0]! : null;
+  const betaFaction = betaFactions.size === 1 ? [...betaFactions][0]! : null;
+  if (alphaFaction !== null && betaFaction !== null && alphaFaction === betaFaction) {
+    return { status: "faction-mismatch", alphaFaction: null, betaFaction: null };
+  }
+  if (seenExpected.size < EXPECTED_ARENA_NAMES.size || alphaFaction === null || betaFaction === null) {
+    return { status: "missing-rows", alphaFaction, betaFaction };
+  }
+  return { status: "verified", alphaFaction, betaFaction };
+}
 
 export interface RunEvalOptions {
   /** State home where `<home>/evals/<run-id>/` is written. */
@@ -110,6 +166,15 @@ export interface RunEvalOptions {
     won: boolean;
     map: number | null;
     elapsedMs: number;
+    roster: ArenaRosterVerification;
+  }) => void;
+  /** Optional callback fired once right before `runEval` finishes, delivering final transient Arena scoreboard verification status. */
+  onArenaFinalSnapshot?: (info: {
+    map: number | null;
+    teamFaction: number | null;
+    winnerFaction: number | null;
+    won: boolean;
+    roster: ArenaRosterVerification;
   }) => void;
   /** Optional event-triggered automatic MP4 recording config. */
   autoRecord?: AutoRecordConfig;
@@ -320,11 +385,13 @@ if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
     local selfName = UnitName("player")
     local myFaction = nil
     local rows = {}
+    local roster = {}
     for i = 1, nscores do
       local pname, kb, _, _, _, faction, _, _, _, _, dmg, heal = GetBattlefieldScore(i)
       if pname and type(faction) == "number" then
         if pname == selfName then myFaction = faction end
         rows[#rows + 1] = { faction = faction, dmg = dmg or 0, heal = heal or 0, kb = kb or 0 }
+        roster[#roster + 1] = { name = pname, faction = faction }
       end
     end
     if myFaction ~= nil or winner ~= nil then
@@ -345,6 +412,7 @@ if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
         opposingKillingBlows = oppKB,
         damageDone = dmgSum,
         healingDone = healSum,
+        roster = roster,
       }
     end
   end
@@ -426,6 +494,7 @@ interface PollSnapshot {
     teamDeaths?: number;
     damageDone?: number;
     healingDone?: number;
+    roster?: Array<{ name?: string; faction?: number }> | Record<string, never> | null;
   } | null;
   had_goals?: boolean;
 }
@@ -1185,6 +1254,28 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let arenaDamageDone = 0;
     let arenaHealingDone = 0;
     let arenaEndNotified = false;
+    let arenaRosterVerification: ArenaRosterVerification = verifyArenaBoardRoster(
+      luaArray<{ name?: string; faction?: number }>(initialSnap.arenaBoard?.roster),
+    );
+    const updateArenaRoster = (rosterVal: unknown) => {
+      const next = verifyArenaBoardRoster(luaArray<{ name?: string; faction?: number }>(rosterVal));
+      if (next.status === "none") return;
+      // Preserve hard integrity violations (foreign player / faction mismatch) once observed.
+      if (
+        arenaRosterVerification.status === "foreign-player" ||
+        arenaRosterVerification.status === "faction-mismatch"
+      ) {
+        return;
+      }
+      if (
+        next.status === "foreign-player" ||
+        next.status === "faction-mismatch" ||
+        next.status === "verified" ||
+        arenaRosterVerification.status === "none"
+      ) {
+        arenaRosterVerification = next;
+      }
+    };
     let professions: Record<string, { rank: number; max: number }> =
       initialSnap.professions && typeof initialSnap.professions === "object" ? { ...initialSnap.professions } : {};
     const initialOwned = luaArray<number>(initialSnap.ownedTargets);
@@ -1406,6 +1497,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             recordArenaDeadGuids(snap);
             if (snap.arenaBoard && typeof snap.arenaBoard === "object") {
               const ab = snap.arenaBoard;
+              updateArenaRoster(ab.roster);
               if (ab.teamFaction === 0 || ab.teamFaction === 1) {
                 arenaTeamFaction = ab.teamFaction;
               }
@@ -1460,6 +1552,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
                     won: arenaWon,
                     map: arenaMap,
                     elapsedMs: arenaEndedAtMs ?? Math.max(0, observedMs - startedMs),
+                    roster: arenaRosterVerification,
                   });
                 }
                 triggerStop("goal-complete");
@@ -1835,10 +1928,17 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     // Bounded finalization: keep deadline/signal cancellation active while settling any in-flight
     // poll or taking one bounded final snapshot on natural completion, then abort and fully settle
     // ALL control-port work BEFORE releasing client ownership.
-    // For Arena runs stopped via sibling `arena-match-end` before this seat polled the final scoreboard,
-    // allow ONE bounded final poll (`<= 2.5s`) to read `GetBattlefieldWinner()` and final stats.
+    // For Arena runs stopped via `arena-match-end` or `goal-complete` before this seat captured both
+    // `GetBattlefieldWinner()` and a verified 6-player final scoreboard, allow ONE bounded final poll (`<= 2.5s`).
     try {
-      if (evalDef.arena && arenaWinnerFaction === null && abortReason === "arena-match-end" && Date.now() < deadlineAtMs) {
+      const needsArenaFinalPoll =
+        Boolean(evalDef.arena) &&
+        (abortReason === "arena-match-end" || abortReason === "goal-complete") &&
+        (arenaWinnerFaction === null ||
+          arenaRosterVerification.status === "none" ||
+          arenaRosterVerification.status === "missing-rows") &&
+        Date.now() < deadlineAtMs;
+      if (needsArenaFinalPoll) {
         const remainingMs = Math.max(1, Math.min(2_500, deadlineAtMs - Date.now()));
         const finalCtrl = new AbortController();
         const finalTimer = setTimeout(() => finalCtrl.abort(), remainingMs);
@@ -1849,7 +1949,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
               new Promise<void>((r) => finalCtrl.signal.addEventListener("abort", () => r(), { once: true })),
             ]);
           }
-          if (!finalCtrl.signal.aborted && arenaWinnerFaction === null && Date.now() < deadlineAtMs) {
+          if (!finalCtrl.signal.aborted && Date.now() < deadlineAtMs) {
             await pollOnce(finalCtrl.signal, true);
           }
         } finally {
@@ -1881,6 +1981,16 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       options.externalSignal?.removeEventListener("abort", onExternalAbort);
       unsubAutoRecordHub?.();
       if (autoRecorder) await autoRecorder.stop();
+    }
+
+    if (evalDef.arena) {
+      options.onArenaFinalSnapshot?.({
+        map: arenaMap,
+        teamFaction: arenaTeamFaction,
+        winnerFaction: arenaWinnerFaction,
+        won: arenaWon,
+        roster: arenaRosterVerification,
+      });
     }
 
     const effectiveEndMs = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : Math.min(Date.now(), deadlineAtMs);

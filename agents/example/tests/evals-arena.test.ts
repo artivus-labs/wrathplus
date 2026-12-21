@@ -32,7 +32,7 @@ import {
   type ArenaSpawnedClient,
 } from "../src/evals/arena.ts";
 import { formatNudge, scoreProgressFingerprint } from "../src/evals/drivers/shared.ts";
-import { buildPollLua, runEval } from "../src/evals/runner.ts";
+import { buildPollLua, runEval, verifyArenaBoardRoster, type ArenaRosterVerification } from "../src/evals/runner.ts";
 import {
   buildArenaEquipBagsSql,
   buildArenaEquipGearSql,
@@ -377,6 +377,7 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
     let mockWinner: number | null = null;
     let mockElims = 0;
     let mockOppKB = 0;
+    let mockRoster: Array<{ name: string; faction: number }> = [];
 
     expect(buildPollLua(false, true, [], false, true)).toContain("GetBattlefieldWinner");
     expect(buildPollLua(false, true, [], false, true)).toContain("GetTalentTabInfo");
@@ -430,6 +431,7 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
                   opposingKillingBlows: mockOppKB,
                   damageDone: mockElims * 20_000,
                   healingDone: mockElims * 5_000,
+                  roster: mockRoster,
                 },
                 had_goals: false,
               },
@@ -493,10 +495,12 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       expect(missingSelf.score.metrics.arenaWinnerFaction).toBe(1);
       expect(missingSelf.score.metrics.arenaTeamFaction).toBeNull();
 
-      // 3) Late final poll on sibling `arena-match-end` abort captures final winner even when pollMs is huge (10s).
+      // 3) Late final poll on sibling `arena-match-end` abort captures final winner AND late 6-row roster via onArenaFinalSnapshot.
       mockTeamFaction = 1;
       mockWinner = null;
       mockElims = 0;
+      mockRoster = [];
+      let observedFinalRoster: ArenaRosterVerification | null = null;
       const extAbort = new AbortController();
       const lateFinal = await runEval({
         home: tmpHome,
@@ -509,6 +513,9 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
         pollMs: 60_000, // Regular interval will NEVER fire during this test.
         maxDurationMs: 10_000,
         externalSignal: extAbort.signal,
+        onArenaFinalSnapshot: (snap) => {
+          observedFinalRoster = snap.roster;
+        },
         drivers: {
           stub: {
             id: "stub",
@@ -521,6 +528,10 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
               mockElims = 3;
               mockOppKB = 1;
               mockWinner = 1;
+              mockRoster = [
+                ...ARENA_TEAM_ALPHA.map((m) => ({ name: m.character, faction: 1 })),
+                ...ARENA_TEAM_BETA.map((m) => ({ name: m.character, faction: 0 })),
+              ];
               extAbort.abort("arena-match-end");
               await new Promise<void>((r) => {
                 if (ctx.signal.aborted) return r();
@@ -537,6 +548,11 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       expect(lateFinal.score.metrics.arenaWinnerFaction).toBe(1);
       expect(lateFinal.score.metrics.arenaTeamDeaths).toBe(1);
       expect(lateFinal.score.rubric.survival.score).toBe(6.7);
+      expect(observedFinalRoster as ArenaRosterVerification | null).toEqual({
+        status: "verified",
+        alphaFaction: 1,
+        betaFaction: 0,
+      });
     } finally {
       server.stop(true);
       rmSync(tmpHome, { recursive: true, force: true });
@@ -651,16 +667,16 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       const droppedRes = await verifyAllInSameArenaInstance(clients, "wrathbench");
       expect(droppedRes.status).toBe("waiting");
 
-      // 5) Clean shared instanceId > 0 + exact parties -> verified!
+      // 5) Clean shared instanceId > 0 + exact parties -> non-provisional verified!
       resetClean(559, 42, false);
       const okInst = await verifyAllInSameArenaInstance(clients, "wrathbench");
-      expect(okInst).toEqual({ status: "verified", map: 559, instanceId: 42 });
+      expect(okInst).toEqual({ status: "verified", map: 559, instanceId: 42, provisional: false });
 
       // 6) Server with instanceId=0 and empty prep-room board:
       //    - same arenaFaction on both teams -> mismatch
       //    - unsynchronized runTimeMs (different instance start times) -> mismatch
-      //    - opposite arenaFactions + synchronized runTimeMs -> verified!
-      //    - OR full reciprocal 3v3 scoreboard -> verified!
+      //    - opposite arenaFactions + synchronized runTimeMs -> PROVISIONAL verified (still requires final 6-player roster)!
+      //    - full reciprocal 3v3 scoreboard -> non-provisional verified!
       resetClean(559, 0, false, false);
       expect((await verifyAllInSameArenaInstance(clients, "wrathbench")).status).toBe("waiting");
       resetClean(559, 0, false, true);
@@ -670,9 +686,19 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       for (const m of ARENA_TEAM_BETA) stateByMember.get(m.member)!.runTimeMs = 45_000;
       expect((await verifyAllInSameArenaInstance(clients, "wrathbench")).status).toBe("mismatch");
       resetClean(559, 0, false, true);
-      expect(await verifyAllInSameArenaInstance(clients, "wrathbench")).toEqual({ status: "verified", map: 559, instanceId: 0 });
+      expect(await verifyAllInSameArenaInstance(clients, "wrathbench")).toEqual({
+        status: "verified",
+        map: 559,
+        instanceId: 0,
+        provisional: true,
+      });
       resetClean(559, 0, true, false);
-      expect(await verifyAllInSameArenaInstance(clients, "wrathbench")).toEqual({ status: "verified", map: 559, instanceId: 0 });
+      expect(await verifyAllInSameArenaInstance(clients, "wrathbench")).toEqual({
+        status: "verified",
+        map: 559,
+        instanceId: 0,
+        provisional: false,
+      });
     } finally {
       for (const s of servers) s.stop(true);
       rmSync(tmpDir, { recursive: true, force: true });
@@ -711,6 +737,7 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       };
     });
 
+    const verifiedRoster01: ArenaRosterVerification = { status: "verified", alphaFaction: 0, betaFaction: 1 };
     const forward = reconcileArenaMatch({
       matchId: "m-32-fwd",
       arenaMap: 559,
@@ -720,8 +747,8 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       teamB,
       results: seats32,
       observedEnds: [
-        { member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559 },
-        { member: "betawar", team: "beta", winnerFaction: 0, teamFaction: 1, won: false, map: 559 },
+        { member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559, roster: verifiedRoster01 },
+        { member: "betawar", team: "beta", winnerFaction: 0, teamFaction: 1, won: false, map: 559, roster: verifiedRoster01 },
       ],
       clientExitErrors: [],
       abortReason: "arena-match-end",
@@ -735,14 +762,15 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       teamB,
       results: [...seats32].reverse(),
       observedEnds: [
-        { member: "betawar", team: "beta", winnerFaction: 0, teamFaction: 1, won: false, map: 559 },
-        { member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559 },
+        { member: "betawar", team: "beta", winnerFaction: 0, teamFaction: 1, won: false, map: 559, roster: verifiedRoster01 },
+        { member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559, roster: verifiedRoster01 },
       ],
       clientExitErrors: [],
       abortReason: "arena-match-end",
     });
     expect(forward.outcome).toBe("alpha-win");
     expect(forward.winnerTeam).toBe("alpha");
+    expect(forward.rosterVerified).toBe(true);
     expect(forward.teamA.deaths).toBe(2);
     expect(forward.teamA.score).toBe(93.3); // 50 win + 25 elims + 10 impact + 3.3 survival + 5 speed
     expect(forward.teamB.deaths).toBe(3); // wiped
@@ -773,8 +801,8 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
         }),
       })),
       observedEnds: [
-        { member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559 },
-        { member: "betawar", team: "beta", winnerFaction: 1, teamFaction: 1, won: true, map: 559 },
+        { member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559, roster: verifiedRoster01 },
+        { member: "betawar", team: "beta", winnerFaction: 1, teamFaction: 1, won: true, map: 559, roster: verifiedRoster01 },
       ],
       clientExitErrors: [],
       abortReason: "arena-match-end",
@@ -783,7 +811,7 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
     expect(twoWinners.winnerTeam).toBeNull();
     expect(twoWinners.invalidReason).toContain("contradictory");
 
-    // 3) Losing Alpha observes Beta's win (teamFaction=0, winnerFaction=1) while Beta missed final poll -> beta-win!
+    // 3) Losing Alpha observes Beta's win WITH verified 6-player board while Beta missed final poll -> beta-win!
     const alphaObservedBetaWin = reconcileArenaMatch({
       matchId: "m-beta-inferred",
       arenaMap: 559,
@@ -803,14 +831,95 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
           endReason: "arena-match-end",
         }),
       })),
-      observedEnds: [{ member: "alphawar", team: "alpha", winnerFaction: 1, teamFaction: 0, won: false, map: 559 }],
+      observedEnds: [
+        { member: "alphawar", team: "alpha", winnerFaction: 1, teamFaction: 0, won: false, map: 559, roster: verifiedRoster01 },
+      ],
       clientExitErrors: [],
       abortReason: "arena-match-end",
     });
     expect(alphaObservedBetaWin.outcome).toBe("beta-win");
     expect(alphaObservedBetaWin.winnerTeam).toBe("beta");
+    expect(alphaObservedBetaWin.rosterVerified).toBe(true);
     expect(alphaObservedBetaWin.teamA.deaths).toBe(3);
     expect(alphaObservedBetaWin.teamB.eliminations).toBe(3);
+
+    // 4) Two unrelated same-map zero-ID games with agreeing winner bytes (no verified 6-player roster / foreign or missing rows) -> INVALID!
+    const unrelatedNoRoster = reconcileArenaMatch({
+      matchId: "m-unrelated-no-roster",
+      arenaMap: 559,
+      startedAt: new Date(0).toISOString(),
+      endedAt: new Date(180_000).toISOString(),
+      teamA,
+      teamB,
+      results: seats32,
+      observedEnds: [
+        {
+          member: "alphawar",
+          team: "alpha",
+          winnerFaction: 0,
+          teamFaction: 0,
+          won: true,
+          map: 559,
+          roster: { status: "none", alphaFaction: null, betaFaction: null },
+        },
+        {
+          member: "betawar",
+          team: "beta",
+          winnerFaction: 0,
+          teamFaction: 1,
+          won: false,
+          map: 559,
+          roster: { status: "none", alphaFaction: null, betaFaction: null },
+        },
+      ],
+      clientExitErrors: [],
+      abortReason: "arena-match-end",
+    });
+    expect(unrelatedNoRoster.outcome).toBe("invalid");
+    expect(unrelatedNoRoster.winnerTeam).toBeNull();
+    expect(unrelatedNoRoster.rosterVerified).toBe(false);
+    expect(unrelatedNoRoster.invalidReason).toContain("verified 6-player final scoreboard");
+
+    // 5) Foreign final row (verifyArenaBoardRoster scrubs raw name) and missing final row -> both INVALID!
+    const foreignCheck = verifyArenaBoardRoster([
+      ...ARENA_TEAM_ALPHA.map((m) => ({ name: m.character, faction: 0 })),
+      { name: "UnrelatedStranger", faction: 1 },
+    ]);
+    expect(foreignCheck.status).toBe("foreign-player");
+    const foreignMatch = reconcileArenaMatch({
+      matchId: "m-foreign-final",
+      arenaMap: 559,
+      startedAt: new Date(0).toISOString(),
+      endedAt: new Date(180_000).toISOString(),
+      teamA,
+      teamB,
+      results: seats32,
+      observedEnds: [{ member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559, roster: foreignCheck }],
+      clientExitErrors: [],
+      abortReason: "arena-match-end",
+    });
+    expect(foreignMatch.outcome).toBe("invalid");
+    expect(foreignMatch.rosterVerified).toBe(false);
+    expect(foreignMatch.invalidReason).toContain("foreign player");
+    expect(JSON.stringify(foreignMatch)).not.toContain("UnrelatedStranger");
+
+    const missingCheck = verifyArenaBoardRoster(ARENA_TEAM_ALPHA.map((m) => ({ name: m.character, faction: 0 })));
+    expect(missingCheck.status).toBe("missing-rows");
+    const missingMatch = reconcileArenaMatch({
+      matchId: "m-missing-final",
+      arenaMap: 559,
+      startedAt: new Date(0).toISOString(),
+      endedAt: new Date(180_000).toISOString(),
+      teamA,
+      teamB,
+      results: seats32,
+      observedEnds: [{ member: "alphawar", team: "alpha", winnerFaction: 0, teamFaction: 0, won: true, map: 559, roster: missingCheck }],
+      clientExitErrors: [],
+      abortReason: "arena-match-end",
+    });
+    expect(missingMatch.outcome).toBe("invalid");
+    expect(missingMatch.rosterVerified).toBe(false);
+    expect(missingMatch.invalidReason).toContain("missing expected combatant");
   });
 
   test("stageArenaEval preflights sdk.connect with zero DB writes, checks created-char ownership, and closes Phase 5 sockets on error", async () => {
@@ -1032,6 +1141,13 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
             const isBeta = opts.party!.role.startsWith("beta:");
             const spent = lease!.limitUsd;
             lease!.release(spent);
+            opts.onArenaFinalSnapshot?.({
+              map: 559,
+              teamFaction: isBeta ? 1 : 0,
+              winnerFaction: 0,
+              won: !isBeta,
+              roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+            });
             return makeSeatSummary({
               member: ARENA_3V3_MEMBERS.find((x) => x.member === opts.party!.member)!,
               costUsd: opts.party!.member === "betapriest" ? null : spent,
@@ -1247,8 +1363,211 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       expect(crashAborts).toBe(6);
       expect(crashErr!.summary.outcome).toBe("invalid");
       expect(crashErr!.summary.invalidReason).toContain("exited unexpectedly");
+
+      // 7) Premature `max-turns` on Alphapriest before official match end MUST abort all 5 waiting siblings
+      //    AND take precedence over a racing late beta-win callback (no scored 2v3)!
+      let waitingSiblingsAborted = 0;
+      let maxTurnsErr: ArenaMatchError | null = null;
+      try {
+        await runArenaEval({
+          home: tmpHome,
+          teamA: { driver: "claude", model: "sonnet" },
+          teamB: { driver: "codex", model: "gpt-5.4" },
+          server: "127.0.0.1:3724",
+          realm: "WrathBench",
+          binary: "/bin/true",
+          dataDir: tmpHome,
+          log: () => {},
+          spawnClient: (m, p, r) => makeControllableClient(m, p, r).client,
+          queueAndEnterArena: async () => 559,
+          runMemberEval: async (opts) => {
+            const member = ARENA_3V3_MEMBERS.find((x) => x.member === opts.party!.member)!;
+            if (member.member === "alphapriest") {
+              await Bun.sleep(10);
+              return makeSeatSummary({
+                member,
+                status: "failed",
+                endReason: "max-turns",
+                metrics: { arenaMap: 559, arenaTeamFaction: 0, arenaWinnerFaction: null, arenaWon: false },
+              });
+            }
+            await new Promise<void>((r) => {
+              if (opts.externalSignal?.aborted) {
+                waitingSiblingsAborted++;
+                return r();
+              }
+              opts.externalSignal?.addEventListener(
+                "abort",
+                () => {
+                  waitingSiblingsAborted++;
+                  r();
+                },
+                { once: true },
+              );
+            });
+            // Simulate a racing late beta-win callback arriving while siblings unwind after Alphapriest hit max-turns!
+            if (member.member === "betawar") {
+              opts.onArenaMatchEnd?.({
+                winnerFaction: 1,
+                teamFaction: 1,
+                won: true,
+                map: 559,
+                elapsedMs: 120_000,
+                roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+              });
+            }
+            const isBeta = member.team === "beta";
+            return makeSeatSummary({
+              member,
+              endReason: "member-ended-early:alphapriest:max-turns",
+              metrics: {
+                arenaMap: 559,
+                arenaTeamFaction: isBeta ? 1 : 0,
+                arenaWinnerFaction: 1,
+                arenaWon: isBeta,
+              },
+            });
+          },
+        });
+      } catch (err) {
+        if (err instanceof ArenaMatchError) maxTurnsErr = err;
+        else throw err;
+      }
+      expect(waitingSiblingsAborted).toBe(5);
+      expect(maxTurnsErr).not.toBeNull();
+      expect(maxTurnsErr!.summary.outcome).toBe("invalid");
+      expect(maxTurnsErr!.summary.winnerTeam).toBeNull();
+      expect(maxTurnsErr!.summary.invalidReason).toContain("Alphapriest");
+      expect(maxTurnsErr!.summary.invalidReason).toContain("max-turns");
+
+      // 8) Valid late 6-row final board delivered via onArenaFinalSnapshot (after initial match-end had empty board)
+      //    certifies the match cleanly!
+      const lateBoardSummary = await runArenaEval({
+        home: tmpHome,
+        teamA: { driver: "claude", model: "sonnet" },
+        teamB: { driver: "codex", model: "gpt-5.4" },
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: tmpHome,
+        matchEndGraceMs: 25,
+        log: () => {},
+        spawnClient: (m, p, r) => makeControllableClient(m, p, r).client,
+        queueAndEnterArena: async () => 559,
+        runMemberEval: async (opts) => {
+          const member = ARENA_3V3_MEMBERS.find((x) => x.member === opts.party!.member)!;
+          const isAlpha = member.team === "alpha";
+          if (member.member === "alphawar") {
+            // First callback has no board yet; final snapshot delivers the verified 6-player board!
+            opts.onArenaMatchEnd?.({
+              winnerFaction: 0,
+              teamFaction: 0,
+              won: true,
+              map: 559,
+              elapsedMs: 120_000,
+              roster: { status: "none", alphaFaction: null, betaFaction: null },
+            });
+          } else {
+            await new Promise<void>((r) => {
+              if (opts.externalSignal?.aborted) return r();
+              opts.externalSignal?.addEventListener("abort", () => r(), { once: true });
+            });
+          }
+          opts.onArenaFinalSnapshot?.({
+            map: 559,
+            teamFaction: isAlpha ? 0 : 1,
+            winnerFaction: 0,
+            won: isAlpha,
+            roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+          });
+          return makeSeatSummary({
+            member,
+            endReason: member.member === "alphawar" ? "goal-complete" : "arena-match-end",
+            metrics: {
+              arenaMap: 559,
+              arenaTeamFaction: isAlpha ? 0 : 1,
+              arenaWinnerFaction: 0,
+              arenaWon: isAlpha,
+              arenaEnemyEliminations: isAlpha ? 3 : 1,
+            },
+          });
+        },
+      });
+      expect(lateBoardSummary.outcome).toBe("alpha-win");
+      expect(lateBoardSummary.winnerTeam).toBe("alpha");
+      expect(lateBoardSummary.rosterVerified).toBe(true);
     } finally {
       rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("stageArenaEval honors AbortSignal between characters so Ctrl-C stops before resetting subsequent characters", async () => {
+    const envDir = makeFakeEnvDir({
+      WRATHBENCH_DB_ROOT_PASSWORD: "db",
+      WRATHBENCH_MODULE_SECRET: "sec",
+      WRATHBENCH_STAGER_PASSWORD: "soap",
+    });
+    const savedEnv = {
+      db: process.env.WRATHBENCH_DB_ROOT_PASSWORD,
+      sec: process.env.WRATHBENCH_MODULE_SECRET,
+      soap: process.env.WRATHBENCH_STAGER_PASSWORD,
+      soapAlt: process.env.WRATHBENCH_SOAP_PASSWORD,
+    };
+    delete process.env.WRATHBENCH_DB_ROOT_PASSWORD;
+    delete process.env.WRATHBENCH_MODULE_SECRET;
+    delete process.env.WRATHBENCH_STAGER_PASSWORD;
+    delete process.env.WRATHBENCH_SOAP_PASSWORD;
+
+    try {
+      const abortCtrl = new AbortController();
+      const resetNames: string[] = [];
+      const twoAlpha = ARENA_TEAM_ALPHA.slice(0, 2);
+      await expect(
+        stageArenaEval({
+          wrathbenchDir: envDir,
+          members: twoAlpha,
+          signal: abortCtrl.signal,
+          log: () => {},
+          deps: {
+            existsSync: () => true,
+            sleep: async () => {},
+            soapCommand: async () => "ok",
+            execMysql: async (_c, _p, sql) => {
+              const resetMatch = sql.match(/AND name = '([^']+)' AND race = .*DELETE FROM character_spell/);
+              if (resetMatch) resetNames.push(resetMatch[1]!);
+              const nameMatch = sql.match(/WHERE c\.name='([^']+)'/);
+              if (nameMatch) {
+                const idx = twoAlpha.findIndex((x) => x.character === nameMatch[1]);
+                const m = twoAlpha[idx]!;
+                return `${500 + idx}\t${50 + idx}\t${m.race}\t${m.class}\t0\t${m.account}`;
+              }
+              if (sql.includes("SELECT ci.bag, ci.slot, ii.itemEntry")) {
+                // Trigger Ctrl-C right as member 1 finishes verification — member 2 MUST NOT be reset!
+                abortCtrl.abort();
+                return makeStagedInventoryOutput(twoAlpha[0]!.arenaClass);
+              }
+              return "0";
+            },
+            loadSdk: async () => ({
+              connect: async () => ({
+                createSession: async () => {},
+                inviteToGroup: async () => {},
+                acceptGroupInvite: async () => {},
+                leaveGroup: async () => {},
+                logout: async () => {},
+                close: () => {},
+              }),
+            }),
+          },
+        }),
+      ).rejects.toThrow(/Arena staging aborted \(before-alphamage\)/);
+      expect(resetNames).toEqual(["Alphawar"]);
+    } finally {
+      if (savedEnv.db !== undefined) process.env.WRATHBENCH_DB_ROOT_PASSWORD = savedEnv.db;
+      if (savedEnv.sec !== undefined) process.env.WRATHBENCH_MODULE_SECRET = savedEnv.sec;
+      if (savedEnv.soap !== undefined) process.env.WRATHBENCH_STAGER_PASSWORD = savedEnv.soap;
+      if (savedEnv.soapAlt !== undefined) process.env.WRATHBENCH_SOAP_PASSWORD = savedEnv.soapAlt;
+      rmSync(envDir, { recursive: true, force: true });
     }
   });
 });

@@ -57,6 +57,7 @@ export interface StageArenaOptions {
   readonly dbContainer?: string;
   readonly soapUrl?: string;
   readonly moduleUrl?: string;
+  readonly signal?: AbortSignal;
   readonly log?: (line: string) => void;
   readonly deps?: StageArenaDeps;
 }
@@ -255,6 +256,12 @@ export async function stageArenaEval(
   const loadSdk = opts.deps?.loadSdk ?? defaultLoadSdk;
   const checkExists = opts.deps?.existsSync ?? existsSync;
   const sleep = opts.deps?.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const checkAborted = (phase: string) => {
+    if (opts.signal?.aborted) {
+      throw new Error(`Arena staging aborted (${phase})`);
+    }
+  };
+  checkAborted("before-preflight");
 
   const wbDir = resolve(opts.wrathbenchDir);
   const env = parseEnvFile(join(wbDir, ".env"));
@@ -315,6 +322,7 @@ export async function stageArenaEval(
 
   // Preflight SDK module connectivity & auth for ALL accounts BEFORE any character creation or DB mutation.
   for (const m of roster) {
+    checkAborted(`preflight-${m.member}`);
     const token = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
     const preflightClient = await sdk.connect({ baseUrl: moduleUrl, token, secret: modSecret, account: m.account });
     try {
@@ -331,6 +339,7 @@ export async function stageArenaEval(
   const staged: Array<{ member: ArenaMemberSpec; target: StageTargetRow }> = [];
 
   for (const m of roster) {
+    checkAborted(`before-${m.member}`);
     let target = existingTargets.get(m.member) ?? null;
     if (!target) {
       log(`[stage-arena] creating ${m.character} (${m.account}, ${m.raceName} ${m.className}) via SDK...`);
@@ -426,6 +435,7 @@ export async function stageArenaEval(
   for (const teamMembers of teams) {
     if (teamMembers.length < 2) continue;
     const teamName = teamMembers[0]!.team;
+    checkAborted(`before-party-${teamName}`);
     log(`[stage-arena] forming 3-player party for Team ${teamName} (${teamMembers.map((m) => m.character).join(", ")})...`);
     const clients: Array<{ m: ArenaMemberSpec; target: StageTargetRow; client: ArenaSdkClient }> = [];
     let primaryErr: unknown = null;
