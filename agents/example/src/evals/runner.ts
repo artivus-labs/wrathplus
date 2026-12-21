@@ -1254,28 +1254,49 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let arenaDamageDone = 0;
     let arenaHealingDone = 0;
     let arenaEndNotified = false;
-    let arenaRosterVerification: ArenaRosterVerification = verifyArenaBoardRoster(
-      luaArray<{ name?: string; faction?: number }>(initialSnap.arenaBoard?.roster),
-    );
-    const updateArenaRoster = (rosterVal: unknown) => {
+    // Keep pre-end roster evidence strictly separate from terminal (winner-bearing) scoreboard verification:
+    // - hard integrity violations (`foreign-player`, `faction-mismatch`) are sticky whenever observed;
+    // - `verified` / `missing-rows` are ONLY latched from winner-bearing snapshots (`winnerFaction` 0/1/2),
+    //   and a late complete 6-row terminal board supersedes an earlier partial (`missing-rows`) terminal board.
+    let arenaRosterViolation: ArenaRosterVerification | null = null;
+    let arenaTerminalRosterVerification: ArenaRosterVerification = {
+      status: "none",
+      alphaFaction: null,
+      betaFaction: null,
+    };
+    const recordArenaRosterObservation = (rosterVal: unknown, isTerminalWinnerSnapshot: boolean) => {
       const next = verifyArenaBoardRoster(luaArray<{ name?: string; faction?: number }>(rosterVal));
-      if (next.status === "none") return;
-      // Preserve hard integrity violations (foreign player / faction mismatch) once observed.
-      if (
-        arenaRosterVerification.status === "foreign-player" ||
-        arenaRosterVerification.status === "faction-mismatch"
-      ) {
+      if (next.status === "foreign-player" || next.status === "faction-mismatch") {
+        if (!arenaRosterViolation) arenaRosterViolation = next;
+        arenaTerminalRosterVerification = arenaRosterViolation;
         return;
       }
-      if (
-        next.status === "foreign-player" ||
-        next.status === "faction-mismatch" ||
-        next.status === "verified" ||
-        arenaRosterVerification.status === "none"
-      ) {
-        arenaRosterVerification = next;
+      if (!isTerminalWinnerSnapshot) {
+        // Never allow a pre-end 6-row board to certify a winner-bearing poll that later dropped rows.
+        return;
+      }
+      if (arenaRosterViolation) {
+        arenaTerminalRosterVerification = arenaRosterViolation;
+        return;
+      }
+      if (next.status === "verified") {
+        arenaTerminalRosterVerification = next;
+      } else if (next.status === "missing-rows") {
+        // Record missing-rows on a winner-bearing snapshot; a later complete retry can still supersede it.
+        if (arenaTerminalRosterVerification.status !== "verified") {
+          arenaTerminalRosterVerification = next;
+        }
       }
     };
+    const currentArenaFinalRoster = (): ArenaRosterVerification => {
+      if (arenaRosterViolation) return arenaRosterViolation;
+      if (arenaWinnerFaction === null) {
+        return { status: "none", alphaFaction: null, betaFaction: null };
+      }
+      return arenaTerminalRosterVerification;
+    };
+    // Inspect initial snapshot only for hard violations (never pre-certifying terminal roster).
+    recordArenaRosterObservation(initialSnap.arenaBoard?.roster, false);
     let professions: Record<string, { rank: number; max: number }> =
       initialSnap.professions && typeof initialSnap.professions === "object" ? { ...initialSnap.professions } : {};
     const initialOwned = luaArray<number>(initialSnap.ownedTargets);
@@ -1497,7 +1518,8 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             recordArenaDeadGuids(snap);
             if (snap.arenaBoard && typeof snap.arenaBoard === "object") {
               const ab = snap.arenaBoard;
-              updateArenaRoster(ab.roster);
+              const isWinnerSnap = ab.winnerFaction === 0 || ab.winnerFaction === 1 || ab.winnerFaction === 2;
+              recordArenaRosterObservation(ab.roster, isWinnerSnap);
               if (ab.teamFaction === 0 || ab.teamFaction === 1) {
                 arenaTeamFaction = ab.teamFaction;
               }
@@ -1520,9 +1542,9 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
                 arenaHealingDone = Math.trunc(ab.healingDone);
                 lastGameplayActivityMs = observedMs;
               }
-              if (ab.winnerFaction === 0 || ab.winnerFaction === 1 || ab.winnerFaction === 2) {
+              if (isWinnerSnap) {
                 if (arenaWinnerFaction === null) {
-                  arenaWinnerFaction = ab.winnerFaction;
+                  arenaWinnerFaction = ab.winnerFaction!;
                   arenaEndedAtMs = Math.max(0, observedMs - startedMs);
                   lastGameplayActivityMs = observedMs;
                 }
@@ -1552,7 +1574,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
                     won: arenaWon,
                     map: arenaMap,
                     elapsedMs: arenaEndedAtMs ?? Math.max(0, observedMs - startedMs),
-                    roster: arenaRosterVerification,
+                    roster: currentArenaFinalRoster(),
                   });
                 }
                 triggerStop("goal-complete");
@@ -1931,12 +1953,11 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     // For Arena runs stopped via `arena-match-end` or `goal-complete` before this seat captured both
     // `GetBattlefieldWinner()` and a verified 6-player final scoreboard, allow ONE bounded final poll (`<= 2.5s`).
     try {
+      const currentFinalStatus = currentArenaFinalRoster().status;
       const needsArenaFinalPoll =
         Boolean(evalDef.arena) &&
         (abortReason === "arena-match-end" || abortReason === "goal-complete") &&
-        (arenaWinnerFaction === null ||
-          arenaRosterVerification.status === "none" ||
-          arenaRosterVerification.status === "missing-rows") &&
+        (arenaWinnerFaction === null || currentFinalStatus === "none" || currentFinalStatus === "missing-rows") &&
         Date.now() < deadlineAtMs;
       if (needsArenaFinalPoll) {
         const remainingMs = Math.max(1, Math.min(2_500, deadlineAtMs - Date.now()));
@@ -1989,7 +2010,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         teamFaction: arenaTeamFaction,
         winnerFaction: arenaWinnerFaction,
         won: arenaWon,
-        roster: arenaRosterVerification,
+        roster: currentArenaFinalRoster(),
       });
     }
 

@@ -553,6 +553,106 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
         alphaFaction: 1,
         betaFaction: 0,
       });
+
+      // 4) Pre-end 6 rows -> only 5 rows on every winner-bearing poll: earlier pre-end board MUST NOT certify!
+      const fullSixRows = [
+        ...ARENA_TEAM_ALPHA.map((m) => ({ name: m.character, faction: 1 })),
+        ...ARENA_TEAM_BETA.map((m) => ({ name: m.character, faction: 0 })),
+      ];
+      const fiveRowsOnly = fullSixRows.slice(0, 5);
+      mockTeamFaction = 1;
+      mockWinner = null;
+      mockElims = 0;
+      mockRoster = fullSixRows; // Pre-end polls see all 6 rows!
+      let sixToFiveFinalRoster: ArenaRosterVerification | null = null;
+      let sixToFiveMatchEndRoster: ArenaRosterVerification | null = null;
+      await runEval({
+        home: tmpHome,
+        evalId: ARENA_3V3_EVAL_ID,
+        driver: "stub",
+        model: "stub",
+        character: "Alphawar",
+        url: `http://127.0.0.1:${server.port}`,
+        token: "tok",
+        pollMs: 20,
+        maxDurationMs: 5_000,
+        onArenaMatchEnd: (info) => {
+          sixToFiveMatchEndRoster = info.roster;
+        },
+        onArenaFinalSnapshot: (snap) => {
+          sixToFiveFinalRoster = snap.roster;
+        },
+        drivers: {
+          stub: {
+            id: "stub",
+            label: "six-to-five",
+            async run(ctx) {
+              // Let at least 2 pre-end polls observe the 6-row board before switching to 5 rows + winner.
+              await Bun.sleep(60);
+              mockRoster = fiveRowsOnly;
+              mockElims = 3;
+              mockWinner = 1;
+              await new Promise<void>((r) => {
+                if (ctx.signal.aborted) return r();
+                ctx.signal.addEventListener("abort", () => r(), { once: true });
+              });
+              return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "completed" };
+            },
+          },
+        },
+        log: () => {},
+      });
+      expect((sixToFiveMatchEndRoster as ArenaRosterVerification | null)?.status).toBe("missing-rows");
+      expect((sixToFiveFinalRoster as ArenaRosterVerification | null)?.status).toBe("missing-rows");
+
+      // 5) 5 rows on first winner poll -> 6 rows on bounded final retry: late complete board MUST supersede partial!
+      mockTeamFaction = 1;
+      mockWinner = null;
+      mockElims = 0;
+      mockRoster = fiveRowsOnly;
+      let fiveToSixMatchEndRoster: ArenaRosterVerification | null = null;
+      let fiveToSixFinalRoster: ArenaRosterVerification | null = null;
+      await runEval({
+        home: tmpHome,
+        evalId: ARENA_3V3_EVAL_ID,
+        driver: "stub",
+        model: "stub",
+        character: "Alphawar",
+        url: `http://127.0.0.1:${server.port}`,
+        token: "tok",
+        pollMs: 20,
+        maxDurationMs: 5_000,
+        onArenaMatchEnd: (info) => {
+          fiveToSixMatchEndRoster = info.roster;
+          // Right after first winner poll sees 5 rows, full 6-row board arrives before bounded final retry!
+          mockRoster = fullSixRows;
+        },
+        onArenaFinalSnapshot: (snap) => {
+          fiveToSixFinalRoster = snap.roster;
+        },
+        drivers: {
+          stub: {
+            id: "stub",
+            label: "five-to-six-retry",
+            async run(ctx) {
+              mockElims = 3;
+              mockWinner = 1;
+              await new Promise<void>((r) => {
+                if (ctx.signal.aborted) return r();
+                ctx.signal.addEventListener("abort", () => r(), { once: true });
+              });
+              return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "completed" };
+            },
+          },
+        },
+        log: () => {},
+      });
+      expect((fiveToSixMatchEndRoster as ArenaRosterVerification | null)?.status).toBe("missing-rows");
+      expect(fiveToSixFinalRoster as ArenaRosterVerification | null).toEqual({
+        status: "verified",
+        alphaFaction: 1,
+        betaFaction: 0,
+      });
     } finally {
       server.stop(true);
       rmSync(tmpHome, { recursive: true, force: true });
@@ -920,6 +1020,44 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
     expect(missingMatch.outcome).toBe("invalid");
     expect(missingMatch.rosterVerified).toBe(false);
     expect(missingMatch.invalidReason).toContain("missing expected combatant");
+
+    // 6) Non-terminal finalizer's verified roster alone MUST NOT certify a match where the winner-bearing seat had no board!
+    const nonTerminalOnly = reconcileArenaMatch({
+      matchId: "m-nonterminal-roster",
+      arenaMap: 559,
+      startedAt: new Date(0).toISOString(),
+      endedAt: new Date(180_000).toISOString(),
+      teamA,
+      teamB,
+      results: ARENA_3V3_MEMBERS.map((m) => ({
+        member: m,
+        teamCfg: m.team === "alpha" ? teamA : teamB,
+        summary: makeSeatSummary({
+          member: m,
+          metrics:
+            m.member === "alphawar"
+              ? { arenaMap: 559, arenaTeamFaction: 0, arenaWinnerFaction: 0, arenaWon: true }
+              : { arenaMap: 559, arenaTeamFaction: m.team === "alpha" ? 0 : 1, arenaWinnerFaction: null, arenaWon: false },
+          endReason: m.member === "alphawar" ? "goal-complete" : "arena-match-end",
+        }),
+      })),
+      observedEnds: [
+        {
+          member: "alphawar",
+          team: "alpha",
+          winnerFaction: 0,
+          teamFaction: 0,
+          won: true,
+          map: 559,
+          roster: { status: "none", alphaFaction: null, betaFaction: null },
+        },
+      ],
+      rosterChecks: new Map([["betawar", verifiedRoster01]]), // betawar has winnerFaction=null!
+      clientExitErrors: [],
+      abortReason: "arena-match-end",
+    });
+    expect(nonTerminalOnly.outcome).toBe("invalid");
+    expect(nonTerminalOnly.rosterVerified).toBe(false);
   });
 
   test("stageArenaEval preflights sdk.connect with zero DB writes, checks created-char ownership, and closes Phase 5 sockets on error", async () => {
@@ -1496,6 +1634,180 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       expect(lateBoardSummary.outcome).toBe("alpha-win");
       expect(lateBoardSummary.winnerTeam).toBe("alpha");
       expect(lateBoardSummary.rosterVerified).toBe(true);
+
+      // 9) First pre-result `episode-limit` on Alphapriest MUST cancel all 5 remaining active seats
+      //    and latch `timeout` so late Beta winner fields returned during unwind cannot produce `beta-win`!
+      let timeoutSiblingsAborted = 0;
+      const timeoutSummary = await runArenaEval({
+        home: tmpHome,
+        teamA: { driver: "claude", model: "sonnet" },
+        teamB: { driver: "codex", model: "gpt-5.4" },
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: tmpHome,
+        log: () => {},
+        spawnClient: (m, p, r) => makeControllableClient(m, p, r).client,
+        queueAndEnterArena: async () => 559,
+        runMemberEval: async (opts) => {
+          const member = ARENA_3V3_MEMBERS.find((x) => x.member === opts.party!.member)!;
+          if (member.member === "alphapriest") {
+            await Bun.sleep(10);
+            return makeSeatSummary({
+              member,
+              status: "failed",
+              endReason: "episode-limit",
+              metrics: { arenaMap: 559, arenaTeamFaction: 0, arenaWinnerFaction: null, arenaWon: false },
+            });
+          }
+          await new Promise<void>((r) => {
+            if (opts.externalSignal?.aborted) {
+              timeoutSiblingsAborted++;
+              return r();
+            }
+            opts.externalSignal?.addEventListener(
+              "abort",
+              () => {
+                timeoutSiblingsAborted++;
+                r();
+              },
+              { once: true },
+            );
+          });
+          // Simulate late Beta winner returned during unwind after Alphapriest already hit episode-limit!
+          const isBeta = member.team === "beta";
+          opts.onArenaFinalSnapshot?.({
+            map: 559,
+            teamFaction: isBeta ? 1 : 0,
+            winnerFaction: 1,
+            won: isBeta,
+            roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+          });
+          return makeSeatSummary({
+            member,
+            endReason: "episode-limit",
+            metrics: { arenaMap: 559, arenaTeamFaction: isBeta ? 1 : 0, arenaWinnerFaction: 1, arenaWon: isBeta },
+          });
+        },
+      });
+      expect(timeoutSiblingsAborted).toBe(5);
+      expect(timeoutSummary.outcome).toBe("timeout");
+      expect(timeoutSummary.winnerTeam).toBeNull();
+
+      // 10) External cancellation BEFORE official result MUST latch synchronously and NEVER become a win
+      //     even when all 6 unwinding seats return late verified Beta winner snapshots!
+      const preEndCancel = new AbortController();
+      let preEndCancelSeen = 0;
+      const preEndSummary = await runArenaEval({
+        home: tmpHome,
+        teamA: { driver: "claude", model: "sonnet" },
+        teamB: { driver: "codex", model: "gpt-5.4" },
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: tmpHome,
+        signal: preEndCancel.signal,
+        log: () => {},
+        spawnClient: (m, p, r) => makeControllableClient(m, p, r).client,
+        queueAndEnterArena: async () => 559,
+        runMemberEval: async (opts) => {
+          const member = ARENA_3V3_MEMBERS.find((x) => x.member === opts.party!.member)!;
+          if (member.member === "alphawar") {
+            setTimeout(() => preEndCancel.abort(), 15);
+          }
+          await new Promise<void>((r) => {
+            if (opts.externalSignal?.aborted) {
+              preEndCancelSeen++;
+              return r();
+            }
+            opts.externalSignal?.addEventListener(
+              "abort",
+              () => {
+                preEndCancelSeen++;
+                r();
+              },
+              { once: true },
+            );
+          });
+          const isBeta = member.team === "beta";
+          opts.onArenaMatchEnd?.({
+            winnerFaction: 1,
+            teamFaction: isBeta ? 1 : 0,
+            won: isBeta,
+            map: 559,
+            elapsedMs: 120_000,
+            roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+          });
+          opts.onArenaFinalSnapshot?.({
+            map: 559,
+            teamFaction: isBeta ? 1 : 0,
+            winnerFaction: 1,
+            won: isBeta,
+            roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+          });
+          return makeSeatSummary({
+            member,
+            endReason: "manual-stop",
+            metrics: { arenaMap: 559, arenaTeamFaction: isBeta ? 1 : 0, arenaWinnerFaction: 1, arenaWon: isBeta },
+          });
+        },
+      });
+      expect(preEndCancelSeen).toBe(6);
+      expect(preEndSummary.outcome).toBe("incomplete");
+      expect(preEndSummary.winnerTeam).toBeNull();
+
+      // 11) Reverse ordering: external cancellation AFTER official result fires MUST preserve valid post-result victory!
+      const postEndCancel = new AbortController();
+      const postEndSummary = await runArenaEval({
+        home: tmpHome,
+        teamA: { driver: "claude", model: "sonnet" },
+        teamB: { driver: "codex", model: "gpt-5.4" },
+        server: "127.0.0.1:3724",
+        realm: "WrathBench",
+        binary: "/bin/true",
+        dataDir: tmpHome,
+        signal: postEndCancel.signal,
+        matchEndGraceMs: 25,
+        log: () => {},
+        spawnClient: (m, p, r) => makeControllableClient(m, p, r).client,
+        queueAndEnterArena: async () => 559,
+        runMemberEval: async (opts) => {
+          const member = ARENA_3V3_MEMBERS.find((x) => x.member === opts.party!.member)!;
+          const isBeta = member.team === "beta";
+          if (member.member === "betawar") {
+            opts.onArenaMatchEnd?.({
+              winnerFaction: 1,
+              teamFaction: 1,
+              won: true,
+              map: 559,
+              elapsedMs: 120_000,
+              roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+            });
+            // Now external cancellation arrives DURING post-result unwind!
+            postEndCancel.abort();
+          } else {
+            await new Promise<void>((r) => {
+              if (opts.externalSignal?.aborted) return r();
+              opts.externalSignal?.addEventListener("abort", () => r(), { once: true });
+            });
+          }
+          opts.onArenaFinalSnapshot?.({
+            map: 559,
+            teamFaction: isBeta ? 1 : 0,
+            winnerFaction: 1,
+            won: isBeta,
+            roster: { status: "verified", alphaFaction: 0, betaFaction: 1 },
+          });
+          return makeSeatSummary({
+            member,
+            endReason: member.member === "betawar" ? "goal-complete" : "manual-stop",
+            metrics: { arenaMap: 559, arenaTeamFaction: isBeta ? 1 : 0, arenaWinnerFaction: 1, arenaWon: isBeta },
+          });
+        },
+      });
+      expect(postEndSummary.outcome).toBe("beta-win");
+      expect(postEndSummary.winnerTeam).toBe("beta");
+      expect(postEndSummary.rosterVerified).toBe(true);
     } finally {
       rmSync(tmpHome, { recursive: true, force: true });
     }

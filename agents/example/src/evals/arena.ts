@@ -781,6 +781,7 @@ export function reconcileArenaMatch(params: {
   clientExitErrors: readonly string[];
   abortReason: string | null;
   abortedBeforeOfficialEnd?: boolean;
+  timedOutBeforeOfficialEnd?: boolean;
 }): ArenaMatchSummary {
   const {
     matchId,
@@ -796,6 +797,7 @@ export function reconcileArenaMatch(params: {
     clientExitErrors,
     abortReason,
     abortedBeforeOfficialEnd = false,
+    timedOutBeforeOfficialEnd = false,
   } = params;
   const arenaMapName = ARENA_MAP_NAMES[arenaMap] ?? `Arena #${arenaMap}`;
   const invalidReasons: string[] = [];
@@ -846,25 +848,42 @@ export function reconcileArenaMatch(params: {
   let alphaClaimedWin = false;
   let betaClaimedWin = false;
 
+  // Track which seats actually observed a terminal winner so a non-terminal finalizer's roster
+  // can NEVER promote `rosterVerified = true` on its own.
+  const seatsWithWinner = new Set<string>();
+  for (const r of results) {
+    const wf = r.summary?.score.metrics.arenaWinnerFaction;
+    if (wf === 0 || wf === 1 || wf === 2) seatsWithWinner.add(r.member.member);
+  }
+  for (const ev of observedEnds) {
+    if (ev.winnerFaction === 0 || ev.winnerFaction === 1 || ev.winnerFaction === 2) {
+      seatsWithWinner.add(ev.member);
+    }
+  }
+
   // Merge per-seat roster verification statuses (final snapshot overrides earlier match-end snapshot,
   // while hard violations — foreign-player / faction-mismatch — stay sticky once observed).
   const mergedRoster = new Map<string, ArenaRosterVerification>();
-  const mergeRosterCheck = (member: string, check: ArenaRosterVerification | undefined) => {
+  const mergeRosterCheck = (member: string, check: ArenaRosterVerification | undefined, hasTerminalWinner: boolean) => {
     if (!check || check.status === "none") return;
+    const isHardViolation = check.status === "foreign-player" || check.status === "faction-mismatch";
+    if (!hasTerminalWinner && !isHardViolation) return;
     const prev = mergedRoster.get(member);
     if (prev && (prev.status === "foreign-player" || prev.status === "faction-mismatch")) return;
-    if (
-      !prev ||
-      check.status === "foreign-player" ||
-      check.status === "faction-mismatch" ||
-      check.status === "verified"
-    ) {
+    if (!prev || isHardViolation || check.status === "verified" || check.status === "missing-rows") {
+      // Allow a late complete final board (`verified`) to supersede earlier partial (`missing-rows`),
+      // while never allowing `missing-rows` to be silently masked by a non-terminal check.
+      if (prev?.status === "verified" && check.status === "missing-rows") return;
       mergedRoster.set(member, check);
     }
   };
-  for (const ev of observedEnds) mergeRosterCheck(ev.member, ev.roster);
+  for (const ev of observedEnds) {
+    mergeRosterCheck(ev.member, ev.roster, ev.winnerFaction === 0 || ev.winnerFaction === 1 || ev.winnerFaction === 2);
+  }
   if (rosterChecks) {
-    for (const [member, check] of rosterChecks) mergeRosterCheck(member, check);
+    for (const [member, check] of rosterChecks) {
+      mergeRosterCheck(member, check, seatsWithWinner.has(member));
+    }
   }
 
   let foreignBoardSeen = false;
@@ -942,41 +961,45 @@ export function reconcileArenaMatch(params: {
   if (alphaFaction !== null && betaFaction === null) betaFaction = alphaFaction === 0 ? 1 : 0;
   if (betaFaction !== null && alphaFaction === null) alphaFaction = betaFaction === 0 ? 1 : 0;
 
-  if (winnerFactions.size > 1) {
-    invalidReasons.push(`contradictory official winnerFaction values reported ([${[...winnerFactions].join(", ")}])`);
-  }
-  if (alphaClaimedWin && betaClaimedWin) {
-    invalidReasons.push("contradictory win claims: both Team Alpha and Team Beta reported victory");
-  }
-
-  const officialWinnerFaction: number | null = winnerFactions.size === 1 ? [...winnerFactions][0]! : null;
+  const officialWinnerFaction: number | null =
+    !abortedBeforeOfficialEnd && !timedOutBeforeOfficialEnd && winnerFactions.size === 1
+      ? [...winnerFactions][0]!
+      : null;
   let officialWinnerTeam: ArenaTeamId | null = null;
 
-  if (officialWinnerFaction === 0 || officialWinnerFaction === 1) {
-    if (alphaFaction === null || betaFaction === null) {
-      invalidReasons.push(
-        `official winnerFaction=${officialWinnerFaction} observed without team faction membership on either side`,
-      );
-    } else if (alphaFaction !== betaFaction) {
-      officialWinnerTeam = officialWinnerFaction === alphaFaction ? "alpha" : "beta";
-      if ((officialWinnerTeam === "alpha" && betaClaimedWin) || (officialWinnerTeam === "beta" && alphaClaimedWin)) {
-        invalidReasons.push(`contradictory win claim against official winnerFaction=${officialWinnerFaction}`);
-      }
+  if (!abortedBeforeOfficialEnd && !timedOutBeforeOfficialEnd) {
+    if (winnerFactions.size > 1) {
+      invalidReasons.push(`contradictory official winnerFaction values reported ([${[...winnerFactions].join(", ")}])`);
     }
-  } else if (alphaClaimedWin || betaClaimedWin) {
-    invalidReasons.push("seat claimed victory without a valid official winnerFaction");
-  }
+    if (alphaClaimedWin && betaClaimedWin) {
+      invalidReasons.push("contradictory win claims: both Team Alpha and Team Beta reported victory");
+    }
 
-  // Require complete verified final 6-player roster + side partition before certifying ANY awarded result
-  // (preventing two unrelated same-map zero-ID skirmishes with agreeing winner bytes from certifying a match).
-  if (
-    !abortedBeforeOfficialEnd &&
-    (officialWinnerFaction === 0 || officialWinnerFaction === 1 || officialWinnerFaction === 2) &&
-    !rosterVerified
-  ) {
-    invalidReasons.push(
-      "official Arena result observed without a verified 6-player final scoreboard roster and opposing team partition",
-    );
+    if (officialWinnerFaction === 0 || officialWinnerFaction === 1) {
+      if (alphaFaction === null || betaFaction === null) {
+        invalidReasons.push(
+          `official winnerFaction=${officialWinnerFaction} observed without team faction membership on either side`,
+        );
+      } else if (alphaFaction !== betaFaction) {
+        officialWinnerTeam = officialWinnerFaction === alphaFaction ? "alpha" : "beta";
+        if ((officialWinnerTeam === "alpha" && betaClaimedWin) || (officialWinnerTeam === "beta" && alphaClaimedWin)) {
+          invalidReasons.push(`contradictory win claim against official winnerFaction=${officialWinnerFaction}`);
+        }
+      }
+    } else if (alphaClaimedWin || betaClaimedWin) {
+      invalidReasons.push("seat claimed victory without a valid official winnerFaction");
+    }
+
+    // Require complete verified final 6-player roster + side partition before certifying ANY awarded result
+    // (preventing two unrelated same-map zero-ID skirmishes with agreeing winner bytes from certifying a match).
+    if (
+      (officialWinnerFaction === 0 || officialWinnerFaction === 1 || officialWinnerFaction === 2) &&
+      !rosterVerified
+    ) {
+      invalidReasons.push(
+        "official Arena result observed without a verified 6-player final scoreboard roster and opposing team partition",
+      );
+    }
   }
 
   let outcome: ArenaMatchOutcome;
@@ -984,9 +1007,13 @@ export function reconcileArenaMatch(params: {
   if (invalidReasons.length > 0) {
     outcome = "invalid";
     winnerTeam = null;
+  } else if (timedOutBeforeOfficialEnd) {
+    // Shared match deadline / first pre-result `episode-limit` takes precedence over any late winner fields during unwind.
+    outcome = "timeout";
+    winnerTeam = null;
   } else if (abortedBeforeOfficialEnd) {
     // Non-invalid early stop (e.g., max-cost or manual-stop) that fired BEFORE official match end
-    // takes precedence over any racing late winner callback.
+    // takes precedence over any racing late winner callback or late returned summary.
     outcome = "incomplete";
     winnerTeam = null;
   } else if (officialWinnerFaction === 2) {
@@ -1194,15 +1221,36 @@ export async function runArenaEval(options: RunArenaEvalOptions): Promise<ArenaM
   const passwords = loadWrathbenchAccountPasswords(options.wrathbenchDir);
 
   // Shared cancellation controller covering staging, spawn, readiness, queuing, and match execution.
+  // Match-state latches live at top scope so external/process signals synchronously latch pre-end
+  // cancellation before any racing late callback or unwinding summary can overwrite them.
   const sharedAbort = new AbortController();
   let abortReason: string | null = null;
+  let officialMatchEndObserved = false;
+  let abortedBeforeOfficialEnd = false;
+  let timedOutBeforeOfficialEnd = false;
   const triggerSharedAbort = (reason: string) => {
     if (!abortReason) abortReason = reason;
     if (!sharedAbort.signal.aborted) sharedAbort.abort(reason);
   };
-  const onExternalAbort = () => triggerSharedAbort("manual-stop");
+  const triggerEarlyMatchStop = (reason: string) => {
+    if (!officialMatchEndObserved) abortedBeforeOfficialEnd = true;
+    triggerSharedAbort(reason);
+  };
+  const triggerMatchTimeout = () => {
+    if (!officialMatchEndObserved) {
+      timedOutBeforeOfficialEnd = true;
+      abortedBeforeOfficialEnd = true;
+    }
+    triggerSharedAbort("episode-limit");
+  };
+  const onExternalAbort = () => {
+    // Synchronously latch pre-end cancellation (post-result cleanup keeps officialMatchEndObserved=true).
+    if (!officialMatchEndObserved) abortedBeforeOfficialEnd = true;
+    triggerSharedAbort("manual-stop");
+  };
   const onProcessSignal = () => {
     log("[arena] interrupted by signal — stopping all Arena clients and agents");
+    if (!officialMatchEndObserved) abortedBeforeOfficialEnd = true;
     triggerSharedAbort("manual-stop");
   };
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
@@ -1298,31 +1346,35 @@ export async function runArenaEval(options: RunArenaEvalOptions): Promise<ArenaM
     const arenaMapName = ARENA_MAP_NAMES[arenaMap] ?? `Arena #${arenaMap}`;
     log(`[arena] ALL 6 COMBATANTS VERIFIED IN ${arenaMapName} (map ${arenaMap}) — starting match ${matchId}!`);
 
-    // 4) Run all 6 AI drivers concurrently inside the Arena under a shared budget & abort controller.
+    // 4) Run all 6 AI drivers concurrently inside the Arena under a shared budget, deadline & abort controller.
     const observedEnds: ObservedArenaEnd[] = [];
     const rosterChecks = new Map<string, ArenaRosterVerification>();
     const prematureSeatStops: string[] = [];
     const endedMembers = new Set<string>();
-    let officialMatchEndObserved = false;
-    let abortedBeforeOfficialEnd = false;
     let graceTimer: ReturnType<typeof setTimeout> | null = null;
     const matchEndGraceMs = options.matchEndGraceMs ?? DEFAULT_MATCH_END_GRACE_MS;
 
-    const triggerEarlyMatchStop = (reason: string) => {
-      if (!officialMatchEndObserved) abortedBeforeOfficialEnd = true;
-      triggerSharedAbort(reason);
-    };
+    // Shared match-wide deadline so all 6 seats stop together on timeout (no 2v3 after staggered expiry).
+    const matchDeadlineTimer = setTimeout(() => {
+      if (!officialMatchEndObserved && !sharedAbort.signal.aborted) {
+        log(`[arena] shared match deadline reached (${(maxDurationMs / 60_000).toFixed(1)}m) — stopping all 6 seats`);
+        triggerMatchTimeout();
+      }
+    }, maxDurationMs);
 
-    const recordRosterCheck = (member: string, check: ArenaRosterVerification | undefined) => {
+    const recordRosterCheck = (
+      member: string,
+      check: ArenaRosterVerification | undefined,
+      hasTerminalWinner: boolean,
+    ) => {
       if (!check || check.status === "none") return;
+      const isHardViolation = check.status === "foreign-player" || check.status === "faction-mismatch";
+      // Never promote a non-terminal snapshot's roster into `verified`; always preserve hard violations.
+      if (!hasTerminalWinner && !isHardViolation) return;
       const prev = rosterChecks.get(member);
       if (prev && (prev.status === "foreign-player" || prev.status === "faction-mismatch")) return;
-      if (
-        !prev ||
-        check.status === "foreign-player" ||
-        check.status === "faction-mismatch" ||
-        check.status === "verified"
-      ) {
+      if (!prev || isHardViolation || check.status === "verified" || check.status === "missing-rows") {
+        if (prev?.status === "verified" && check.status === "missing-rows") return;
         rosterChecks.set(member, check);
       }
     };
@@ -1395,11 +1447,14 @@ export async function runArenaEval(options: RunArenaEvalOptions): Promise<ArenaM
             externalSignal: sharedAbort.signal,
             ...(shouldRecord ? { autoRecord: options.autoRecord, autoRecordHub } : {}),
             onArenaMatchEnd: (info) => {
-              recordRosterCheck(c.member.member, info.roster);
-              // If an active seat already dropped or early stop fired before official match end,
-              // do NOT treat a racing late callback as a clean match completion.
+              const hasTerminalWinner =
+                info.winnerFaction === 0 || info.winnerFaction === 1 || info.winnerFaction === 2;
+              recordRosterCheck(c.member.member, info.roster, hasTerminalWinner);
+              // If an active seat already dropped, timeout expired, or external/early stop fired
+              // before official match end, do NOT treat a racing late callback as a clean completion.
               if (
                 abortedBeforeOfficialEnd ||
+                timedOutBeforeOfficialEnd ||
                 prematureSeatStops.length > 0 ||
                 clientExitErrors.length > 0 ||
                 (sharedAbort.signal.aborted && abortReason !== "arena-match-end")
@@ -1433,7 +1488,9 @@ export async function runArenaEval(options: RunArenaEvalOptions): Promise<ArenaM
               }
             },
             onArenaFinalSnapshot: (info) => {
-              recordRosterCheck(c.member.member, info.roster);
+              const hasTerminalWinner =
+                info.winnerFaction === 0 || info.winnerFaction === 1 || info.winnerFaction === 2;
+              recordRosterCheck(c.member.member, info.roster, hasTerminalWinner);
             },
             drivers,
             log: (line) => log(`[${c.member.member}] ${line}`),
@@ -1442,21 +1499,25 @@ export async function runArenaEval(options: RunArenaEvalOptions): Promise<ArenaM
           const wf = summary.score.metrics.arenaWinnerFaction;
           const sawOfficialEnd = wf === 0 || wf === 1 || wf === 2;
           const endReason = summary.run.endReason ?? "";
-          if (sawOfficialEnd && !abortedBeforeOfficialEnd && prematureSeatStops.length === 0 && clientExitErrors.length === 0) {
+          const alreadyStoppedBeforeEnd =
+            abortedBeforeOfficialEnd ||
+            timedOutBeforeOfficialEnd ||
+            prematureSeatStops.length > 0 ||
+            clientExitErrors.length > 0 ||
+            (sharedAbort.signal.aborted && abortReason !== "arena-match-end");
+          // NEVER allow a returned summary during post-cancel unwind to undo latched pre-end cancellation!
+          if (sawOfficialEnd && !alreadyStoppedBeforeEnd) {
             officialMatchEndObserved = true;
           }
-          const isPostResultOrExpectedStop =
-            officialMatchEndObserved ||
-            sawOfficialEnd ||
-            sharedAbort.signal.aborted ||
-            endReason === "goal-complete" ||
-            endReason === "episode-limit" ||
-            endReason === "arena-match-end";
-          if (!isPostResultOrExpectedStop) {
-            if (endReason === "max-cost" || endReason === "manual-stop") {
+          if (!officialMatchEndObserved && !sawOfficialEnd && !alreadyStoppedBeforeEnd) {
+            if (endReason === "episode-limit") {
+              // First pre-result timeout latches match-wide timeout and cancels all 5 remaining seats immediately.
+              log(`[arena] ${c.member.character} reached episode-limit before match end — stopping all remaining seats`);
+              triggerMatchTimeout();
+            } else if (endReason === "max-cost" || endReason === "manual-stop") {
               log(`[arena] ${c.member.character} stopped early (${endReason}) — stopping remaining seats`);
               triggerEarlyMatchStop(endReason);
-            } else {
+            } else if (endReason !== "goal-complete" && endReason !== "arena-match-end") {
               // ANY active seat exiting before official match end (e.g., max-turns, idle-limit, driver-error,
               // completed, stub-complete) turns the 3v3 into an invalid 2v3 — abort all remaining paid seats!
               const detail = `${c.member.character} (${c.member.member}): ${endReason || "ended-early"}`;
@@ -1480,6 +1541,7 @@ export async function runArenaEval(options: RunArenaEvalOptions): Promise<ArenaM
       }),
     );
 
+    clearTimeout(matchDeadlineTimer);
     if (graceTimer) {
       clearTimeout(graceTimer);
       graceTimer = null;
@@ -1511,9 +1573,8 @@ export async function runArenaEval(options: RunArenaEvalOptions): Promise<ArenaM
       prematureSeatStops,
       clientExitErrors,
       abortReason,
-      abortedBeforeOfficialEnd:
-        abortedBeforeOfficialEnd ||
-        (!officialMatchEndObserved && (abortReason === "manual-stop" || abortReason === "max-cost")),
+      abortedBeforeOfficialEnd,
+      timedOutBeforeOfficialEnd,
     });
 
     const matchDir = join(evalsDir(options.home), "arena-matches", matchId);
