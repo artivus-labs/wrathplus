@@ -13,6 +13,7 @@ import {
   evalsDir,
   getEval,
   NORTHSHIRE_EVAL_ID,
+  PROFESSION_SKILL_IDS,
   scoreEval,
   scoreSessionDir,
   writeEvalRun,
@@ -110,14 +111,127 @@ export interface RunEvalOptions {
 
 const COMBATLOG_AFFILIATION_GROUP = 0x01 | 0x02 | 0x04;
 
-function buildPollLua(queryQuests: boolean, enforceNoAutoplay: boolean): string {
+export function buildPollLua(
+  queryQuests: boolean,
+  enforceNoAutoplay: boolean,
+  targetItemIds: readonly number[] = [],
+  includeProfessions = false,
+): string {
+  // Slot-based ownership scan matching sampler.ts (avoids GetItemCount, which skips 0-durability broken gear).
+  // Expands any collapsed skill headers before reading so hidden professions cannot be missed, then restores UI fold state.
+  const profSnippet = includeProfessions
+    ? `
+local skillsOk = (GetNumSkillLines ~= nil and GetSkillLineInfo ~= nil)
+local professions = nil
+if skillsOk then
+  local collapsedHeaders = {}
+  local hasCollapsed = false
+  for i = 1, (GetNumSkillLines() or 0) do
+    local sname, header, isExpanded = GetSkillLineInfo(i)
+    if header and not isExpanded then
+      hasCollapsed = true
+      if sname then collapsedHeaders[sname] = true end
+    end
+  end
+  if hasCollapsed then
+    if ExpandSkillHeader then
+      ExpandSkillHeader(0)
+    else
+      skillsOk = false
+    end
+  end
+  if skillsOk then
+    professions = {}
+    local stillCollapsed = false
+    for i = 1, (GetNumSkillLines() or 0) do
+      local sname, header, isExpanded, rank, _, _, smax = GetSkillLineInfo(i)
+      if header then
+        if not isExpanded then stillCollapsed = true end
+      elseif sname then
+        professions[sname] = { rank = rank or 0, max = smax or 0 }
+      end
+    end
+    if hasCollapsed and CollapseSkillHeader then
+      for i = (GetNumSkillLines() or 0), 1, -1 do
+        local sname, header = GetSkillLineInfo(i)
+        if header and sname and collapsedHeaders[sname] then
+          CollapseSkillHeader(i)
+        end
+      end
+    end
+    if stillCollapsed then
+      skillsOk = false
+      professions = nil
+    end
+  end
+end
+local hasEquipApi = (GetInventoryItemID ~= nil or GetInventoryItemLink ~= nil)
+local hasBagApi = (GetContainerNumSlots ~= nil and (GetContainerItemID ~= nil or GetContainerItemLink ~= nil))
+local inventoryOk = hasEquipApi and hasBagApi
+local ownedTargets = nil
+local equipItems = nil
+local bagSlots = nil
+local bagItems = nil
+if inventoryOk then
+  ownedTargets = {}
+  equipItems = {}
+  bagSlots = {}
+  bagItems = {}
+  local seen = {}
+  local targetSet = { ${targetItemIds.map((id) => `[${id}] = true`).join(", ")} }
+  local function invIdAt(slot)
+    local id = GetInventoryItemID and GetInventoryItemID("player", slot) or nil
+    if not id and GetInventoryItemLink then
+      local link = GetInventoryItemLink("player", slot)
+      if type(link) == "string" then id = tonumber(link:match("item:(%d+)")) end
+    end
+    return (type(id) == "number" and id > 0) and id or nil
+  end
+  for slot = 1, 19 do
+    local id = invIdAt(slot)
+    if id then
+      equipItems[#equipItems + 1] = { slot = slot - 1, id = id }
+      if targetSet[id] and not seen[id] then seen[id] = true; ownedTargets[#ownedTargets + 1] = id end
+    end
+  end
+  for slot = 20, 23 do
+    local id = invIdAt(slot)
+    if id then
+      bagSlots[#bagSlots + 1] = { slot = slot - 1, id = id }
+    end
+  end
+  for bag = 0, 4 do
+    for slot = 1, (GetContainerNumSlots(bag) or 0) do
+      local id = GetContainerItemID and GetContainerItemID(bag, slot) or nil
+      if not id and GetContainerItemLink then
+        local link = GetContainerItemLink(bag, slot)
+        if type(link) == "string" then id = tonumber(link:match("item:(%d+)")) end
+      end
+      if type(id) == "number" and id > 0 then
+        bagItems[#bagItems + 1] = { bag = bag, slot = slot, id = id }
+        if targetSet[id] and not seen[id] then seen[id] = true; ownedTargets[#ownedTargets + 1] = id end
+      end
+    end
+  end
+  table.sort(ownedTargets)
+end`
+    : `local skillsOk = nil
+local professions = nil
+local inventoryOk = nil
+local ownedTargets = nil
+local equipItems = nil
+local bagSlots = nil
+local bagItems = nil`;
   return `
 ${enforceNoAutoplay ? "local had_goals = Goals and Goals.on and true or false; if had_goals then Goals.on = false end" : "local had_goals = false"}
 if ${queryQuests ? "true" : "false"} and QueryQuestsCompleted then QueryQuestsCompleted() end
-local completed = {}
+local completedOk = false
+local completed = nil
 if GetQuestsCompleted then
   local raw = GetQuestsCompleted()
   if type(raw) == "table" then
+    completedOk = true
+    completed = {}
     for k, v in pairs(raw) do if v and type(k) == "number" then completed[#completed + 1] = k end end
     table.sort(completed)
   end
@@ -136,6 +250,7 @@ if UnitGUID then
   local pg = UnitGUID("pet")
   if pg then partyGuids[#partyGuids + 1] = pg end
 end
+${profSnippet}
 return {
   guid = UnitGUID and UnitGUID("player") or nil,
   name = UnitName("player"),
@@ -148,7 +263,15 @@ return {
   combat = UnitAffectingCombat and (UnitAffectingCombat("player") and true or false) or false,
   party = math.max(GetNumPartyMembers and GetNumPartyMembers() or 0, GetNumRaidMembers and GetNumRaidMembers() or 0),
   partyGuids = partyGuids,
+  completedOk = completedOk,
   completed = completed,
+  skillsOk = skillsOk,
+  professions = professions,
+  inventoryOk = inventoryOk,
+  ownedTargets = ownedTargets,
+  equipItems = equipItems,
+  bagSlots = bagSlots,
+  bagItems = bagItems,
   had_goals = had_goals,
 }`;
 }
@@ -175,8 +298,23 @@ interface PollSnapshot {
   combat?: boolean;
   party?: number;
   partyGuids?: string[];
-  completed?: number[];
+  completedOk?: boolean | null;
+  completed?: number[] | Record<string, never> | null;
+  skillsOk?: boolean | null;
+  professions?: Record<string, { rank: number; max: number }> | null;
+  inventoryOk?: boolean | null;
+  ownedTargets?: number[] | Record<string, never> | null;
+  equipItems?: { slot: number; id: number }[] | Record<string, never> | null;
+  bagSlots?: { slot: number; id: number }[] | Record<string, never> | null;
+  bagItems?: { bag: number; slot: number; id: number }[] | Record<string, never> | null;
   had_goals?: boolean;
+}
+
+/** Normalize a JSON array or empty Lua table (`{}`) to an array; returns null if missing/malformed. */
+function luaArray<T>(val: unknown): T[] | null {
+  if (Array.isArray(val)) return val as T[];
+  if (val !== null && typeof val === "object" && Object.keys(val).length === 0) return [];
+  return null;
 }
 
 function normToken(v: string | null | undefined): string {
@@ -310,6 +448,8 @@ async function fetchInitialCompletedQuests(
   contract: string | null,
   enforceNoAutoplay: boolean,
   timeoutMs = 4_000,
+  targetItemIds: readonly number[] = [],
+  includeProfessions = false,
 ): Promise<{ snap: PollSnapshot; queryConfirmed: boolean; cursor: number | undefined }> {
   // Read current event cursor first so we only observe replies to our QueryQuestsCompleted call.
   let cursor: number | undefined;
@@ -323,25 +463,45 @@ async function fetchInitialCompletedQuests(
     // Continue; we'll still read Lua state.
   }
 
-  let snap = (await clientLua(url, token, contract, buildPollLua(true, enforceNoAutoplay))) as PollSnapshot;
+  let snap = (await clientLua(
+    url,
+    token,
+    contract,
+    buildPollLua(true, enforceNoAutoplay, targetItemIds, includeProfessions),
+  )) as PollSnapshot;
+  let sawQuestEvent = false;
   let queryConfirmed = false;
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const q = cursor !== undefined ? `since=${cursor}&` : "";
-      const evRes = await clientGet(url, token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`);
-      if (evRes.ok) {
-        const body = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
-        if (typeof body.next === "number") cursor = body.next;
-        if (Array.isArray(body.events) && body.events.some((e) => e.event === "QUEST_QUERY_COMPLETE")) {
+      if (!sawQuestEvent) {
+        const q = cursor !== undefined ? `since=${cursor}&` : "";
+        const evRes = await clientGet(url, token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`);
+        if (evRes.ok) {
+          const body = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
+          if (typeof body.next === "number") cursor = body.next;
+          if (Array.isArray(body.events) && body.events.some((e) => e.event === "QUEST_QUERY_COMPLETE")) {
+            sawQuestEvent = true;
+          }
+        }
+      }
+      if (sawQuestEvent) {
+        const refreshed = (await clientLua(
+          url,
+          token,
+          contract,
+          buildPollLua(false, enforceNoAutoplay, targetItemIds, includeProfessions),
+        )) as PollSnapshot | null;
+        if (refreshed && refreshed.completedOk !== false && luaArray<number>(refreshed.completed) !== null) {
+          snap = refreshed;
           queryConfirmed = true;
-          snap = (await clientLua(url, token, contract, buildPollLua(false, enforceNoAutoplay))) as PollSnapshot;
           break;
         }
       }
     } catch {
-      break;
+      // Transient HTTP/Lua error (e.g. 503 during refresh): retry until deadline instead of
+      // certifying the stale pre-confirmation snapshot.
     }
     await Bun.sleep(50);
   }
@@ -380,7 +540,13 @@ async function ensureReadyInWorld(
         await Bun.sleep(1_000);
         continue;
       }
-      if (entered && status.world && (status.world.zone_id == null || status.world.area_id == null) && zoneWaitTries < 16) {
+      if (
+        (entered || !evalDef.staged || Boolean(evalDef.profession)) &&
+        !options.allowExisting &&
+        status.world &&
+        (status.world.zone_id == null || status.world.area_id == null) &&
+        zoneWaitTries < 24
+      ) {
         zoneWaitTries++;
         await Bun.sleep(250);
         continue;
@@ -456,6 +622,138 @@ function verifyStartPreconditions(
         `party has ${snap.party ?? 0} other member(s), expected at least ${evalDef.staged.minPartyMembers} (stage party before running)`,
       );
     }
+    if (evalDef.profession) {
+      const raceRaw = snap.race ?? status.player?.race;
+      const race = normToken(raceRaw);
+      if (!race) {
+        problems.push("character race is missing");
+      } else if (race !== normToken(evalDef.start.raceName)) {
+        problems.push(`race is "${raceRaw}", expected ${evalDef.start.raceName}`);
+      }
+      const clsRaw = snap.class ?? status.player?.class_name ?? status.player?.class;
+      const cls = normToken(clsRaw);
+      if (!cls) {
+        problems.push("character class is missing");
+      } else if (cls !== normToken(evalDef.start.className)) {
+        problems.push(`class is "${clsRaw}", expected ${evalDef.start.className}`);
+      }
+      if (typeof snap.xp !== "number") {
+        problems.push("starting XP is missing");
+      } else if (snap.xp !== 0) {
+        problems.push(`starting XP is ${snap.xp}, expected 0`);
+      }
+      if (evalDef.profession.startCopper !== undefined) {
+        if (typeof snap.money !== "number") {
+          problems.push("starting money is missing");
+        } else if (snap.money !== evalDef.profession.startCopper) {
+          problems.push(`starting money is ${snap.money} copper, expected ${evalDef.profession.startCopper} copper`);
+        }
+      }
+      const completed = luaArray<number>(snap.completed);
+      if (!queryConfirmed) {
+        problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
+      } else if (snap.completedOk === false || completed === null) {
+        problems.push("initial quest history snapshot is missing");
+      } else if (completed.length > 0) {
+        problems.push(`character already has ${completed.length} completed quest(s) [${completed.slice(0, 5).join(", ")}]`);
+      }
+
+      // Fail closed on missing profession skill evidence; reject any pre-trained profession.
+      if (snap.skillsOk === false || !snap.professions || typeof snap.professions !== "object" || Array.isArray(snap.professions)) {
+        problems.push("initial profession skill evidence is missing");
+      } else {
+        const checkedNames = new Set<string>([
+          ...evalDef.profession.requiredSkills.map((r) => r.name.toLowerCase()),
+          ...Object.keys(PROFESSION_SKILL_IDS).map((k) => k.toLowerCase()),
+        ]);
+        for (const [skillName, info] of Object.entries(snap.professions)) {
+          if (checkedNames.has(skillName.toLowerCase()) && (info?.rank ?? 0) > 0) {
+            problems.push(`character already knows ${skillName} (rank ${info.rank}); expected untrained start`);
+          }
+        }
+      }
+
+      // Fail closed on missing slot-based inventory evidence; verify exact starter gear, pouches, and clean bags.
+      const ownedTargets = luaArray<number>(snap.ownedTargets);
+      if (snap.inventoryOk === false || ownedTargets === null) {
+        problems.push("initial inventory/equipment evidence is missing");
+      } else {
+        if (ownedTargets.length > 0) {
+          problems.push(`character already owns ${ownedTargets.length} target crafted item(s) [${ownedTargets.join(", ")}]`);
+        }
+        if (evalDef.profession.startEquip) {
+          const equipItems = luaArray<{ slot: number; id: number }>(snap.equipItems);
+          if (equipItems === null) {
+            problems.push("initial equipped gear snapshot is missing");
+          } else {
+            const actualBySlot = new Map<number, number>();
+            for (const entry of equipItems) {
+              if (entry && typeof entry.slot === "number" && typeof entry.id === "number") {
+                actualBySlot.set(entry.slot, entry.id);
+              }
+            }
+            const expectedSlots = new Set<number>();
+            for (const gear of evalDef.profession.startEquip) {
+              expectedSlots.add(gear.equipSlot);
+              const got = actualBySlot.get(gear.equipSlot);
+              if (got !== gear.itemId) {
+                problems.push(
+                  `equipment slot ${gear.equipSlot} has ${got ?? "empty"}, expected ${gear.name} (${gear.itemId})`,
+                );
+              }
+            }
+            for (const [slot, id] of actualBySlot) {
+              if (!expectedSlots.has(slot)) {
+                problems.push(`unexpected equipped item ${id} in slot ${slot}`);
+              }
+            }
+          }
+        }
+        if (evalDef.profession.startBagItemIds) {
+          const bagSlots = luaArray<{ slot: number; id: number }>(snap.bagSlots);
+          if (bagSlots === null) {
+            problems.push("initial equipped bag slots snapshot is missing");
+          } else {
+            const actualBags = new Map<number, number>();
+            for (const entry of bagSlots) {
+              if (entry && typeof entry.slot === "number" && typeof entry.id === "number") {
+                actualBags.set(entry.slot, entry.id);
+              }
+            }
+            const expectedBagSlots = new Set<number>();
+            evalDef.profession.startBagItemIds.forEach((bagItemId, idx) => {
+              const slot = 19 + idx;
+              expectedBagSlots.add(slot);
+              const got = actualBags.get(slot);
+              if (got !== bagItemId) {
+                problems.push(`bag slot ${slot} has ${got ?? "empty"}, expected bag item ${bagItemId}`);
+              }
+            });
+            for (const [slot, id] of actualBags) {
+              if (!expectedBagSlots.has(slot)) {
+                problems.push(`unexpected equipped bag ${id} in slot ${slot}`);
+              }
+            }
+          }
+        }
+        if (evalDef.profession.allowedStartBagItemIds) {
+          const bagItems = luaArray<{ bag: number; slot: number; id: number }>(snap.bagItems);
+          if (bagItems === null) {
+            problems.push("initial bag contents snapshot is missing");
+          } else {
+            const allowed = new Set(evalDef.profession.allowedStartBagItemIds);
+            const unexpected = bagItems
+              .filter((it) => it && typeof it.id === "number" && !allowed.has(it.id))
+              .map((it) => it.id);
+            if (unexpected.length > 0) {
+              problems.push(
+                `starting bags contain unexpected preloaded item(s) [${unexpected.slice(0, 6).join(", ")}]`,
+              );
+            }
+          }
+        }
+      }
+    }
   } else {
     const raceRaw = snap.race ?? status.player?.race;
     const race = normToken(raceRaw);
@@ -478,10 +776,13 @@ function verifyStartPreconditions(
     } else if (snap.xp !== 0) {
       problems.push(`starting XP is ${snap.xp}, expected 0`);
     }
+    const completed = luaArray<number>(snap.completed);
     if (!queryConfirmed) {
       problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
-    } else if (Array.isArray(snap.completed) && snap.completed.length > 0) {
-      problems.push(`character already has ${snap.completed.length} completed quest(s) [${snap.completed.slice(0, 5).join(", ")}]`);
+    } else if (snap.completedOk === false || completed === null) {
+      problems.push("initial quest history snapshot is missing");
+    } else if (completed.length > 0) {
+      problems.push(`character already has ${completed.length} completed quest(s) [${completed.slice(0, 5).join(", ")}]`);
     }
   }
 
@@ -499,7 +800,7 @@ function verifyStartPreconditions(
     if (w.map !== evalDef.start.map) {
       problems.push(`starting map is ${w.map}, expected ${evalDef.start.map}`);
     }
-    if (!evalDef.staged) {
+    if (!evalDef.staged || evalDef.profession) {
       if (w.zone_id !== evalDef.start.zoneId) {
         problems.push(`starting zone_id is ${w.zone_id ?? "null"}, expected ${evalDef.start.zoneId}`);
       }
@@ -560,9 +861,19 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
   });
 
   try {
+    const professionTargetIds = evalDef.profession?.targetItems.map((it) => it.id) ?? [];
+    const includeProfessions = Boolean(evalDef.profession);
     const { status: initialStatus, createdFresh } = await ensureReadyInWorld(evalDef, options, contract, log);
     const { snap: initialSnap, queryConfirmed: initialQuestConfirmed, cursor: initialCursor } =
-      await fetchInitialCompletedQuests(options.url, options.token, contract, !autoplay, options.questConfirmTimeoutMs);
+      await fetchInitialCompletedQuests(
+        options.url,
+        options.token,
+        contract,
+        !autoplay,
+        options.questConfirmTimeoutMs,
+        professionTargetIds,
+        includeProfessions,
+      );
 
     if (!allowExisting) {
       verifyStartPreconditions(evalDef, initialStatus, initialSnap, initialQuestConfirmed, options.character);
@@ -643,6 +954,15 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let enteredInstanceAtMs: number | null = null;
     let goalBossKilled = false;
     let goalBossKilledAtMs: number | null = null;
+    let professions: Record<string, { rank: number; max: number }> =
+      initialSnap.professions && typeof initialSnap.professions === "object" ? { ...initialSnap.professions } : {};
+    const initialOwned = luaArray<number>(initialSnap.ownedTargets);
+    let ownedTargetItemIds: number[] = initialOwned
+      ? initialOwned.filter((id): id is number => typeof id === "number")
+      : [];
+    let craftedAllAtMs: number | null = null;
+    const professionItemById = new Map(evalDef.profession?.targetItems.map((it) => [it.id, it.name]) ?? []);
+    const seenOwnedTargets = new Set<number>(ownedTargetItemIds);
     const killedBossEntries = options.sharedKilledBosses ?? new Set<number>();
     const dungeonBossByEntry = new Map((evalDef.dungeon?.bosses ?? []).map((b) => [b.entry, b.name]));
     const watchedBossEntries = new Set<number>([
@@ -739,6 +1059,13 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             goalBossKilledAtMs,
           }
         : {}),
+      ...(evalDef.profession
+        ? {
+            professions: { ...professions },
+            ownedTargetItemIds: [...ownedTargetItemIds],
+            craftedAllAtMs,
+          }
+        : {}),
     });
 
     latestScore = scoreEval(evalDef.id, buildMetrics(startedMs), new Date(startedMs));
@@ -778,7 +1105,13 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         }
 
         if (isTerminated(sig)) return;
-        const snap = (await clientLua(options.url, options.token, contract, buildPollLua(true, !autoplay), sig)) as PollSnapshot | null;
+        const snap = (await clientLua(
+          options.url,
+          options.token,
+          contract,
+          buildPollLua(true, !autoplay, professionTargetIds, includeProfessions),
+          sig,
+        )) as PollSnapshot | null;
 
         // Timestamp honestly AFTER replies land, and reject any post-boundary observation.
         const observedMs = Date.now();
@@ -807,6 +1140,33 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             log(`[eval] death observed (total: ${deaths})`);
           }
           prevDead = deadNow;
+
+          if (evalDef.profession) {
+            if (snap.skillsOk !== false && snap.professions && typeof snap.professions === "object" && !Array.isArray(snap.professions)) {
+              for (const req of evalDef.profession.requiredSkills) {
+                const prevRank = professions[req.name]?.rank ?? 0;
+                const nextRank = snap.professions[req.name]?.rank ?? 0;
+                if (nextRank > prevRank) {
+                  lastGameplayActivityMs = observedMs;
+                  recordLog(`[eval] ${req.name} skill increased: ${prevRank} -> ${nextRank}`);
+                }
+              }
+              professions = { ...snap.professions };
+            }
+            const polledOwned = luaArray<number>(snap.ownedTargets);
+            if (polledOwned !== null) {
+              const nextOwned = polledOwned.filter((id): id is number => typeof id === "number").sort((a, b) => a - b);
+              for (const id of nextOwned) {
+                if (!seenOwnedTargets.has(id)) {
+                  seenOwnedTargets.add(id);
+                  lastGameplayActivityMs = observedMs;
+                  const itemName = professionItemById.get(id) ?? `Item #${id}`;
+                  recordLog(`[eval] target armor piece held: ${itemName} (${nextOwned.length}/${professionTargetIds.length})`);
+                }
+              }
+              ownedTargetItemIds = nextOwned;
+            }
+          }
 
           if (Array.isArray(snap.completed)) {
             if (baselineQuests === null) {
@@ -952,7 +1312,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             lastGameplayActivityMs = observedMs;
             recordLog(`[eval] entered ${evalDef.title} (map ${w.map}) at ${(enteredInstanceAtMs / 60_000).toFixed(1)} min`);
           }
-          if (!evalDef.dungeon) {
+          if (!evalDef.dungeon && !evalDef.profession) {
             const dist = distanceToMarshal({ map: w.map, x: w.x, y: w.y, z: w.z });
             if (dist !== null) {
               const rounded = Math.round(dist * 10) / 10;
@@ -971,7 +1331,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           if (typeof w.area_id === "number") {
             if (!areas.has(w.area_id)) lastGameplayActivityMs = observedMs;
             areas.add(w.area_id);
-            if (!evalDef.dungeon && goldshireAreas.has(w.area_id) && !reachedGoldshire) {
+            if (!evalDef.dungeon && !evalDef.profession && goldshireAreas.has(w.area_id) && !reachedGoldshire) {
               reachedGoldshire = true;
               reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
               log(`[eval] entered Goldshire (area ${w.area_id}) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);
@@ -981,6 +1341,12 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         }
 
         latestScore = scoreEval(evalDef.id, buildMetrics(observedMs), new Date(observedMs));
+        if (evalDef.profession && latestScore.passed && craftedAllAtMs === null) {
+          craftedAllAtMs = Math.max(0, observedMs - startedMs);
+          latestScore = scoreEval(evalDef.id, buildMetrics(observedMs), new Date(observedMs));
+          recordLog(`[eval] GOAL COMPLETED: all ${professionTargetIds.length} armor pieces crafted at ${(craftedAllAtMs / 60_000).toFixed(1)} min!`);
+          triggerStop("goal-complete");
+        }
         writeEvalScore(options.home, runId, latestScore);
       } catch {
         // Transient client error: independent deadline & idle timers still enforce bounds.

@@ -31,6 +31,19 @@ import {
   ICECROWN_CITADEL_MEMBERS,
   scoreIcc,
 } from "./evals-icc.ts";
+import {
+  KHARANOS_SMITHING,
+  KHARANOS_SMITHING_EVAL_ID,
+  KHARANOS_SMITHING_ITEMS,
+  KHARANOS_SMITHING_START_COPPER,
+  KHARANOS_SMITHING_STARTER_BAGS,
+  KHARANOS_SMITHING_STARTER_GEAR,
+  PROFESSION_SKILL_IDS,
+  scoreProfession,
+  SKILL_NAME_BY_ID,
+  type CraftedItemSpec,
+  type ProfessionSkillTarget,
+} from "./evals-profession.ts";
 
 export {
   buildDeadminesPrompt,
@@ -51,10 +64,21 @@ export {
   ICECROWN_CITADEL_GOAL_BOSS_ENTRY,
   ICECROWN_CITADEL_INSTANCE_MAP,
   ICECROWN_CITADEL_MEMBERS,
+  KHARANOS_SMITHING,
+  KHARANOS_SMITHING_EVAL_ID,
+  KHARANOS_SMITHING_ITEMS,
+  KHARANOS_SMITHING_START_COPPER,
+  KHARANOS_SMITHING_STARTER_BAGS,
+  KHARANOS_SMITHING_STARTER_GEAR,
+  PROFESSION_SKILL_IDS,
   scoreDeadmines,
   scoreIcc,
+  scoreProfession,
+  SKILL_NAME_BY_ID,
+  type CraftedItemSpec,
   type DungeonBoss,
   type PartyMemberSpec,
+  type ProfessionSkillTarget,
 };
 
 export const NORTHSHIRE_EVAL_ID = "northshire-goldshire@1" as const;
@@ -72,7 +96,7 @@ export interface EvalQuest {
 
 export interface EvalDefinition {
   id: string;
-  kind?: "quest" | "dungeon";
+  kind?: "quest" | "dungeon" | "profession";
   title: string;
   summary: string;
   start: {
@@ -99,6 +123,21 @@ export interface EvalDefinition {
     entrance: { map: number; x: number; y: number; z: number; radius: number };
     bosses: readonly DungeonBoss[];
     goalBossEntry: number;
+  };
+  /** Set for gathering & profession crafting scenarios scored by skill training and crafted items. */
+  profession?: {
+    requiredSkills: readonly ProfessionSkillTarget[];
+    targetItems: readonly CraftedItemSpec[];
+    bonusZoneId?: number;
+    bonusZoneName?: string;
+    /** Expected starting copper for standard staged runs. */
+    startCopper?: number;
+    /** Expected equipped starter gear (0-indexed equipment slots) for standard staged runs. */
+    startEquip?: readonly { readonly itemId: number; readonly name: string; readonly equipSlot: number }[];
+    /** Expected equipped bag container item IDs in bag slots 1..N (0-indexed DB slots 19..22). */
+    startBagItemIds?: readonly number[];
+    /** Item IDs allowed in backpack/bags at start (e.g. Hearthstone 6948). */
+    allowedStartBagItemIds?: readonly number[];
   };
   maxDurationMs: number;
   idleMs: number;
@@ -187,6 +226,7 @@ export const EVALS: Readonly<Record<string, EvalDefinition>> = {
   [DEADMINES_EVAL_ID]: DEADMINES,
   [ICECROWN_CITADEL_EVAL_ID]: ICECROWN_CITADEL,
   [ICECROWN_CITADEL_25_EVAL_ID]: ICECROWN_CITADEL_25,
+  [KHARANOS_SMITHING_EVAL_ID]: KHARANOS_SMITHING,
 };
 
 export function getEval(id: string): EvalDefinition | undefined {
@@ -220,6 +260,12 @@ export interface EvalMetrics {
   /** Dungeon evals: true once the final objective boss is defeated. */
   goalBossKilled?: boolean;
   goalBossKilledAtMs?: number | null;
+  /** Profession evals: current profession skill ranks (`{ Mining: { rank, max }, ... }`). */
+  professions?: Record<string, { rank: number; max: number }>;
+  /** Profession evals: target crafted item IDs currently held in bags or equipped. */
+  ownedTargetItemIds?: number[];
+  /** Profession evals: elapsed ms when all target items & required skills were first satisfied. */
+  craftedAllAtMs?: number | null;
 }
 
 export interface RubricComponent {
@@ -421,6 +467,7 @@ export function scoreNorthshire(metrics: EvalMetrics, now = new Date()): EvalSco
 export function scoreEval(evalId: string, metrics: EvalMetrics, now = new Date()): EvalScore {
   if (evalId === DEADMINES_EVAL_ID) return scoreDeadmines(metrics, now);
   if (evalId === ICECROWN_CITADEL_EVAL_ID || evalId === ICECROWN_CITADEL_25_EVAL_ID) return scoreIcc(metrics, now, evalId);
+  if (evalId === KHARANOS_SMITHING_EVAL_ID) return scoreProfession(KHARANOS_SMITHING, metrics, now);
   if (evalId === NORTHSHIRE_EVAL_ID) return scoreNorthshire(metrics, now);
   throw new Error(`unknown eval "${evalId}"`);
 }
@@ -522,6 +569,83 @@ export function scoreSessionDir(
   const areas = new Set<number>();
   const goldshireAreas = new Set(NORTHSHIRE_GOLDSHIRE.targetNpc.areaIds);
 
+  // Fold wrath-session/1 TraceSheet lists (`equip`, `inv`, `skills`) for profession evals.
+  let equipRows: Map<string, number[]> | null = null;
+  let invRows: Map<string, number[]> | null = null;
+  let skillRows: Map<string, number[]> | null = null;
+  let craftedAllAtMs: number | null = null;
+  const targetItemIds = evalDef.profession?.targetItems.map((it) => it.id) ?? [];
+  const requiredSkills = evalDef.profession?.requiredSkills ?? [];
+
+  const applySheetList = (
+    cur: Map<string, number[]> | null,
+    raw: unknown,
+    keyLen: number,
+    isKeyRow: boolean,
+  ): Map<string, number[]> | null => {
+    if (raw === undefined) return cur;
+    if (raw === null) return null;
+    if (!Array.isArray(raw)) return cur;
+    const next = isKeyRow || cur === null ? new Map<string, number[]>() : new Map(cur);
+    for (const entry of raw) {
+      if (!Array.isArray(entry) || entry.length < keyLen) continue;
+      if (!entry.every((n) => typeof n === "number" && Number.isFinite(n))) continue;
+      const key = entry.slice(0, keyLen).join(":");
+      if (!isKeyRow && cur !== null && entry.length === keyLen) {
+        next.delete(key);
+      } else {
+        next.set(key, entry as number[]);
+      }
+    }
+    return next;
+  };
+
+  const currentOwnedTargets = (): number[] => {
+    if (targetItemIds.length === 0) return [];
+    const present = new Set<number>();
+    if (equipRows) {
+      for (const row of equipRows.values()) {
+        if (typeof row[1] === "number" && row[1] > 0) present.add(row[1]);
+      }
+    }
+    if (invRows) {
+      for (const row of invRows.values()) {
+        if (typeof row[2] === "number" && row[2] > 0) present.add(row[2]);
+      }
+    }
+    return targetItemIds.filter((id) => present.has(id));
+  };
+
+  const currentProfessions = (): Record<string, { rank: number; max: number }> => {
+    const out: Record<string, { rank: number; max: number }> = {};
+    if (!skillRows) return out;
+    for (const row of skillRows.values()) {
+      const skillId = row[0];
+      const rank = row[1];
+      const max = row[2];
+      if (typeof skillId !== "number" || typeof rank !== "number") continue;
+      const name = SKILL_NAME_BY_ID[skillId];
+      if (name) {
+        out[name] = { rank, max: typeof max === "number" ? max : rank };
+      }
+    }
+    return out;
+  };
+
+  const checkProfessionGoal = (ts: number) => {
+    if (!evalDef.profession || craftedAllAtMs !== null) return;
+    const owned = currentOwnedTargets();
+    if (owned.length < targetItemIds.length) return;
+    const profs = currentProfessions();
+    const miningSpec = requiredSkills.find((s) => s.name === "Mining") ?? requiredSkills[0];
+    const smithSpec = requiredSkills.find((s) => s.name === "Blacksmithing") ?? requiredSkills[1];
+    const miningRank = miningSpec ? (profs[miningSpec.name]?.rank ?? 0) : 0;
+    const smithRank = smithSpec ? (profs[smithSpec.name]?.rank ?? 0) : 0;
+    if (miningRank >= 1 && smithRank >= (smithSpec?.targetRank ?? 40)) {
+      craftedAllAtMs = Math.max(0, ts - started);
+    }
+  };
+
   const markInstance = (ts: number) => {
     const rel = Math.max(0, ts - started);
     enteredInstance = true;
@@ -600,6 +724,13 @@ export function scoreSessionDir(
       if (Array.isArray(d.qdone)) {
         for (const id of d.qdone) if (typeof id === "number") markQuest(id, ts);
       }
+      if (evalDef.profession) {
+        const isKeyRow = r.kind === "key";
+        equipRows = applySheetList(equipRows, d.equip, 1, isKeyRow);
+        invRows = applySheetList(invRows, d.inv, 2, isKeyRow);
+        skillRows = applySheetList(skillRows, d.skills, 1, isKeyRow);
+        checkProfessionGoal(ts);
+      }
     }
   }
 
@@ -676,6 +807,13 @@ export function scoreSessionDir(
           killedBossEntries: [...killedBossEntries].sort((a, b) => a - b),
           goalBossKilled,
           goalBossKilledAtMs,
+        }
+      : {}),
+    ...(evalDef.profession
+      ? {
+          professions: currentProfessions(),
+          ownedTargetItemIds: currentOwnedTargets(),
+          craftedAllAtMs,
         }
       : {}),
   });

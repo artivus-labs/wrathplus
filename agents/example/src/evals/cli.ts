@@ -8,6 +8,7 @@ import {
   getEval,
   ICECROWN_CITADEL_25_EVAL_ID,
   ICECROWN_CITADEL_EVAL_ID,
+  KHARANOS_SMITHING_EVAL_ID,
   listEvalRuns,
   NORTHSHIRE_EVAL_ID,
   scoreSessionDir,
@@ -19,11 +20,13 @@ import { parseAutoRecordCli } from "./auto-record.ts";
 import { DEFAULT_CODEX_MODEL } from "./drivers/codex.ts";
 import { formatPartySummary, runPartyEval } from "./party.ts";
 import { EVAL_DRIVERS, runEval } from "./runner.ts";
+import { stageProfessionEval } from "./stage-profession.ts";
 
 const EVAL_USAGE = `Usage:
   bun run agent eval list
-  bun run agent eval score <wrath-session-dir> [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}]
-  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
+  bun run agent eval score <wrath-session-dir> [--eval ${NORTHSHIRE_EVAL_ID}|${KHARANOS_SMITHING_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}]
+  bun run agent eval stage --eval ${KHARANOS_SMITHING_EVAL_ID} --account <EVAL01|SMOKE1|...> --character <Name> [--wrathbench-dir <path>]
+  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${KHARANOS_SMITHING_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                          [--agent <name> | --url <http://127.0.0.1:PORT> --token-file <path>]
                          [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>] [--max-cost-usd <n>]
                          [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
@@ -88,6 +91,38 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
     });
     console.log(`Character: ${character?.name ?? "?"}  |  Tool calls: ${toolCalls}`);
     console.log(formatScoreTable(score));
+    return;
+  }
+
+  if (sub === "stage") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        eval: { type: "string" },
+        account: { type: "string" },
+        character: { type: "string" },
+        "wrathbench-dir": { type: "string" },
+        "db-container": { type: "string" },
+        "soap-url": { type: "string" },
+        "module-url": { type: "string" },
+      },
+      allowPositionals: false,
+    });
+    const evalId = values.eval ?? KHARANOS_SMITHING_EVAL_ID;
+    if (!values.account || !values.character) {
+      throw new Error("pass --account <ACC> and --character <Name>");
+    }
+    const repoRoot = resolve(import.meta.dir, "..", "..", "..", "..");
+    const wbDirRaw = values["wrathbench-dir"] ?? process.env.WRATHBENCH_DIR ?? join(repoRoot, "..", "WrathBench");
+    await stageProfessionEval({
+      evalId,
+      account: values.account,
+      character: values.character,
+      wrathbenchDir: resolve(wbDirRaw),
+      ...(values["db-container"] ? { dbContainer: values["db-container"] } : {}),
+      ...(values["soap-url"] ? { soapUrl: values["soap-url"] } : {}),
+      ...(values["module-url"] ? { moduleUrl: values["module-url"] } : {}),
+    });
     return;
   }
 

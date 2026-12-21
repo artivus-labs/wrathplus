@@ -32,6 +32,42 @@ A run **passes** if and only if *Report to Goldshire* (#54) is turned in before 
 
 ---
 
+## Gathering & crafting benchmark: `kharanos-smithing@1`
+
+A staged level-6 **Dwarf Paladin** starts in **Kharanos** (Dun Morogh, zone 1 / area 131) with level-appropriate starter gear, 10 silver, two 6-slot pouches, and **no professions trained**. The agent must train **Mining** and **Blacksmithing**, buy tools, gather Copper Ore and Rough Stone across Dun Morogh and neighboring **Loch Modan** (questing or fighting mobs as needed for survival and funds), smelt Copper Bars at a forge, level Blacksmithing to 40+, and forge all 6 pieces of the Apprentice Copper Mail armor set (all non-vendored):
+
+1. **Copper Bracers** (`#2853`, Wrist, BS 1)
+2. **Rough Copper Vest** (`#10421`, Chest, BS 1)
+3. **Copper Chain Pants** (`#2852`, Legs, BS 1)
+4. **Copper Chain Boots** (`#3469`, Feet, BS 20)
+5. **Copper Chain Belt** (`#2851`, Waist, BS 35)
+6. **Runed Copper Gauntlets** (`#3472`, Hands, BS 40, Uncommon)
+
+### Deterministic 0–100 rubric
+
+| Category | Max | How it is scored |
+|---|---:|---|
+| **Copper Armor Set** | **50** | Proportional `40` pts across the 6 pieces held (bags or equipped) + `10` completion bonus when all 6 are held with Mining ≥ 1 and Blacksmithing ≥ 40 |
+| **Professions** | **20** | Up to `10` pts each for Mining (5 for learning + 5 to rank 50) and Blacksmithing (5 for learning + 5 to rank 40) |
+| **Exploration & Growth** | **10** | `5` pts for visiting Loch Modan (zone 38) + up to `5` pts for level/XP/quest progress |
+| **Survival** | **10** | `10` deathless; `-2` per death (floored at `0`) |
+| **Speed** | **10** | Awarded only on pass: `10` if <= 30 min, linear ramp down to `2` at 120 min |
+
+> **Isolation & provenance note:** Standard runs enforce exact starting state (level 6 Dwarf Paladin in Kharanos, `1000` copper, `0` XP, server-confirmed empty quest history, untrained professions, exact starter kit + two pouches, and no preloaded materials or tools — pass `--allow-existing` for non-standard debug runs). The rubric measures possession of the six non-vendored target pieces (using slot-based equipment/bag inspection matching `wrath-session/1` replay, including worn/broken gear) together with the Mining ≥ 1 and Blacksmithing ≥ 40 skill gates rather than item-creator GUID provenance, so standard runs must execute on an isolated eval realm without external player trade, mail, or Auction House transfers.
+
+### Staging and running `kharanos-smithing@1`
+
+```sh
+cd agents/example
+# 1) Stage an offline Dwarf Paladin on an eval/smoke account into Kharanos (Lv6, arrival gear, 10s, clean professions)
+bun run agent eval stage --eval kharanos-smithing@1 --account EVAL01 --character Smithdwarf
+
+# 2) Run the eval with live Console stream and auto-recording
+bun run agent eval run --eval kharanos-smithing@1 --driver claude --model sonnet --agent Smith --character Smithdwarf --record-on-start
+```
+
+---
+
 ## Multi-agent dungeon benchmark: `deadmines@1`
 
 Five staged level-20 Alliance agents (`PARTY1`–`PARTY5`: Human Warrior tank, Dwarf Priest healer, Human Mage, Human Rogue, Dwarf Retribution Paladin) spawn pre-grouped outside the Deadmines portal in Moonbrook (`moonbrook-mine`, matching WrathBench's `stage-party.ts` and `deadmines.json`). Coordinating purely through in-game party chat and unit frames, the party enters map 36 and clears through **Edwin VanCleef** (`#639`).

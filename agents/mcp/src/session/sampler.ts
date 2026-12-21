@@ -90,6 +90,98 @@ if UnitGUID then
 end
 local _, raceToken = UnitRace("player")
 local _, classToken = UnitClass("player")
+local equip = {}
+if GetInventoryItemID or GetInventoryItemLink then
+  for slot = 1, 19 do
+    local id = GetInventoryItemID and GetInventoryItemID("player", slot) or nil
+    if not id and GetInventoryItemLink then
+      local link = GetInventoryItemLink("player", slot)
+      if type(link) == "string" then id = tonumber(link:match("item:(%d+)")) end
+    end
+    if type(id) == "number" and id > 0 then
+      equip[#equip + 1] = { slot - 1, id }
+    end
+  end
+end
+local inv = {}
+if GetContainerNumSlots and (GetContainerItemID or GetContainerItemLink) then
+  for bag = 0, 4 do
+    local nslots = GetContainerNumSlots(bag) or 0
+    local wireBag = bag == 0 and 255 or (18 + bag)
+    for slot = 1, nslots do
+      local id = GetContainerItemID and GetContainerItemID(bag, slot) or nil
+      if not id and GetContainerItemLink then
+        local link = GetContainerItemLink(bag, slot)
+        if type(link) == "string" then id = tonumber(link:match("item:(%d+)")) end
+      end
+      if type(id) == "number" and id > 0 then
+        local count = 1
+        if GetContainerItemInfo then
+          local _, c = GetContainerItemInfo(bag, slot)
+          if type(c) == "number" then count = c end
+        end
+        local wireSlot = bag == 0 and (slot + 22) or (slot - 1)
+        if count > 1 then
+          inv[#inv + 1] = { wireBag, wireSlot, id, count }
+        else
+          inv[#inv + 1] = { wireBag, wireSlot, id }
+        end
+      end
+    end
+  end
+end
+local skillMap = {
+  ["First Aid"] = 129, ["Blacksmithing"] = 164, ["Leatherworking"] = 165, ["Alchemy"] = 171,
+  ["Herbalism"] = 182, ["Cooking"] = 185, ["Mining"] = 186, ["Tailoring"] = 197,
+  ["Engineering"] = 202, ["Enchanting"] = 333, ["Fishing"] = 356, ["Skinning"] = 393,
+  ["Jewelcrafting"] = 755, ["Inscription"] = 773,
+}
+local skills = nil
+if GetNumSkillLines and GetSkillLineInfo then
+  local collapsedHeaders = {}
+  local hasCollapsed = false
+  for i = 1, (GetNumSkillLines() or 0) do
+    local sname, header, isExpanded = GetSkillLineInfo(i)
+    if header and not isExpanded then
+      hasCollapsed = true
+      if sname then collapsedHeaders[sname] = true end
+    end
+  end
+  local canReadAll = true
+  if hasCollapsed then
+    if ExpandSkillHeader then
+      ExpandSkillHeader(0)
+    else
+      canReadAll = false
+    end
+  end
+  if canReadAll then
+    local rows = {}
+    local stillCollapsed = false
+    for i = 1, (GetNumSkillLines() or 0) do
+      local sname, header, isExpanded, rank, _, _, smax = GetSkillLineInfo(i)
+      if header then
+        if not isExpanded then stillCollapsed = true end
+      else
+        local sid = sname and skillMap[sname] or nil
+        if sid then
+          rows[#rows + 1] = { sid, rank or 0, smax or 0 }
+        end
+      end
+    end
+    if hasCollapsed and CollapseSkillHeader then
+      for i = (GetNumSkillLines() or 0), 1, -1 do
+        local sname, header = GetSkillLineInfo(i)
+        if header and sname and collapsedHeaders[sname] then
+          CollapseSkillHeader(i)
+        end
+      end
+    end
+    if not stillCollapsed then
+      skills = rows
+    end
+  end
+end
 return {
   guid = UnitGUID and UnitGUID("player") or nil,
   name = UnitName("player"),
@@ -112,6 +204,9 @@ return {
   resting = IsResting and (IsResting() and true or false) or false,
   quests = quests,
   completed = completed,
+  equip = equip,
+  inv = inv,
+  skills = skills,
   target = target,
   nearbyPlayers = nearbyPlayers,
   partyGuids = partyGuids,
@@ -166,6 +261,9 @@ interface LuaSnapshot {
   resting?: boolean;
   quests?: number[][];
   completed?: number[] | null;
+  equip?: number[][];
+  inv?: number[][];
+  skills?: number[][];
   target?: TraceTarget | null;
   nearbyPlayers?: { guid?: string | null; name?: string | null }[];
   partyGuids?: string[];
@@ -497,6 +595,17 @@ export class SessionSampler {
           ? { members: [snap.guid, ...partyGuids], foreign: 0, count: 1 + partyGuids.length }
           : null;
 
+      const asTupleList = (val: unknown): number[][] | null => {
+        if (Array.isArray(val)) return val as number[][];
+        if (val !== null && typeof val === "object" && Object.keys(val).length === 0) return [];
+        return null;
+      };
+
+      const quests = asTupleList(snap?.quests);
+      const equip = asTupleList(snap?.equip);
+      const inv = asTupleList(snap?.inv);
+      const skills = asTupleList(snap?.skills);
+
       const sample: SessionSample = {
         ts: sampleTs,
         character: snap?.guid
@@ -529,7 +638,11 @@ export class SessionSampler {
         },
         sheet: {
           money: snap?.money ?? null,
-          quests: Array.isArray(snap?.quests) ? snap.quests : null,
+          // Omit null sheet lists (e.g. unreadable collapsed skill headers) so SessionWriter preserves prior known rows instead of clearing them.
+          ...(quests !== null ? { quests } : {}),
+          ...(equip !== null ? { equip } : {}),
+          ...(inv !== null ? { inv } : {}),
+          ...(skills !== null ? { skills } : {}),
         },
         group,
         ...(qdone.length > 0 ? { qdone } : {}),
