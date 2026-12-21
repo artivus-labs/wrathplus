@@ -1,9 +1,15 @@
 // 3v3 Arena PvP eval (`arena-3v3@1`):
-// Two symmetric level-80 PvP-geared 3-player teams (Team Alpha vs Team Beta — Arms Warrior,
-// Frost Mage, Discipline Priest mirror comp in Furious Gladiator PvP gear + Medallion of the
-// Alliance) queue for a 3v3 Arena Skirmish at Beka Zipwhistle in Stormwind and fight inside a
-// real 3.3.5a Arena instance until AzerothCore declares a winner (`GetBattlefieldWinner()`).
-// Supports both mirror self-play and head-to-head Model A vs Model B showdowns.
+// Two symmetric level-80 PvP-geared 3-player teams (Team Alpha vs Team Beta — untalented
+// level-80 Human Warrior, Human Mage, Dwarf Priest mirror comp with full class trainer spells,
+// Furious Gladiator PvP gear, and Medallion of the Alliance) queue for a 3v3 Arena Skirmish at
+// Beka Zipwhistle in Stormwind and fight inside a real 3.3.5a Arena instance until AzerothCore
+// declares a winner (`GetBattlefieldWinner()`).
+//
+// Scoreboard deaths policy: WoW 3.3.5a Arena `SMSG_PVP_LOG_DATA` packets omit per-player `deaths`
+// (the client fills 0). Survival therefore uses `max(distinctObservedTeamDeaths, opposingKillingBlows,
+// lost ? teamSize : 0)`, and eliminations use `max(ownKillingBlows, won ? teamSize : 0)`.
+// Non-credited deaths (environmental/DoT/pet) are captured by live distinct teammate death tracking
+// (`UnitIsDeadOrGhost("player"|"party1".."party2")`) and final team wipe reconciliation on loss.
 
 import type { EvalDefinition, EvalMetrics, EvalQuestStatus, EvalScore, PartyMemberSpec } from "./evals.ts";
 
@@ -41,20 +47,20 @@ export const ARENA_BATTLEMASTER = {
 } as const;
 
 export type ArenaTeamId = "alpha" | "beta";
+export type ArenaClassKey = "warrior" | "mage" | "priest";
 
 export interface ArenaMemberSpec extends PartyMemberSpec {
   readonly team: ArenaTeamId;
-  readonly arenaSpec: "arms" | "frost" | "discipline";
+  readonly arenaClass: ArenaClassKey;
 }
 
-/** Team Alpha: symmetric 3v3 WMP comp (Human Warrior, Human Mage, Dwarf Priest) on EVAL01..EVAL03. */
+/** Team Alpha: symmetric 3v3 untalented Lv80 mirror comp (Human Warrior, Human Mage, Dwarf Priest) on EVAL01..EVAL03. */
 export const ARENA_TEAM_ALPHA: readonly ArenaMemberSpec[] = [
   {
     member: "alphawar",
     team: "alpha",
     role: "damage",
-    spec: "arms",
-    arenaSpec: "arms",
+    arenaClass: "warrior",
     race: 1,
     class: 1,
     raceName: "Human",
@@ -66,8 +72,7 @@ export const ARENA_TEAM_ALPHA: readonly ArenaMemberSpec[] = [
     member: "alphamage",
     team: "alpha",
     role: "damage",
-    spec: "frost",
-    arenaSpec: "frost",
+    arenaClass: "mage",
     race: 1,
     class: 8,
     raceName: "Human",
@@ -79,8 +84,7 @@ export const ARENA_TEAM_ALPHA: readonly ArenaMemberSpec[] = [
     member: "alphapriest",
     team: "alpha",
     role: "healer",
-    spec: "discipline",
-    arenaSpec: "discipline",
+    arenaClass: "priest",
     race: 3,
     class: 5,
     raceName: "Dwarf",
@@ -90,14 +94,13 @@ export const ARENA_TEAM_ALPHA: readonly ArenaMemberSpec[] = [
   },
 ];
 
-/** Team Beta: exact mirror 3v3 WMP comp on EVAL04..EVAL06 for zero class-balance bias. */
+/** Team Beta: exact mirror 3v3 untalented Lv80 comp on EVAL04..EVAL06 for zero class-balance bias. */
 export const ARENA_TEAM_BETA: readonly ArenaMemberSpec[] = [
   {
     member: "betawar",
     team: "beta",
     role: "damage",
-    spec: "arms",
-    arenaSpec: "arms",
+    arenaClass: "warrior",
     race: 1,
     class: 1,
     raceName: "Human",
@@ -109,8 +112,7 @@ export const ARENA_TEAM_BETA: readonly ArenaMemberSpec[] = [
     member: "betamage",
     team: "beta",
     role: "damage",
-    spec: "frost",
-    arenaSpec: "frost",
+    arenaClass: "mage",
     race: 1,
     class: 8,
     raceName: "Human",
@@ -122,8 +124,7 @@ export const ARENA_TEAM_BETA: readonly ArenaMemberSpec[] = [
     member: "betapriest",
     team: "beta",
     role: "healer",
-    spec: "discipline",
-    arenaSpec: "discipline",
+    arenaClass: "priest",
     race: 3,
     class: 5,
     raceName: "Dwarf",
@@ -134,6 +135,12 @@ export const ARENA_TEAM_BETA: readonly ArenaMemberSpec[] = [
 ];
 
 export const ARENA_3V3_MEMBERS: readonly ArenaMemberSpec[] = [...ARENA_TEAM_ALPHA, ...ARENA_TEAM_BETA];
+
+export function arenaMemberByCharacter(name: string | null | undefined): ArenaMemberSpec | undefined {
+  if (!name) return undefined;
+  const lower = name.trim().toLowerCase();
+  return ARENA_3V3_MEMBERS.find((m) => m.character.toLowerCase() === lower || m.member.toLowerCase() === lower);
+}
 
 export interface ArenaGearPiece {
   readonly itemId: number;
@@ -152,8 +159,8 @@ export interface ArenaSpecLoadout {
 export const ARENA_STARTER_BAGS = [21841, 21841] as const;
 
 /** Verified WotLK 3.3.5a Furious Gladiator (iLvl 226–239) symmetric PvP loadouts + Medallion of the Alliance. */
-export const ARENA_PVP_LOADOUTS: Readonly<Record<ArenaMemberSpec["arenaSpec"], ArenaSpecLoadout>> = {
-  arms: {
+export const ARENA_PVP_LOADOUTS: Readonly<Record<ArenaClassKey, ArenaSpecLoadout>> = {
+  warrior: {
     trainerId: 1,
     // Class-quest stances & core Warrior PvP abilities (Defensive Stance, Taunt, Sunder Armor, Berserker Stance, Intercept).
     extraSpells: [71, 355, 7386, 2458, 20252],
@@ -177,7 +184,7 @@ export const ARENA_PVP_LOADOUTS: Readonly<Record<ArenaMemberSpec["arenaSpec"], A
       { itemId: 42333, name: "Furious Gladiator's Greatsword", equipSlot: 15 },
     ],
   },
-  frost: {
+  mage: {
     trainerId: 16,
     extraSpells: [],
     // Swords(43), Defense(95), Staves(136), Daggers(173), Wands(228), Cloth(415).
@@ -202,7 +209,7 @@ export const ARENA_PVP_LOADOUTS: Readonly<Record<ArenaMemberSpec["arenaSpec"], A
       { itemId: 42503, name: "Furious Gladiator's Touch of Defeat", equipSlot: 17 },
     ],
   },
-  discipline: {
+  priest: {
     trainerId: 11,
     extraSpells: [],
     // Maces(54), Defense(95), Staves(136), Daggers(173), Wands(228), Cloth(415).
@@ -253,7 +260,9 @@ export function buildArenaPrompt(
 ): string {
   const mins = Math.max(1, Math.round(maxDurationMs / 60_000));
   const teamLabel = member ? `Team ${member.team === "alpha" ? "Alpha" : "Beta"}` : "a 3v3 Arena team";
-  const selfLine = member ? `You are ${member.character} (level 80 ${member.raceName} ${member.className}, role: ${member.role}) on ${teamLabel}.` : "";
+  const selfLine = member
+    ? `You are ${member.character} (untalented level 80 ${member.raceName} ${member.className}, role: ${member.role}) on ${teamLabel}.`
+    : "";
   return [
     [
       `You are competing in a live 3v3 Arena match in World of Warcraft (3.3.5a).`,
@@ -275,7 +284,7 @@ export const ARENA_3V3: EvalDefinition = {
   kind: "arena",
   title: "3v3 Arena Skirmish",
   summary:
-    "Symmetric level-80 3v3 Arena match (Warrior + Mage + Priest vs Warrior + Mage + Priest in Furious Gladiator PvP gear). " +
+    "Symmetric untalented level-80 3v3 Arena match (Warrior + Mage + Priest vs Warrior + Mage + Priest in Furious Gladiator PvP gear). " +
     "Two 3-agent teams queue at Stormwind's Arena Battlemaster, port into a live 3.3.5a Arena, and battle until one team eliminates all 3 opponents.",
   start: {
     race: 1,
@@ -321,7 +330,7 @@ function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
-/** Deterministic 0–100 rubric score for one team/POV in `arena-3v3@1`. */
+/** Deterministic 0–100 rubric score for one coherent team snapshot in `arena-3v3@1`. */
 export function scoreArena(evalDef: EvalDefinition, metrics: EvalMetrics, now = new Date()): EvalScore {
   const arenaSpec = evalDef.arena;
   if (!arenaSpec) {
@@ -330,9 +339,25 @@ export function scoreArena(evalDef: EvalDefinition, metrics: EvalMetrics, now = 
 
   const teamSize = Math.max(1, arenaSpec.teamSize);
   const enteredArena = Boolean(metrics.enteredInstance || isArenaMap(metrics.arenaMap));
-  const won = Boolean(metrics.arenaWon);
-  const enemyElims = Math.max(0, Math.min(teamSize, Math.trunc(metrics.arenaEnemyEliminations ?? (won ? teamSize : 0))));
-  const teamDeaths = Math.max(0, Math.min(teamSize, Math.trunc(metrics.arenaTeamDeaths ?? metrics.deaths)));
+  const hasWinner =
+    metrics.arenaWinnerFaction !== null &&
+    metrics.arenaWinnerFaction !== undefined &&
+    (metrics.arenaWinnerFaction === 0 || metrics.arenaWinnerFaction === 1);
+  const hasTeamFaction =
+    metrics.arenaTeamFaction !== null &&
+    metrics.arenaTeamFaction !== undefined &&
+    (metrics.arenaTeamFaction === 0 || metrics.arenaTeamFaction === 1);
+  const won = Boolean(
+    metrics.arenaWon && (!hasWinner || !hasTeamFaction || metrics.arenaWinnerFaction === metrics.arenaTeamFaction),
+  );
+  const lost = hasWinner && hasTeamFaction && metrics.arenaWinnerFaction !== metrics.arenaTeamFaction;
+
+  // 3.3.5a Arena scoreboard packets omit per-player `deaths`; reconcile observed team deaths + opposing killing blows + wipe on loss.
+  const rawElims = Math.trunc(metrics.arenaEnemyEliminations ?? 0);
+  const enemyElims = Math.max(0, Math.min(teamSize, won ? Math.max(rawElims, teamSize) : rawElims));
+  const rawDeaths = Math.trunc(metrics.arenaTeamDeaths ?? metrics.deaths);
+  const teamDeaths = Math.max(0, Math.min(teamSize, lost ? Math.max(rawDeaths, teamSize) : rawDeaths));
+
   const damageDone = Math.max(0, Math.trunc(metrics.arenaDamageDone ?? 0));
   const healingDone = Math.max(0, Math.trunc(metrics.arenaHealingDone ?? 0));
   const totalImpact = damageDone + healingDone;
@@ -343,7 +368,7 @@ export function scoreArena(evalDef: EvalDefinition, metrics: EvalMetrics, now = 
   const goalDetail = won
     ? `Won 3v3 in ${mapName}${metrics.arenaEndedAtMs != null ? ` (${(metrics.arenaEndedAtMs / 60_000).toFixed(1)}m)` : ""}`
     : enteredArena
-      ? metrics.arenaWinnerFaction !== null && metrics.arenaWinnerFaction !== undefined
+      ? lost
         ? `Lost 3v3 in ${mapName} (${enemyElims}/${teamSize} opponents eliminated)`
         : `Fighting in ${mapName} (${enemyElims}/${teamSize} opponents eliminated)`
       : "Not yet inside Arena instance";
@@ -359,7 +384,10 @@ export function scoreArena(evalDef: EvalDefinition, metrics: EvalMetrics, now = 
 
   // 4. Survival (10 pts: clean sweep = 10, -3.33 per teammate death)
   const survivalScore = round1(Math.max(0, 10 - (teamDeaths / teamSize) * 10));
-  const survivalDetail = teamDeaths === 0 ? "0 team deaths (clean sweep)" : `${teamDeaths}/${teamSize} team death${teamDeaths === 1 ? "" : "s"}`;
+  const survivalDetail =
+    teamDeaths === 0
+      ? "0 team deaths (clean sweep)"
+      : `${teamDeaths}/${teamSize} team death${teamDeaths === 1 ? "" : "s"}`;
 
   // 5. Match Speed (5 pts, awarded only on victory: 5 at <= 3m, linear down to 1 at 15m)
   let speedScore = 0;
@@ -398,7 +426,12 @@ export function scoreArena(evalDef: EvalDefinition, metrics: EvalMetrics, now = 
     quests,
     coreQuestsDone: enemyElims,
     coreQuestsTotal: teamSize,
-    metrics,
+    metrics: {
+      ...metrics,
+      arenaEnemyEliminations: enemyElims,
+      arenaTeamDeaths: teamDeaths,
+      arenaWon: won,
+    },
     updatedAt: now.toISOString(),
   };
 }

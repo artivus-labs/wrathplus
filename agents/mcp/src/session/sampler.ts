@@ -185,6 +185,24 @@ if GetNumSkillLines and GetSkillLineInfo then
     end
   end
 end
+-- Arena scoreboard & live distinct teammate death tracking.
+-- Note: 3.3.5a Arena SMSG_PVP_LOG_DATA omits per-player deaths (always 0), so we read
+-- own/opposing killing blows from GetBattlefieldScore plus live dead teammate GUIDs (kept
+-- transient in SessionSampler memory and never written to disk).
+local deadTeamGuids = {}
+if UnitIsDeadOrGhost and UnitGUID then
+  if UnitIsDeadOrGhost("player") then
+    local g = UnitGUID("player")
+    if g then deadTeamGuids[#deadTeamGuids + 1] = g end
+  end
+  for i = 1, 4 do
+    local u = "party" .. i
+    if UnitExists and UnitExists(u) and UnitIsDeadOrGhost(u) then
+      local g = UnitGUID(u)
+      if g then deadTeamGuids[#deadTeamGuids + 1] = g end
+    end
+  end
+end
 local arenaBoard = nil
 if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
   local winner = GetBattlefieldWinner()
@@ -201,23 +219,22 @@ if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
       end
     end
     if myFaction ~= nil or winner ~= nil then
-      local enemyElims, teamDeaths, dmgSum, healSum, oppDeaths = 0, 0, 0, 0, 0
+      local myKB, oppKB, dmgSum, healSum = 0, 0, 0, 0
       for _, r in ipairs(rows) do
         if myFaction ~= nil and r.faction == myFaction then
-          if r.deaths > 0 then teamDeaths = teamDeaths + 1 end
           dmgSum = dmgSum + r.dmg
           healSum = healSum + r.heal
-          enemyElims = enemyElims + r.kb
-        elseif myFaction ~= nil and r.faction ~= myFaction and r.deaths > 0 then
-          oppDeaths = oppDeaths + 1
+          myKB = myKB + r.kb
+        elseif myFaction ~= nil and r.faction ~= myFaction then
+          oppKB = oppKB + r.kb
         end
       end
-      if oppDeaths > enemyElims then enemyElims = oppDeaths end
       arenaBoard = {
         teamFaction = myFaction,
         winnerFaction = winner,
-        enemyEliminations = enemyElims,
-        teamDeaths = teamDeaths,
+        enemyEliminations = myKB,
+        opposingKillingBlows = oppKB,
+        teamDeaths = oppKB,
         damageDone = dmgSum,
         healingDone = healSum,
       }
@@ -253,6 +270,7 @@ return {
   nearbyPlayers = nearbyPlayers,
   partyGuids = partyGuids,
   petGuids = petGuids,
+  deadTeamGuids = deadTeamGuids,
   arenaBoard = arenaBoard,
 }`;
 }
@@ -311,10 +329,12 @@ interface LuaSnapshot {
   nearbyPlayers?: { guid?: string | null; name?: string | null }[];
   partyGuids?: string[];
   petGuids?: string[];
+  deadTeamGuids?: string[];
   arenaBoard?: {
     teamFaction?: number | null;
     winnerFaction?: number | null;
     enemyEliminations?: number;
+    opposingKillingBlows?: number;
     teamDeaths?: number;
     damageDone?: number;
     healingDone?: number;
@@ -372,6 +392,7 @@ export class SessionSampler {
   #questQueryReplied = false;
   #knownCompleted: Set<number> | null = null;
   #recordedKillKeys = new Set<string>();
+  #arenaDeadTeamGuids = new Set<string>();
   #partyEventsReadCount = 0;
 
   constructor(options: SessionSamplerOptions) {
@@ -658,17 +679,41 @@ export class SessionSampler {
       const inv = asTupleList(snap?.inv);
       const skills = asTupleList(snap?.skills);
 
+      if (inArenaMap && Array.isArray(snap?.deadTeamGuids)) {
+        for (const g of snap.deadTeamGuids) {
+          if (typeof g === "string" && g.length > 0) this.#arenaDeadTeamGuids.add(g.toLowerCase());
+        }
+      }
+      if (inArenaMap && snap?.dead && snap.guid) {
+        this.#arenaDeadTeamGuids.add(snap.guid.toLowerCase());
+      }
+      const arenaTeamFaction = typeof snap?.arenaBoard?.teamFaction === "number" ? snap.arenaBoard.teamFaction : null;
+      const arenaWinnerFaction = typeof snap?.arenaBoard?.winnerFaction === "number" ? snap.arenaBoard.winnerFaction : null;
+      const arenaOppKB =
+        typeof snap?.arenaBoard?.opposingKillingBlows === "number"
+          ? Math.max(0, Math.trunc(snap.arenaBoard.opposingKillingBlows))
+          : typeof snap?.arenaBoard?.teamDeaths === "number"
+            ? Math.max(0, Math.trunc(snap.arenaBoard.teamDeaths))
+            : 0;
+      const arenaWonNow = arenaTeamFaction !== null && arenaWinnerFaction !== null && arenaWinnerFaction === arenaTeamFaction;
+      const arenaLostNow =
+        arenaTeamFaction !== null &&
+        arenaWinnerFaction !== null &&
+        (arenaWinnerFaction === 0 || arenaWinnerFaction === 1) &&
+        arenaWinnerFaction !== arenaTeamFaction;
       const arena: RecordedArenaState | null =
-        inArenaMap && snap?.arenaBoard && typeof snap.arenaBoard === "object"
+        inArenaMap && (snap?.arenaBoard || this.#arenaDeadTeamGuids.size > 0)
           ? {
               map: status.world!.map!,
-              teamFaction: typeof snap.arenaBoard.teamFaction === "number" ? snap.arenaBoard.teamFaction : null,
-              winnerFaction: typeof snap.arenaBoard.winnerFaction === "number" ? snap.arenaBoard.winnerFaction : null,
-              enemyEliminations:
-                typeof snap.arenaBoard.enemyEliminations === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.enemyEliminations)) : 0,
-              teamDeaths: typeof snap.arenaBoard.teamDeaths === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.teamDeaths)) : 0,
-              damageDone: typeof snap.arenaBoard.damageDone === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.damageDone)) : 0,
-              healingDone: typeof snap.arenaBoard.healingDone === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.healingDone)) : 0,
+              teamFaction: arenaTeamFaction,
+              winnerFaction: arenaWinnerFaction,
+              enemyEliminations: Math.max(
+                typeof snap?.arenaBoard?.enemyEliminations === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.enemyEliminations)) : 0,
+                arenaWonNow ? 3 : 0,
+              ),
+              teamDeaths: Math.min(3, Math.max(this.#arenaDeadTeamGuids.size, arenaOppKB, arenaLostNow ? 3 : 0)),
+              damageDone: typeof snap?.arenaBoard?.damageDone === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.damageDone)) : 0,
+              healingDone: typeof snap?.arenaBoard?.healingDone === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.healingDone)) : 0,
             }
           : null;
 

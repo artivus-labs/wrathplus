@@ -6,6 +6,8 @@ import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  ARENA_PVP_LOADOUTS,
+  arenaMemberByCharacter,
   creatureEntryFromGuid,
   cumulativeXp,
   distanceToMarshal,
@@ -18,6 +20,7 @@ import {
   scoreSessionDir,
   writeEvalRun,
   writeEvalScore,
+  type ArenaClassKey,
   type EvalDefinition,
   type EvalMetrics,
   type EvalRunRecord,
@@ -261,6 +264,53 @@ if UnitGUID then
 end
 ${profSnippet}
 ${includeArena ? `
+local equipOk = (GetInventoryItemID ~= nil or GetInventoryItemLink ~= nil)
+if not equipItems and equipOk then
+  equipItems = {}
+  for slot = 1, 19 do
+    local id = GetInventoryItemID and GetInventoryItemID("player", slot) or nil
+    if not id and GetInventoryItemLink then
+      local link = GetInventoryItemLink("player", slot)
+      if type(link) == "string" then id = tonumber(link:match("item:(%d+)")) end
+    end
+    if type(id) == "number" and id > 0 then
+      equipItems[#equipItems + 1] = { slot = slot - 1, id = id }
+    end
+  end
+end
+local talentsOk = (GetNumTalentTabs ~= nil and GetTalentTabInfo ~= nil)
+local talentsSpent = nil
+if talentsOk then
+  local tabs = GetNumTalentTabs() or 0
+  if tabs <= 0 then
+    talentsOk = false
+  else
+    talentsSpent = 0
+    for t = 1, tabs do
+      local _, _, pts = GetTalentTabInfo(t)
+      if type(pts) ~= "number" then
+        talentsOk = false
+        talentsSpent = nil
+        break
+      end
+      talentsSpent = talentsSpent + pts
+    end
+  end
+end
+local deadTeamGuids = {}
+if UnitIsDeadOrGhost and UnitGUID then
+  if UnitIsDeadOrGhost("player") then
+    local g = UnitGUID("player")
+    if g then deadTeamGuids[#deadTeamGuids + 1] = g end
+  end
+  for i = 1, 4 do
+    local u = "party" .. i
+    if UnitIsDeadOrGhost(u) then
+      local g = UnitGUID(u)
+      if g then deadTeamGuids[#deadTeamGuids + 1] = g end
+    end
+  end
+end
 if RequestBattlefieldScoreData then RequestBattlefieldScoreData() end
 local arenaBoard = nil
 if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
@@ -271,36 +321,38 @@ if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
     local myFaction = nil
     local rows = {}
     for i = 1, nscores do
-      local pname, kb, _, deaths, _, faction, _, _, _, _, dmg, heal = GetBattlefieldScore(i)
+      local pname, kb, _, _, _, faction, _, _, _, _, dmg, heal = GetBattlefieldScore(i)
       if pname and type(faction) == "number" then
         if pname == selfName then myFaction = faction end
-        rows[#rows + 1] = { faction = faction, deaths = deaths or 0, dmg = dmg or 0, heal = heal or 0, kb = kb or 0 }
+        rows[#rows + 1] = { faction = faction, dmg = dmg or 0, heal = heal or 0, kb = kb or 0 }
       end
     end
     if myFaction ~= nil or winner ~= nil then
-      local enemyElims, teamDeaths, dmgSum, healSum, oppDeaths = 0, 0, 0, 0, 0
+      local myKB, oppKB, dmgSum, healSum = 0, 0, 0, 0
       for _, r in ipairs(rows) do
         if myFaction ~= nil and r.faction == myFaction then
-          if r.deaths > 0 then teamDeaths = teamDeaths + 1 end
           dmgSum = dmgSum + r.dmg
           healSum = healSum + r.heal
-          enemyElims = enemyElims + r.kb
-        elseif myFaction ~= nil and r.faction ~= myFaction and r.deaths > 0 then
-          oppDeaths = oppDeaths + 1
+          myKB = myKB + r.kb
+        elseif myFaction ~= nil and r.faction ~= myFaction then
+          oppKB = oppKB + r.kb
         end
       end
-      if oppDeaths > enemyElims then enemyElims = oppDeaths end
       arenaBoard = {
         teamFaction = myFaction,
         winnerFaction = winner,
-        enemyEliminations = enemyElims,
-        teamDeaths = teamDeaths,
+        enemyEliminations = myKB,
+        opposingKillingBlows = oppKB,
         damageDone = dmgSum,
         healingDone = healSum,
       }
     end
   end
-end` : "local arenaBoard = nil"}
+end` : `local equipOk = nil
+local talentsOk = nil
+local talentsSpent = nil
+local deadTeamGuids = nil
+local arenaBoard = nil`}
 return {
   guid = UnitGUID and UnitGUID("player") or nil,
   name = UnitName("player"),
@@ -319,9 +371,13 @@ return {
   professions = professions,
   inventoryOk = inventoryOk,
   ownedTargets = ownedTargets,
+  equipOk = equipOk,
   equipItems = equipItems,
   bagSlots = bagSlots,
   bagItems = bagItems,
+  talentsOk = talentsOk,
+  talentsSpent = talentsSpent,
+  deadTeamGuids = deadTeamGuids,
   arenaBoard = arenaBoard,
   had_goals = had_goals,
 }`;
@@ -355,13 +411,18 @@ interface PollSnapshot {
   professions?: Record<string, { rank: number; max: number }> | null;
   inventoryOk?: boolean | null;
   ownedTargets?: number[] | Record<string, never> | null;
+  equipOk?: boolean | null;
   equipItems?: { slot: number; id: number }[] | Record<string, never> | null;
   bagSlots?: { slot: number; id: number }[] | Record<string, never> | null;
   bagItems?: { bag: number; slot: number; id: number }[] | Record<string, never> | null;
+  talentsOk?: boolean | null;
+  talentsSpent?: number | null;
+  deadTeamGuids?: string[] | Record<string, never> | null;
   arenaBoard?: {
     teamFaction?: number | null;
     winnerFaction?: number | null;
     enemyEliminations?: number;
+    opposingKillingBlows?: number;
     teamDeaths?: number;
     damageDone?: number;
     healingDone?: number;
@@ -681,6 +742,69 @@ function verifyStartPreconditions(
       problems.push(
         `party has ${snap.party ?? 0} other member(s), expected at least ${evalDef.staged.minPartyMembers} (stage party before running)`,
       );
+    }
+    if (evalDef.arena) {
+      const expectedMember = arenaMemberByCharacter(requestedChar ?? name);
+      const raceRaw = snap.race ?? status.player?.race;
+      const race = normToken(raceRaw);
+      const clsRaw = snap.class ?? status.player?.class_name ?? status.player?.class;
+      const cls = normToken(clsRaw);
+      const inferredClassKey: ArenaClassKey | null = expectedMember
+        ? expectedMember.arenaClass
+        : cls === "warrior" || cls === "mage" || cls === "priest"
+          ? cls
+          : null;
+      const expectedRace = expectedMember?.raceName ?? (inferredClassKey === "priest" ? "Dwarf" : inferredClassKey ? "Human" : null);
+      const expectedClass = expectedMember?.className ?? (inferredClassKey ? inferredClassKey[0]!.toUpperCase() + inferredClassKey.slice(1) : null);
+
+      if (!race) {
+        problems.push("character race is missing");
+      } else if (expectedRace && race !== normToken(expectedRace)) {
+        problems.push(`race is "${raceRaw}", expected ${expectedRace}`);
+      }
+      if (!cls) {
+        problems.push("character class is missing");
+      } else if (!inferredClassKey) {
+        problems.push(`class is "${clsRaw}", expected mirror comp class (Warrior, Mage, or Priest)`);
+      } else if (expectedClass && cls !== normToken(expectedClass)) {
+        problems.push(`class is "${clsRaw}", expected ${expectedClass}`);
+      }
+
+      if (snap.talentsOk === false || typeof snap.talentsSpent !== "number") {
+        problems.push("initial talent evidence is missing (expected untalented Lv80 mirror build)");
+      } else if (snap.talentsSpent !== 0) {
+        problems.push(`character has ${snap.talentsSpent} spent talent point(s), expected 0 (untalented mirror comp)`);
+      }
+
+      if (inferredClassKey) {
+        const expectedGear = ARENA_PVP_LOADOUTS[inferredClassKey].gear;
+        const equipItems = luaArray<{ slot: number; id: number }>(snap.equipItems);
+        if (snap.equipOk === false || equipItems === null) {
+          problems.push("initial equipped PvP gear snapshot is missing");
+        } else {
+          const actualBySlot = new Map<number, number>();
+          for (const entry of equipItems) {
+            if (entry && typeof entry.slot === "number" && typeof entry.id === "number") {
+              actualBySlot.set(entry.slot, entry.id);
+            }
+          }
+          const expectedSlots = new Set<number>();
+          for (const gear of expectedGear) {
+            expectedSlots.add(gear.equipSlot);
+            const got = actualBySlot.get(gear.equipSlot);
+            if (got !== gear.itemId) {
+              problems.push(
+                `equipment slot ${gear.equipSlot} has ${got ?? "empty"}, expected ${gear.name} (${gear.itemId})`,
+              );
+            }
+          }
+          for (const [slot, id] of actualBySlot) {
+            if (!expectedSlots.has(slot)) {
+              problems.push(`unexpected equipped item ${id} in slot ${slot}`);
+            }
+          }
+        }
+      }
     }
     if (evalDef.profession) {
       const raceRaw = snap.race ?? status.player?.race;
@@ -1032,14 +1156,32 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let goalBossKilled = false;
     let goalBossKilledAtMs: number | null = null;
     const arenaMapSet = new Set(evalDef.arena?.maps ?? []);
+    const arenaDeadTeamGuids = new Set<string>();
+    const recordArenaDeadGuids = (snap: PollSnapshot | null | undefined) => {
+      if (!snap || !evalDef.arena) return;
+      if (snap.dead && typeof snap.guid === "string" && snap.guid) {
+        arenaDeadTeamGuids.add(snap.guid.toLowerCase());
+      }
+      const listed = luaArray<string>(snap.deadTeamGuids);
+      if (listed) {
+        for (const g of listed) {
+          if (typeof g === "string" && g.length > 0) arenaDeadTeamGuids.add(g.toLowerCase());
+        }
+      }
+    };
+    recordArenaDeadGuids(initialSnap);
     let arenaMap: number | null = null;
     let arenaTeamFaction: number | null =
-      typeof initialSnap.arenaBoard?.teamFaction === "number" ? initialSnap.arenaBoard.teamFaction : null;
+      initialSnap.arenaBoard?.teamFaction === 0 || initialSnap.arenaBoard?.teamFaction === 1
+        ? initialSnap.arenaBoard.teamFaction
+        : null;
     let arenaWinnerFaction: number | null = null;
     let arenaWon = false;
     let arenaEndedAtMs: number | null = null;
     let arenaEnemyEliminations = 0;
-    let arenaTeamDeaths = 0;
+    let arenaOpposingKillingBlows = 0;
+    let arenaBoardTeamDeaths = 0;
+    let arenaTeamDeaths = arenaDeadTeamGuids.size;
     let arenaDamageDone = 0;
     let arenaHealingDone = 0;
     let arenaEndNotified = false;
@@ -1170,7 +1312,10 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             arenaWon,
             arenaEndedAtMs,
             arenaEnemyEliminations,
-            arenaTeamDeaths: Math.max(arenaTeamDeaths, deaths),
+            arenaTeamDeaths: Math.min(
+              evalDef.arena.teamSize,
+              Math.max(arenaTeamDeaths, arenaDeadTeamGuids.size, arenaOpposingKillingBlows, arenaBoardTeamDeaths, deaths > 0 ? 1 : 0),
+            ),
             arenaDamageDone,
             arenaHealingDone,
           }
@@ -1181,17 +1326,24 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     writeEvalScore(options.home, runId, latestScore);
 
     let pollInFlight: Promise<void> | null = null;
-    const isTerminated = (sig?: AbortSignal): boolean =>
-      Boolean(sig?.aborted || abortController.signal.aborted || frozenEndMs !== null || Date.now() > deadlineAtMs);
+    const isTerminated = (sig?: AbortSignal, allowArenaFinalize = false): boolean => {
+      if (sig?.aborted || Date.now() > deadlineAtMs) return true;
+      if (allowArenaFinalize) return false;
+      return Boolean(abortController.signal.aborted || frozenEndMs !== null);
+    };
 
-    const runPoll = async (extraSignal?: AbortSignal): Promise<void> => {
-      const sig = extraSignal ? AbortSignal.any([abortController.signal, extraSignal]) : abortController.signal;
-      if (isTerminated(sig)) return;
+    const runPoll = async (extraSignal?: AbortSignal, allowArenaFinalize = false): Promise<void> => {
+      const sig = allowArenaFinalize
+        ? extraSignal
+        : extraSignal
+          ? AbortSignal.any([abortController.signal, extraSignal])
+          : abortController.signal;
+      if (isTerminated(sig, allowArenaFinalize)) return;
       try {
         const res = await clientGet(options.url, options.token, contract, "/status", sig);
-        if (isTerminated(sig) || !res.ok) return;
+        if (isTerminated(sig, allowArenaFinalize) || !res.ok) return;
         const status = (await res.json()) as ClientStatus;
-        if (isTerminated(sig) || !status.in_world || !status.player) return;
+        if (isTerminated(sig, allowArenaFinalize) || !status.in_world || !status.player) return;
 
         // If waiting for delayed QUEST_QUERY_COMPLETE on an allowExisting run, check /events.
         let sawQueryComplete = baselineQuests !== null;
@@ -1199,7 +1351,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           try {
             const q = questEventCursor !== undefined ? `since=${questEventCursor}&` : "";
             const evRes = await clientGet(options.url, options.token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`, sig);
-            if (isTerminated(sig)) return;
+            if (isTerminated(sig, allowArenaFinalize)) return;
             if (evRes.ok) {
               const evBody = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
               if (typeof evBody.next === "number") questEventCursor = evBody.next;
@@ -1208,12 +1360,12 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
               }
             }
           } catch {
-            if (isTerminated(sig)) return;
+            if (isTerminated(sig, allowArenaFinalize)) return;
             // Retry next poll.
           }
         }
 
-        if (isTerminated(sig)) return;
+        if (isTerminated(sig, allowArenaFinalize)) return;
         const snap = (await clientLua(
           options.url,
           options.token,
@@ -1224,8 +1376,8 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
 
         // Timestamp honestly AFTER replies land, and reject any post-boundary observation.
         const observedMs = Date.now();
-        const cutoff = frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : deadlineAtMs;
-        if (sig.aborted || frozenEndMs !== null || observedMs > cutoff) return;
+        const cutoff = !allowArenaFinalize && frozenEndMs !== null ? Math.min(frozenEndMs, deadlineAtMs) : deadlineAtMs;
+        if (sig?.aborted || (!allowArenaFinalize && frozenEndMs !== null) || observedMs > cutoff) return;
 
         if (snap) {
           if (snap.had_goals && !autoplay) {
@@ -1250,45 +1402,73 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           }
           prevDead = deadNow;
 
-          if (evalDef.arena && snap.arenaBoard && typeof snap.arenaBoard === "object") {
-            const ab = snap.arenaBoard;
-            if (typeof ab.teamFaction === "number") arenaTeamFaction = ab.teamFaction;
-            if (typeof ab.enemyEliminations === "number" && ab.enemyEliminations > arenaEnemyEliminations) {
-              arenaEnemyEliminations = Math.trunc(ab.enemyEliminations);
-              lastGameplayActivityMs = observedMs;
-              recordLog(`[eval] opponent eliminated (${arenaEnemyEliminations}/${evalDef.arena.teamSize})`);
-            }
-            if (typeof ab.teamDeaths === "number" && ab.teamDeaths > arenaTeamDeaths) {
-              arenaTeamDeaths = Math.trunc(ab.teamDeaths);
-            }
-            if (typeof ab.damageDone === "number" && ab.damageDone > arenaDamageDone) {
-              arenaDamageDone = Math.trunc(ab.damageDone);
-              lastGameplayActivityMs = observedMs;
-            }
-            if (typeof ab.healingDone === "number" && ab.healingDone > arenaHealingDone) {
-              arenaHealingDone = Math.trunc(ab.healingDone);
-              lastGameplayActivityMs = observedMs;
-            }
-            if (typeof ab.winnerFaction === "number" && arenaWinnerFaction === null) {
-              arenaWinnerFaction = ab.winnerFaction;
-              arenaEndedAtMs = Math.max(0, observedMs - startedMs);
-              arenaWon = arenaTeamFaction !== null && ab.winnerFaction === arenaTeamFaction;
-              lastGameplayActivityMs = observedMs;
-              recordLog(
-                `[eval] ARENA MATCH ENDED (${arenaWon ? "VICTORY" : "DEFEAT"}, winnerFaction=${ab.winnerFaction}) at ${(arenaEndedAtMs / 60_000).toFixed(1)} min`,
-              );
-              if (!arenaEndNotified) {
-                arenaEndNotified = true;
-                options.onArenaMatchEnd?.({
-                  winnerFaction: ab.winnerFaction,
-                  teamFaction: arenaTeamFaction,
-                  won: arenaWon,
-                  map: arenaMap,
-                  elapsedMs: arenaEndedAtMs,
-                });
+          if (evalDef.arena) {
+            recordArenaDeadGuids(snap);
+            if (snap.arenaBoard && typeof snap.arenaBoard === "object") {
+              const ab = snap.arenaBoard;
+              if (ab.teamFaction === 0 || ab.teamFaction === 1) {
+                arenaTeamFaction = ab.teamFaction;
               }
-              triggerStop("goal-complete");
+              if (typeof ab.enemyEliminations === "number" && ab.enemyEliminations > arenaEnemyEliminations) {
+                arenaEnemyEliminations = Math.trunc(ab.enemyEliminations);
+                lastGameplayActivityMs = observedMs;
+                recordLog(`[eval] opponent eliminated (${arenaEnemyEliminations}/${evalDef.arena.teamSize})`);
+              }
+              if (typeof ab.opposingKillingBlows === "number" && ab.opposingKillingBlows > arenaOpposingKillingBlows) {
+                arenaOpposingKillingBlows = Math.trunc(ab.opposingKillingBlows);
+              }
+              if (typeof ab.teamDeaths === "number" && ab.teamDeaths > arenaBoardTeamDeaths) {
+                arenaBoardTeamDeaths = Math.trunc(ab.teamDeaths);
+              }
+              if (typeof ab.damageDone === "number" && ab.damageDone > arenaDamageDone) {
+                arenaDamageDone = Math.trunc(ab.damageDone);
+                lastGameplayActivityMs = observedMs;
+              }
+              if (typeof ab.healingDone === "number" && ab.healingDone > arenaHealingDone) {
+                arenaHealingDone = Math.trunc(ab.healingDone);
+                lastGameplayActivityMs = observedMs;
+              }
+              if (ab.winnerFaction === 0 || ab.winnerFaction === 1 || ab.winnerFaction === 2) {
+                if (arenaWinnerFaction === null) {
+                  arenaWinnerFaction = ab.winnerFaction;
+                  arenaEndedAtMs = Math.max(0, observedMs - startedMs);
+                  lastGameplayActivityMs = observedMs;
+                }
+                // Missing self row NEVER claims a win; re-evaluate if teamFaction became known.
+                arenaWon =
+                  arenaTeamFaction !== null &&
+                  (arenaWinnerFaction === 0 || arenaWinnerFaction === 1) &&
+                  arenaWinnerFaction === arenaTeamFaction;
+                const arenaLost =
+                  arenaTeamFaction !== null &&
+                  (arenaWinnerFaction === 0 || arenaWinnerFaction === 1) &&
+                  arenaWinnerFaction !== arenaTeamFaction;
+                if (arenaLost) {
+                  arenaTeamDeaths = Math.max(arenaTeamDeaths, evalDef.arena.teamSize);
+                }
+                if (arenaWon) {
+                  arenaEnemyEliminations = Math.max(arenaEnemyEliminations, evalDef.arena.teamSize);
+                }
+                if (!arenaEndNotified) {
+                  arenaEndNotified = true;
+                  recordLog(
+                    `[eval] ARENA MATCH ENDED (${arenaWinnerFaction === 2 ? "DRAW" : arenaTeamFaction === null ? "UNKNOWN_TEAM" : arenaWon ? "VICTORY" : "DEFEAT"}, winnerFaction=${arenaWinnerFaction}) at ${((arenaEndedAtMs ?? 0) / 60_000).toFixed(1)} min`,
+                  );
+                  options.onArenaMatchEnd?.({
+                    winnerFaction: arenaWinnerFaction,
+                    teamFaction: arenaTeamFaction,
+                    won: arenaWon,
+                    map: arenaMap,
+                    elapsedMs: arenaEndedAtMs ?? Math.max(0, observedMs - startedMs),
+                  });
+                }
+                triggerStop("goal-complete");
+              }
             }
+            arenaTeamDeaths = Math.min(
+              evalDef.arena.teamSize,
+              Math.max(arenaTeamDeaths, arenaDeadTeamGuids.size, arenaOpposingKillingBlows, arenaBoardTeamDeaths, deaths > 0 ? 1 : 0),
+            );
           }
 
           if (evalDef.profession) {
@@ -1510,9 +1690,9 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       }
     };
 
-    const pollOnce = (extraSignal?: AbortSignal): Promise<void> => {
+    const pollOnce = (extraSignal?: AbortSignal, allowArenaFinalize = false): Promise<void> => {
       if (pollInFlight) return pollInFlight;
-      pollInFlight = runPoll(extraSignal).finally(() => {
+      pollInFlight = runPoll(extraSignal, allowArenaFinalize).finally(() => {
         pollInFlight = null;
       });
       return pollInFlight;
@@ -1655,8 +1835,27 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     // Bounded finalization: keep deadline/signal cancellation active while settling any in-flight
     // poll or taking one bounded final snapshot on natural completion, then abort and fully settle
     // ALL control-port work BEFORE releasing client ownership.
+    // For Arena runs stopped via sibling `arena-match-end` before this seat polled the final scoreboard,
+    // allow ONE bounded final poll (`<= 2.5s`) to read `GetBattlefieldWinner()` and final stats.
     try {
-      if (frozenEndMs === null && !abortController.signal.aborted && Date.now() < deadlineAtMs) {
+      if (evalDef.arena && arenaWinnerFaction === null && abortReason === "arena-match-end" && Date.now() < deadlineAtMs) {
+        const remainingMs = Math.max(1, Math.min(2_500, deadlineAtMs - Date.now()));
+        const finalCtrl = new AbortController();
+        const finalTimer = setTimeout(() => finalCtrl.abort(), remainingMs);
+        try {
+          if (pollInFlight) {
+            await Promise.race([
+              pollInFlight,
+              new Promise<void>((r) => finalCtrl.signal.addEventListener("abort", () => r(), { once: true })),
+            ]);
+          }
+          if (!finalCtrl.signal.aborted && arenaWinnerFaction === null && Date.now() < deadlineAtMs) {
+            await pollOnce(finalCtrl.signal, true);
+          }
+        } finally {
+          clearTimeout(finalTimer);
+        }
+      } else if (frozenEndMs === null && !abortController.signal.aborted && Date.now() < deadlineAtMs) {
         const remainingMs = Math.max(1, Math.min(200, deadlineAtMs - Date.now()));
         const finalCtrl = new AbortController();
         const finalTimer = setTimeout(() => finalCtrl.abort(), remainingMs);
@@ -1695,7 +1894,20 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       try {
         const fromSession = scoreSessionDir(sessionDir, { maxTs: effectiveEndMs, evalId: evalDef.id });
         if (fromSession.toolCalls > driverRes.toolCalls) driverRes.toolCalls = fromSession.toolCalls;
-        if (fromSession.score.total > finalScore.total) finalScore = fromSession.score;
+        if (evalDef.arena) {
+          const liveHasWinner = finalScore.metrics.arenaWinnerFaction != null;
+          const sessHasWinner = fromSession.score.metrics.arenaWinnerFaction != null;
+          if (sessHasWinner && !liveHasWinner) {
+            finalScore = fromSession.score;
+          } else if (sessHasWinner === liveHasWinner && fromSession.score.total > finalScore.total) {
+            // Never let a pre-wipe session snapshot hide observed deaths.
+            if ((fromSession.score.metrics.arenaTeamDeaths ?? 0) >= (finalScore.metrics.arenaTeamDeaths ?? 0)) {
+              finalScore = fromSession.score;
+            }
+          }
+        } else if (fromSession.score.total > finalScore.total) {
+          finalScore = fromSession.score;
+        }
       } catch {
         // Keep live-polled score if session file is incomplete.
       }

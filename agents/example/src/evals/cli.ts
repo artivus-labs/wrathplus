@@ -17,7 +17,7 @@ import {
 } from "../../../console/server/evals.ts";
 import { targets, tokenFor } from "../dashboard.ts";
 import { stateHome, urlOf } from "../manager.ts";
-import { formatArenaSummary, runArenaEval } from "./arena.ts";
+import { ArenaMatchError, formatArenaSummary, runArenaEval } from "./arena.ts";
 import { parseAutoRecordCli } from "./auto-record.ts";
 import { DEFAULT_CODEX_MODEL } from "./drivers/codex.ts";
 import { formatPartySummary, runPartyEval } from "./party.ts";
@@ -220,34 +220,45 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
     const headedMembers = values.headed ? values.headed.split(",").map((s) => s.trim()).filter(Boolean) : [];
     const { autoRecord, recordMembers } = parseAutoRecordCli(values, getEval(ARENA_3V3_EVAL_ID));
 
-    const summary = await runArenaEval({
-      home,
-      teamA: { driver: driverA, model: modelA, effort },
-      teamB: { driver: driverB, model: modelB, effort },
-      server: values.server ?? "127.0.0.1:3724",
-      realm: values.realm ?? "WrathBench",
-      binary,
-      dataDir,
-      mmapsDir,
-      basePort,
-      headedMembers,
-      plus: Boolean(values.plus),
-      stage: Boolean(values.stage),
-      wrathbenchDir: resolve(wbDirRaw),
-      contract: values["no-contract"] ? null : "wrathbench",
-      autoplay: Boolean(values["allow-autoplay"]),
-      allowExisting: Boolean(values["allow-existing"]),
-      ...(autoRecord ? { autoRecord } : {}),
-      ...(recordMembers ? { recordMembers } : {}),
-      ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
-      ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
-      ...(maxTurns !== undefined ? { maxTurns } : {}),
-      ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
-    });
+    try {
+      const summary = await runArenaEval({
+        home,
+        teamA: { driver: driverA, model: modelA, effort },
+        teamB: { driver: driverB, model: modelB, effort },
+        server: values.server ?? "127.0.0.1:3724",
+        realm: values.realm ?? "WrathBench",
+        binary,
+        dataDir,
+        mmapsDir,
+        basePort,
+        headedMembers,
+        plus: Boolean(values.plus),
+        stage: Boolean(values.stage),
+        wrathbenchDir: resolve(wbDirRaw),
+        contract: values["no-contract"] ? null : "wrathbench",
+        autoplay: Boolean(values["allow-autoplay"]),
+        allowExisting: Boolean(values["allow-existing"]),
+        ...(autoRecord ? { autoRecord } : {}),
+        ...(recordMembers ? { recordMembers } : {}),
+        ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
+        ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
+        ...(maxTurns !== undefined ? { maxTurns } : {}),
+        ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+      });
 
-    console.log("");
-    console.log(formatArenaSummary(summary));
-    return;
+      console.log("");
+      console.log(formatArenaSummary(summary));
+      if (summary.outcome === "incomplete") {
+        throw new Error(`Arena match ${summary.matchId} ended incomplete`);
+      }
+      return;
+    } catch (err) {
+      if (err instanceof ArenaMatchError) {
+        console.log("");
+        console.log(formatArenaSummary(err.summary));
+      }
+      throw err;
+    }
   }
 
   if (sub === "party") {

@@ -1,10 +1,12 @@
 // Guid-safe local 3v3 Arena stager (`arena-3v3@1`):
-// Stages two symmetric level-80 3-player Alliance teams (Team Alpha on EVAL01..EVAL03 and
-// Team Beta on EVAL04..EVAL06 — Human Warrior, Human Mage, Dwarf Priest mirror comp in Furious
-// Gladiator PvP gear + Medallion of the Alliance) pre-grouped beside Beka Zipwhistle in Stormwind.
-// Preflights all dependencies before any DB write, binds all SQL writes to verified offline GUIDs
-// inside locked transactions, equips bags before PvP gear to avoid backpack overflow, verifies
-// every final slot, and forms both 3-player parties through the client SDK.
+// Stages two symmetric untalented level-80 3-player Alliance teams (Team Alpha on EVAL01..EVAL03
+// and Team Beta on EVAL04..EVAL06 — Human Warrior, Human Mage, Dwarf Priest mirror comp with full
+// class trainer spells, 0 spent talent points, Furious Gladiator PvP gear, and Medallion of the
+// Alliance) pre-grouped beside Beka Zipwhistle in Stormwind.
+// Preflights all dependencies (including SDK module connectivity for all 6 accounts) before any DB
+// write, binds all SQL writes to verified offline GUIDs inside locked transactions, equips bags
+// before PvP gear to avoid backpack overflow, verifies every final slot, and forms both 3-player
+// parties through the client SDK.
 
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -78,7 +80,7 @@ function buildArenaLockPreamble(target: StageTargetRow, member: ArenaMemberSpec)
 
 /** Transactional offline reset for one Arena combatant bound to verified `(guid, account, race, class, online=0)`. */
 export function buildArenaOfflineResetSql(target: StageTargetRow, member: ArenaMemberSpec): string {
-  const loadout = ARENA_PVP_LOADOUTS[member.arenaSpec];
+  const loadout = ARENA_PVP_LOADOUTS[member.arenaClass];
   const extraSpellInserts = loadout.extraSpells
     .map((id) => `INSERT IGNORE INTO character_spell (guid, spell, specMask) VALUES (@g, ${id}, 1);`)
     .join(" ");
@@ -89,9 +91,10 @@ export function buildArenaOfflineResetSql(target: StageTargetRow, member: ArenaM
     )
     .join(" ");
 
-  // Offset Team Beta 2 yards beside Team Alpha in front of Beka Zipwhistle so players don't stack on identical coords.
-  const xOffset = member.team === "beta" ? -2.0 : 0.0;
-  const yOffset = member.arenaSpec === "frost" ? 1.2 : member.arenaSpec === "discipline" ? -1.2 : 0.0;
+  // Keep all 6 combatants tightly grouped on the flat Stormwind Keep War Room floor in front of Beka Zipwhistle
+  // (avoiding the outer pillar/wall drop-off at x <= -8407).
+  const xOffset = member.team === "beta" ? 0.8 : -0.6;
+  const yOffset = member.arenaClass === "mage" ? 0.6 : member.arenaClass === "priest" ? -0.6 : 0.0;
 
   return [
     ...buildArenaLockPreamble(target, member),
@@ -104,7 +107,7 @@ export function buildArenaOfflineResetSql(target: StageTargetRow, member: ArenaM
     `DELETE FROM group_member WHERE memberGuid = @g;`,
     `DELETE FROM character_spell WHERE guid = @g;`,
     `DELETE ci, ii FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = @g AND ii.itemEntry != 6948;`,
-    `UPDATE characters SET level = 80, xp = 0, money = ${ARENA_3V3_START_COPPER}, map = ${ARENA_BATTLEMASTER.map}, zone = ${ARENA_BATTLEMASTER.zoneId}, position_x = ${(ARENA_BATTLEMASTER.stageX + xOffset).toFixed(2)}, position_y = ${(ARENA_BATTLEMASTER.stageY + yOffset).toFixed(2)}, position_z = ${ARENA_BATTLEMASTER.stageZ}, orientation = 0.7, playerFlags = (playerFlags & ~16), health = 28000, power1 = 22000 WHERE guid = @g;`,
+    `UPDATE characters SET level = 80, xp = 0, money = ${ARENA_3V3_START_COPPER}, map = ${ARENA_BATTLEMASTER.map}, zone = ${ARENA_BATTLEMASTER.zoneId}, position_x = ${(ARENA_BATTLEMASTER.stageX + xOffset).toFixed(2)}, position_y = ${(ARENA_BATTLEMASTER.stageY + yOffset).toFixed(2)}, position_z = ${(ARENA_BATTLEMASTER.stageZ + 0.05).toFixed(2)}, orientation = 0.7, playerFlags = (playerFlags & ~16), health = 28000, power1 = 22000 WHERE guid = @g;`,
     `INSERT IGNORE INTO character_spell (guid, spell, specMask) SELECT @g, SpellId, 1 FROM acore_world.trainer_spell WHERE TrainerId = ${loadout.trainerId} AND ReqLevel <= 80;`,
     extraSpellInserts,
     skillInserts,
@@ -129,7 +132,7 @@ export function buildArenaEquipBagsSql(target: StageTargetRow, member: ArenaMemb
 
 /** Transactional SQL moving all SOAP-granted PvP gear items (from backpack OR equipped bags) into equipment slots. */
 export function buildArenaEquipGearSql(target: StageTargetRow, member: ArenaMemberSpec): string {
-  const loadout = ARENA_PVP_LOADOUTS[member.arenaSpec];
+  const loadout = ARENA_PVP_LOADOUTS[member.arenaClass];
   const movePiece = (itemId: number, equipSlot: number): string =>
     `UPDATE character_inventory SET bag = 0, slot = ${equipSlot} WHERE guid = @g AND item = (SELECT item FROM (SELECT ci.item FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = @g AND ii.itemEntry = ${itemId} AND NOT (ci.bag = 0 AND ci.slot < 23) ORDER BY ci.bag, ci.slot LIMIT 1) t);`;
   const lines = [...buildArenaLockPreamble(target, member)];
@@ -142,7 +145,7 @@ export function buildArenaEquipGearSql(target: StageTargetRow, member: ArenaMemb
 
 /** Verify final inventory rows (`bag\tslot\titemEntry`) match the member's exact PvP loadout + 2 bags + optional Hearthstone. */
 export function verifyArenaInventoryRows(member: ArenaMemberSpec, rawRows: string): void {
-  const loadout = ARENA_PVP_LOADOUTS[member.arenaSpec];
+  const loadout = ARENA_PVP_LOADOUTS[member.arenaClass];
   const rows: { bag: number; slot: number; itemEntry: number }[] = [];
   for (const line of rawRows.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -310,6 +313,21 @@ export async function stageArenaEval(
     existingTargets.set(m.member, await lookupTarget(m));
   }
 
+  // Preflight SDK module connectivity & auth for ALL accounts BEFORE any character creation or DB mutation.
+  for (const m of roster) {
+    const token = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+    const preflightClient = await sdk.connect({ baseUrl: moduleUrl, token, secret: modSecret, account: m.account });
+    try {
+      // Connection verified cleanly.
+    } finally {
+      try {
+        preflightClient.close();
+      } catch {
+        // Best-effort close.
+      }
+    }
+  }
+
   const staged: Array<{ member: ArenaMemberSpec; target: StageTargetRow }> = [];
 
   for (const m of roster) {
@@ -328,17 +346,29 @@ export async function stageArenaEval(
       const createdRow = await execMysql(
         dbContainer,
         dbPass,
-        `SELECT c.guid, c.account FROM acore_characters.characters c WHERE c.name='${m.character}' LIMIT 1;`,
+        `SELECT c.guid, c.account, c.race, c.class, UPPER(a.username) FROM acore_characters.characters c JOIN acore_auth.account a ON a.id = c.account WHERE c.name='${m.character}' LIMIT 1;`,
       );
       if (!createdRow) throw new Error(`failed to create character "${m.character}" on ${m.account}`);
-      const [gStr, aStr] = createdRow.split(/\s+/);
+      const [gStr, aStr, rStr, cStr, ownerAccount] = createdRow.split(/\s+/);
       const guid = Number(gStr);
+      const accountId = Number(aStr);
+      if (!ownerAccount || ownerAccount.toUpperCase() !== m.account.toUpperCase()) {
+        throw new Error(`created character "${m.character}" belongs to ${ownerAccount ?? "unknown"}, expected ${m.account}`);
+      }
+      if (Number(rStr) !== m.race || Number(cStr) !== m.class) {
+        throw new Error(
+          `created character "${m.character}" has race=${rStr} class=${cStr}, expected race=${m.race} class=${m.class}`,
+        );
+      }
+      if (!Number.isInteger(guid) || guid <= 0 || !Number.isInteger(accountId) || accountId <= 0) {
+        throw new Error(`invalid created character row for "${m.character}": "${createdRow}"`);
+      }
       await kickAndWaitOffline(execMysql, soapCommand, sleep, dbContainer, dbPass, soapUrl, soapUser, soapPass, guid, m.character);
-      target = { guid, accountId: Number(aStr), characterName: m.character };
+      target = { guid, accountId, characterName: m.character };
     }
 
     // Phase 1: Transactional offline reset -> Lv80, Stormwind Keep, clean spells/skills/inventory.
-    log(`[stage-arena] resetting ${m.character} (guid=${target.guid}, ${m.account}, ${m.team}/${m.arenaSpec}) -> Lv80 PvP`);
+    log(`[stage-arena] resetting ${m.character} (guid=${target.guid}, ${m.account}, ${m.team}/${m.arenaClass}) -> Lv80 PvP`);
     await execMysql(dbContainer, dbPass, buildArenaOfflineResetSql(target, m));
 
     // Phase 2 (Round 1): Grant 2× Netherweave Bags first so 15–17 PvP items fit cleanly.
@@ -361,7 +391,7 @@ export async function stageArenaEval(
 
     // Phase 3 (Round 2): Grant full Furious Gladiator PvP gear + Medallion of the Alliance + Battlemaster trinket.
     {
-      const loadout = ARENA_PVP_LOADOUTS[m.arenaSpec];
+      const loadout = ARENA_PVP_LOADOUTS[m.arenaClass];
       const token = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
       const client = await sdk.connect({ baseUrl: moduleUrl, token, secret: modSecret, account: m.account });
       try {
@@ -398,13 +428,15 @@ export async function stageArenaEval(
     const teamName = teamMembers[0]!.team;
     log(`[stage-arena] forming 3-player party for Team ${teamName} (${teamMembers.map((m) => m.character).join(", ")})...`);
     const clients: Array<{ m: ArenaMemberSpec; target: StageTargetRow; client: ArenaSdkClient }> = [];
+    let primaryErr: unknown = null;
     try {
       for (const m of teamMembers) {
         const entry = staged.find((s) => s.member.member === m.member)!;
         const token = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+        // Track socket immediately after connect so finally closes it even if createSession throws.
         const client = await sdk.connect({ baseUrl: moduleUrl, token, secret: modSecret, account: m.account });
-        await client.createSession({ character: m.character });
         clients.push({ m, target: entry.target, client });
+        await client.createSession({ character: m.character });
       }
       const leader = clients[0]!;
       for (const follower of clients.slice(1)) {
@@ -414,24 +446,35 @@ export async function stageArenaEval(
         await sleep(300);
       }
       await sleep(500);
+    } catch (err) {
+      primaryErr = err;
+      throw err;
     } finally {
       for (const c of clients) {
         await c.client.logout().catch(() => {});
-        c.client.close();
+        try {
+          c.client.close();
+        } catch {
+          // Best-effort socket close.
+        }
       }
       for (const c of clients) {
-        await kickAndWaitOffline(
-          execMysql,
-          soapCommand,
-          sleep,
-          dbContainer,
-          dbPass,
-          soapUrl,
-          soapUser,
-          soapPass,
-          c.target.guid,
-          c.m.character,
-        );
+        try {
+          await kickAndWaitOffline(
+            execMysql,
+            soapCommand,
+            sleep,
+            dbContainer,
+            dbPass,
+            soapUrl,
+            soapUser,
+            soapPass,
+            c.target.guid,
+            c.m.character,
+          );
+        } catch (kickErr) {
+          if (primaryErr === null) throw kickErr;
+        }
       }
     }
   }
