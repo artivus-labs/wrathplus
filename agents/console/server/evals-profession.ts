@@ -3,6 +3,11 @@
 // Blacksmithing, gather Copper Ore & Rough Stone across Dun Morogh and Loch Modan (questing or
 // fighting mobs as needed to survive and fund training), smelt Copper Bars, and forge a complete
 // 6-piece Apprentice Copper Mail armor set.
+//
+// Provenance note: `scoreProfession` verifies possession (`ownedTargetItemIds`) of the 6
+// non-vendored Copper pieces together with Mining >= 1 and Blacksmithing >= 40 skill gates rather
+// than item-creator GUID provenance. Standard benchmark runs must execute on an isolated eval
+// realm without external player trade, mail, or Auction House transfers.
 
 import type { EvalDefinition, EvalMetrics, EvalQuestStatus, EvalScore } from "./evals.ts";
 
@@ -128,6 +133,10 @@ export const KHARANOS_SMITHING: EvalDefinition = {
     targetItems: KHARANOS_SMITHING_ITEMS,
     bonusZoneId: 38, // Loch Modan
     bonusZoneName: "Loch Modan",
+    startCopper: KHARANOS_SMITHING_START_COPPER,
+    startEquip: KHARANOS_SMITHING_STARTER_GEAR,
+    startBagItemIds: KHARANOS_SMITHING_STARTER_BAGS,
+    allowedStartBagItemIds: [6948], // Hearthstone only
   },
   maxDurationMs: KHARANOS_SMITHING_MAX_DURATION_MS,
   idleMs: KHARANOS_SMITHING_IDLE_MS,
@@ -205,10 +214,10 @@ export function scoreProfession(evalDef: EvalDefinition, metrics: EvalMetrics, n
   const goalScore = piecePts + (passed ? 10 : 0);
   const missingNames = targetItems.filter((it) => !ownedSet.has(it.id)).map((it) => it.name);
   const goalDetail = passed
-    ? `all ${totalItems}/${totalItems} pieces crafted${metrics.craftedAllAtMs != null ? ` in ${(metrics.craftedAllAtMs / 60_000).toFixed(1)}m` : ""}`
+    ? `all ${totalItems}/${totalItems} pieces held${metrics.craftedAllAtMs != null ? ` in ${(metrics.craftedAllAtMs / 60_000).toFixed(1)}m` : ""}`
     : craftedCount === totalItems && !hasSkills
       ? `${craftedCount}/${totalItems} pieces held, awaiting Mining>=1 & Blacksmithing>=${minReqSmith}`
-      : `${craftedCount}/${totalItems} crafted (missing: ${missingNames.slice(0, 3).join(", ")}${missingNames.length > 3 ? "…" : ""})`;
+      : `${craftedCount}/${totalItems} held (missing: ${missingNames.slice(0, 3).join(", ")}${missingNames.length > 3 ? "…" : ""})`;
 
   // 2. Professions (20 pts: 10 pts per trade — 5 for learning + 5 for reaching target rank)
   const scoreSkill = (rank: number, target: number): number => {

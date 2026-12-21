@@ -53,6 +53,8 @@ A staged level-6 **Dwarf Paladin** starts in **Kharanos** (Dun Morogh, zone 1 / 
 | **Survival** | **10** | `10` deathless; `-2` per death (floored at `0`) |
 | **Speed** | **10** | Awarded only on pass: `10` if <= 30 min, linear ramp down to `2` at 120 min |
 
+> **Isolation & provenance note:** Standard runs enforce exact starting state (level 6 Dwarf Paladin in Kharanos, `1000` copper, `0` XP, server-confirmed empty quest history, untrained professions, exact starter kit + two pouches, and no preloaded materials or tools — pass `--allow-existing` for non-standard debug runs). The rubric measures possession of the six non-vendored target pieces (using slot-based equipment/bag inspection matching `wrath-session/1` replay, including worn/broken gear) together with the Mining ≥ 1 and Blacksmithing ≥ 40 skill gates rather than item-creator GUID provenance, so standard runs must execute on an isolated eval realm without external player trade, mail, or Auction House transfers.
+
 ### Staging and running `kharanos-smithing@1`
 
 ```sh

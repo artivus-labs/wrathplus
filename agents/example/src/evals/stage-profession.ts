@@ -1,7 +1,8 @@
 // Guid-safe local character stager for profession evals (`kharanos-smithing@1`).
-// Uses AzerothCore's offline DB updates for position/level/skills/spells + SOAP `.additem`
-// (via the live worldserver) for item creation so every item GUID comes from the server's
-// own HighGuid::Item generator. Never touches non-eval accounts and never prints credentials.
+// Preflights all dependencies (DB target, SOAP auth, WrathBench SDK/mod-agent) before any
+// mutation, binds every SQL write phase to the verified offline character GUID/account inside
+// a locked transaction, resets the spellbook deterministically, grants starter gear & bags via
+// SOAP `.additem`, and verifies every final equipment & bag slot before reporting ready.
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -20,6 +21,36 @@ export const STAGE_ACCOUNT_RE = /^(EVAL\d+|SMOKE\d*|PROBE\d*|SMITH\d*|PARTY\d+)$
 /** Valid WoW 3.3.5a character name (2..12 ASCII letters). */
 export const CHARACTER_NAME_RE = /^[A-Za-z]{2,12}$/;
 
+/** Deterministic level-6 Dwarf Paladin trainer spells in 3.3.5a (racial passives, languages,
+ *  and weapon/armor proficiencies are granted automatically via `character_skills` / DBC):
+ *  465 Devotion Aura R1, 498 Divine Protection, 635 Holy Light R1, 639 Holy Light R2,
+ *  19740 Blessing of Might R1, 20271 Judgement of Light, 21084 Seal of Righteousness. */
+export const KHARANOS_PALADIN_SPELLS = [465, 498, 635, 639, 19740, 20271, 21084] as const;
+
+export interface StageTargetRow {
+  readonly guid: number;
+  readonly accountId: number;
+  readonly characterName: string;
+}
+
+export interface StageSdkClient {
+  createSession: (req: { character: string }) => Promise<unknown>;
+  logout: () => Promise<unknown>;
+  close: () => void;
+}
+
+export interface StageSdkModule {
+  connect: (opts: { baseUrl: string; token: string; secret: string; account: string }) => Promise<StageSdkClient>;
+}
+
+export interface StageProfessionDeps {
+  execMysql?: (dbContainer: string, dbPassword: string, sql: string) => Promise<string>;
+  soapCommand?: (soapUrl: string, soapUser: string, soapPass: string, command: string) => Promise<string>;
+  loadSdk?: (sdkPath: string) => Promise<StageSdkModule>;
+  existsSync?: (path: string) => boolean;
+  sleep?: (ms: number) => Promise<void>;
+}
+
 export interface StageProfessionOptions {
   readonly evalId: string;
   readonly account: string;
@@ -29,6 +60,8 @@ export interface StageProfessionOptions {
   readonly soapUrl?: string;
   readonly moduleUrl?: string;
   readonly log?: (line: string) => void;
+  /** Optional dependency overrides for hermetic unit tests. */
+  readonly deps?: StageProfessionDeps;
 }
 
 export function parseEnvFile(path: string): Record<string, string> {
@@ -61,27 +94,53 @@ export function validateStageTarget(account: string, character: string): { accou
   return { account: acc, character: normalizedChar };
 }
 
-/** Build the deterministic offline SQL statements that set level 6, Kharanos spawn, 10s,
- *  level-6 Paladin spells, and strip any pre-existing professions/corpses/quests. */
-export function buildKharanosOfflineSql(characterName: string): string {
-  const safeName = characterName.replace(/'/g, "");
-  const start = KHARANOS_SMITHING.start;
-  const profIds = [...new Set(Object.values(PROFESSION_SKILL_IDS))].join(",");
-  // Paladin trainer spells up to level 6 in 3.3.5a:
-  // 635 Holy Light R1, 465 Devotion Aura R1, 19740 Blessing of Might R1, 21084 Seal of Righteousness,
-  // 20271 Judgement of Light, 498 Divine Protection, 639 Holy Light R2 (lvl 6)
-  const paladinSpells = [635, 465, 19740, 21084, 20271, 498, 639];
-  const spellInserts = paladinSpells
-    .map((id) => `INSERT IGNORE INTO character_spell (guid, spell, specMask) VALUES (@g, ${id}, 1);`)
-    .join(" ");
+function assertValidTargetRow(target: StageTargetRow): { guid: number; accountId: number; safeName: string } {
+  if (!Number.isInteger(target.guid) || target.guid <= 0) {
+    throw new Error(`invalid character guid "${target.guid}"`);
+  }
+  if (!Number.isInteger(target.accountId) || target.accountId <= 0) {
+    throw new Error(`invalid account id "${target.accountId}"`);
+  }
+  if (!CHARACTER_NAME_RE.test(target.characterName)) {
+    throw new Error(`invalid character name "${target.characterName}"`);
+  }
+  return { guid: target.guid, accountId: target.accountId, safeName: target.characterName };
+}
 
+/** Shared transactional lock + guard: locks the exact verified offline character row by
+ *  `(guid, account, name, race, class, online=0) FOR UPDATE` and aborts/rolls back before any
+ *  mutation if the row disappeared, changed owner/name, or came online. */
+function buildTargetLockPreamble(target: StageTargetRow): string[] {
+  const { guid, accountId, safeName } = assertValidTargetRow(target);
+  const start = KHARANOS_SMITHING.start;
   return [
     "USE acore_characters;",
-    `SET @g = (SELECT guid FROM characters WHERE name = '${safeName}' LIMIT 1);`,
+    "START TRANSACTION;",
+    `SET @g = (SELECT guid FROM characters WHERE guid = ${guid} AND account = ${accountId} AND name = '${safeName}' AND race = ${start.race} AND class = ${start.class} AND online = 0 FOR UPDATE);`,
+    // Fails with MySQL ERROR 3141 before any DELETE/UPDATE/INSERT if @g is NULL, rolling back the transaction.
+    `SELECT JSON_EXTRACT(IF(@g IS NULL, 'STAGE_TARGET_MISMATCH', '{}'), '$') AS target_guard;`,
+  ];
+}
+
+/** Build the transactional offline SQL bound to the verified character GUID/account that sets
+ *  level 6, Kharanos spawn, 10s, wipes & restores the deterministic Lv6 Paladin spellbook,
+ *  and strips any pre-existing professions, talents, corpses, quests, and non-hearthstone items. */
+export function buildKharanosOfflineSql(target: StageTargetRow): string {
+  const start = KHARANOS_SMITHING.start;
+  const profIds = [...new Set(Object.values(PROFESSION_SKILL_IDS))].join(",");
+  const spellInserts = KHARANOS_PALADIN_SPELLS.map(
+    (id) => `INSERT INTO character_spell (guid, spell, specMask) VALUES (@g, ${id}, 1);`,
+  ).join(" ");
+
+  return [
+    ...buildTargetLockPreamble(target),
     `DELETE FROM corpse WHERE guid = @g;`,
     `DELETE FROM character_aura WHERE guid = @g;`,
     `DELETE FROM character_queststatus WHERE guid = @g;`,
     `DELETE FROM character_queststatus_rewarded WHERE guid = @g;`,
+    `DELETE FROM character_spell_cooldown WHERE guid = @g;`,
+    `DELETE FROM character_talent WHERE guid = @g;`,
+    `DELETE FROM character_spell WHERE guid = @g;`,
     `DELETE FROM character_skills WHERE guid = @g AND skill IN (${profIds});`,
     // Remove all worn/bag items except Hearthstone (6948) so starter gear + bags are clean.
     `DELETE ci, ii FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = @g AND ii.itemEntry != 6948;`,
@@ -89,30 +148,81 @@ export function buildKharanosOfflineSql(characterName: string): string {
     // Ensure Paladin weapon/armor skills (1H Maces=54, Defense=95, Mail=413, Shields=433) are capped for lvl 6 (30/30).
     `UPDATE character_skills SET value = 30, max = 30 WHERE guid = @g AND skill IN (54, 95, 413, 433);`,
     spellInserts,
+    "COMMIT;",
     `SELECT @g AS guid;`,
   ].join(" ");
 }
 
-/** Build the SQL to move newly SOAP-added starter gear & pouches from bag slots into equipment/bag slots. */
-export function buildKharanosEquipSql(characterName: string): string {
-  const safeName = characterName.replace(/'/g, "");
+/** Build the transactional SQL bound to the verified GUID/account that moves newly SOAP-added
+ *  starter gear & pouches from backpack slots into their exact equipment & bag slots. */
+export function buildKharanosEquipSql(target: StageTargetRow): string {
   const moveOne = (itemId: number, targetSlot: number): string =>
-    `UPDATE character_inventory SET bag = 0, slot = ${targetSlot} WHERE guid = @g AND item = (SELECT item FROM (SELECT ci.item FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = @g AND ii.itemEntry = ${itemId} AND ci.slot >= 23 ORDER BY ci.slot LIMIT 1) t);`;
+    `UPDATE character_inventory SET bag = 0, slot = ${targetSlot} WHERE guid = @g AND item = (SELECT item FROM (SELECT ci.item FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = @g AND ii.itemEntry = ${itemId} AND ci.bag = 0 AND ci.slot >= 23 ORDER BY ci.slot LIMIT 1) t);`;
 
-  const lines: string[] = [
-    "USE acore_characters;",
-    `SET @g = (SELECT guid FROM characters WHERE name = '${safeName}' LIMIT 1);`,
-  ];
+  const lines: string[] = [...buildTargetLockPreamble(target)];
   for (const gear of KHARANOS_SMITHING_STARTER_GEAR) {
     lines.push(moveOne(gear.itemId, gear.equipSlot));
   }
   KHARANOS_SMITHING_STARTER_BAGS.forEach((bagItemId, idx) => {
     lines.push(moveOne(bagItemId, 19 + idx));
   });
+  lines.push("COMMIT;");
   return lines.join(" ");
 }
 
-async function execMysql(dbContainer: string, dbPassword: string, sql: string): Promise<string> {
+/** Verify the final inventory rows (`bag\tslot\titemEntry` per line) contain the exact 8 starter
+ *  equipment pieces, both Small Brown Pouches in bag slots 19–20, and no unexpected items. */
+export function verifyStagedInventoryRows(rawRows: string): void {
+  const rows: { bag: number; slot: number; itemEntry: number }[] = [];
+  for (const line of rawRows.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 3) continue;
+    const bag = Number(parts[0]);
+    const slot = Number(parts[1]);
+    const itemEntry = Number(parts[2]);
+    if (Number.isInteger(bag) && Number.isInteger(slot) && Number.isInteger(itemEntry)) {
+      rows.push({ bag, slot, itemEntry });
+    }
+  }
+
+  const problems: string[] = [];
+  const expectedRootSlots = new Map<number, { itemId: number; label: string }>();
+  for (const gear of KHARANOS_SMITHING_STARTER_GEAR) {
+    expectedRootSlots.set(gear.equipSlot, { itemId: gear.itemId, label: `${gear.name} (slot ${gear.equipSlot})` });
+  }
+  KHARANOS_SMITHING_STARTER_BAGS.forEach((bagItemId, idx) => {
+    expectedRootSlots.set(19 + idx, { itemId: bagItemId, label: `Small Brown Pouch (bag slot ${19 + idx})` });
+  });
+
+  const seenRootSlots = new Map<number, number>();
+  for (const row of rows) {
+    if (row.bag === 0 && row.slot < 23) {
+      seenRootSlots.set(row.slot, row.itemEntry);
+      const exp = expectedRootSlots.get(row.slot);
+      if (!exp) {
+        problems.push(`unexpected equipped/bag-slot item ${row.itemEntry} in slot ${row.slot}`);
+      } else if (row.itemEntry !== exp.itemId) {
+        problems.push(`slot ${row.slot} has item ${row.itemEntry}, expected ${exp.label} (${exp.itemId})`);
+      }
+    } else if (row.itemEntry !== 6948) {
+      problems.push(`unexpected non-hearthstone item ${row.itemEntry} remaining in bag ${row.bag} slot ${row.slot}`);
+    }
+  }
+
+  for (const [slot, exp] of expectedRootSlots) {
+    if (!seenRootSlots.has(slot)) {
+      problems.push(`missing ${exp.label} (item ${exp.itemId})`);
+    }
+  }
+
+  if (problems.length > 0) {
+    throw new Error(`post-stage inventory verification failed: ${problems.join("; ")}`);
+  }
+}
+
+async function defaultExecMysql(dbContainer: string, dbPassword: string, sql: string): Promise<string> {
   const proc = Bun.spawn(["docker", "exec", "-e", `MYSQL_PWD=${dbPassword}`, dbContainer, "mysql", "-uroot", "-N", "-e", sql], {
     stdout: "pipe",
     stderr: "pipe",
@@ -129,9 +239,11 @@ async function execMysql(dbContainer: string, dbPassword: string, sql: string): 
 }
 
 async function waitUntilOffline(
+  execMysql: (dbContainer: string, dbPassword: string, sql: string) => Promise<string>,
+  sleep: (ms: number) => Promise<void>,
   dbContainer: string,
   dbPassword: string,
-  character: string,
+  guid: number,
   timeoutMs = 35_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -139,15 +251,20 @@ async function waitUntilOffline(
     const out = await execMysql(
       dbContainer,
       dbPassword,
-      `SELECT online FROM acore_characters.characters WHERE name='${character}' LIMIT 1;`,
+      `SELECT online FROM acore_characters.characters WHERE guid = ${guid} LIMIT 1;`,
     );
     if (out.trim() === "0") return;
-    await Bun.sleep(500);
+    await sleep(500);
   }
-  throw new Error(`timed out waiting for "${character}" to finish logging out (online=0)`);
+  throw new Error(`timed out waiting for character guid=${guid} to finish logging out (online=0)`);
 }
 
-async function soapCommand(soapUrl: string, soapUser: string, soapPass: string, command: string): Promise<string> {
+export async function defaultSoapCommand(
+  soapUrl: string,
+  soapUser: string,
+  soapPass: string,
+  command: string,
+): Promise<string> {
   const escaped = command.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const body = `<?xml version="1.0" encoding="UTF-8"?>
 <SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="urn:AC">
@@ -164,19 +281,32 @@ async function soapCommand(soapUrl: string, soapUser: string, soapPass: string, 
     signal: AbortSignal.timeout(15_000),
   });
   const text = await res.text();
-  if (!res.ok) {
+  if (!res.ok || /<faultstring>|<SOAP-ENV:Fault>/i.test(text)) {
     throw new Error(`SOAP command "${command}" failed (${res.status}): ${text.slice(0, 200)}`);
   }
   return text;
 }
 
+async function defaultLoadSdk(sdkPath: string): Promise<StageSdkModule> {
+  const sdkUrl = new URL(`file://${sdkPath}`).href;
+  return (await import(sdkUrl)) as StageSdkModule;
+}
+
 /** Stage an existing logged-out Dwarf Paladin on the local WrathBench AzerothCore stack for `kharanos-smithing@1`. */
-export async function stageProfessionEval(opts: StageProfessionOptions): Promise<{ character: string; account: string }> {
+export async function stageProfessionEval(
+  opts: StageProfessionOptions,
+): Promise<{ character: string; account: string; guid: number }> {
   if (opts.evalId !== KHARANOS_SMITHING_EVAL_ID) {
     throw new Error(`eval stage currently supports "${KHARANOS_SMITHING_EVAL_ID}", got "${opts.evalId}"`);
   }
   const { account, character } = validateStageTarget(opts.account, opts.character);
   const log = opts.log ?? ((line) => console.log(line));
+  const execMysql = opts.deps?.execMysql ?? defaultExecMysql;
+  const soapCommand = opts.deps?.soapCommand ?? defaultSoapCommand;
+  const loadSdk = opts.deps?.loadSdk ?? defaultLoadSdk;
+  const checkExists = opts.deps?.existsSync ?? existsSync;
+  const sleep = opts.deps?.sleep ?? ((ms: number) => Bun.sleep(ms));
+
   const wbDir = resolve(opts.wrathbenchDir);
   const env = parseEnvFile(join(wbDir, ".env"));
   const dbPass = process.env.WRATHBENCH_DB_ROOT_PASSWORD ?? env.WRATHBENCH_DB_ROOT_PASSWORD;
@@ -191,23 +321,37 @@ export async function stageProfessionEval(opts: StageProfessionOptions): Promise
   const dbContainer = opts.dbContainer ?? "wrathbench-db-1";
   const soapUrl = opts.soapUrl ?? process.env.WRATHBENCH_SOAP_URL ?? "http://127.0.0.1:7878/";
   const moduleUrl = opts.moduleUrl ?? process.env.WRATHBENCH_MODULE_URL ?? "http://127.0.0.1:8086";
+  const sdkPath = join(wbDir, "wrath-mcp", "sdk", "src", "index.ts");
 
+  // ── Phase 0: Preflight ALL required dependencies before touching any DB row ──
   if (!dbPass) throw new Error("WRATHBENCH_DB_ROOT_PASSWORD is unset (check WrathBench/.env)");
+  if (!modSecret) throw new Error("WRATHBENCH_MODULE_SECRET is unset (required for guid-safe starter kit staging)");
+  if (!soapPass) {
+    throw new Error("WRATHBENCH_STAGER_PASSWORD (or WRATHBENCH_SOAP_PASSWORD) is unset (check WrathBench/.env)");
+  }
+  if (!opts.deps?.loadSdk && !checkExists(sdkPath)) {
+    throw new Error(`WrathBench SDK not found at ${sdkPath} (pass --wrathbench-dir <path>)`);
+  }
 
-  // 1) Verify character exists, belongs to the target account, is offline, and is a Dwarf Paladin.
+  // Verify character exists, belongs to the target account, is offline, and is a Dwarf Paladin.
   const row = await execMysql(
     dbContainer,
     dbPass,
-    `SELECT c.guid, c.race, c.class, c.online, UPPER(a.username) FROM acore_characters.characters c JOIN acore_auth.account a ON a.id = c.account WHERE c.name='${character}' LIMIT 1;`,
+    `SELECT c.guid, c.account, c.race, c.class, c.online, UPPER(a.username) FROM acore_characters.characters c JOIN acore_auth.account a ON a.id = c.account WHERE c.name='${character}' LIMIT 1;`,
   );
   if (!row) {
     throw new Error(
       `character "${character}" does not exist yet — create a level-1 Dwarf Paladin named "${character}" on account ${account} first, then re-run stage`,
     );
   }
-  const [, raceStr, classStr, onlineStr, ownerAccount] = row.split(/\s+/);
-  if (ownerAccount && ownerAccount.toUpperCase() !== account) {
-    throw new Error(`character "${character}" belongs to account ${ownerAccount}, not ${account}`);
+  const [guidStr, accountIdStr, raceStr, classStr, onlineStr, ownerAccount] = row.split(/\s+/);
+  const guid = Number(guidStr);
+  const accountId = Number(accountIdStr);
+  if (!Number.isInteger(guid) || guid <= 0 || !Number.isInteger(accountId) || accountId <= 0) {
+    throw new Error(`unexpected DB target row for "${character}": "${row}"`);
+  }
+  if (!ownerAccount || ownerAccount.toUpperCase() !== account) {
+    throw new Error(`character "${character}" belongs to account ${ownerAccount ?? "unknown"}, not ${account}`);
   }
   if (Number(onlineStr) !== 0) {
     throw new Error(`character "${character}" is currently online; log out before staging`);
@@ -218,25 +362,22 @@ export async function stageProfessionEval(opts: StageProfessionOptions): Promise
     );
   }
 
-  log(`[stage] resetting ${character} (${account}) offline -> Lv6 Dwarf Paladin in Kharanos with 10s & clean professions`);
-  await execMysql(dbContainer, dbPass, buildKharanosOfflineSql(character));
+  // Preflight SOAP connectivity/auth and WrathBench mod-agent connection BEFORE any destructive SQL!
+  await soapCommand(soapUrl, soapUser, soapPass, ".server info");
+  const sdk = await loadSdk(sdkPath);
+  const token = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+  const client = await sdk.connect({ baseUrl: moduleUrl, token, secret: modSecret, account });
 
-  // 2) If mod-agent & SOAP are reachable, briefly log in via mod-agent to run guid-safe `.additem`,
-  //    then log out and move the starter gear + pouches into equipment/bag slots.
-  if (modSecret && existsSync(join(wbDir, "wrath-mcp", "sdk", "src", "index.ts"))) {
-    if (!soapPass) {
-      throw new Error("WRATHBENCH_STAGER_PASSWORD (or WRATHBENCH_SOAP_PASSWORD) is unset (check WrathBench/.env)");
-    }
-    const sdkUrl = new URL(`file://${join(wbDir, "wrath-mcp", "sdk", "src", "index.ts")}`).href;
-    const sdk = (await import(sdkUrl)) as {
-      connect: (o: { baseUrl: string; token: string; secret: string; account: string }) => Promise<{
-        createSession: (r: { character: string }) => Promise<unknown>;
-        logout: () => Promise<unknown>;
-        close: () => void;
-      }>;
-    };
-    const token = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
-    const client = await sdk.connect({ baseUrl: moduleUrl, token, secret: modSecret, account });
+  const target: StageTargetRow = { guid, accountId, characterName: character };
+
+  try {
+    // ── Phase 1: Transactional offline reset bound to verified GUID/account ──
+    log(
+      `[stage] resetting ${character} (guid=${guid}, ${account}) offline -> Lv6 Dwarf Paladin in Kharanos with 10s & clean spellbook/professions`,
+    );
+    await execMysql(dbContainer, dbPass, buildKharanosOfflineSql(target));
+
+    // ── Phase 2: Guid-safe starter gear + pouch grant via live worldserver SOAP ──
     try {
       await client.createSession({ character });
       log(`[stage] granting ${KHARANOS_SMITHING_STARTER_GEAR.length} starter gear items + 2 pouches via SOAP`);
@@ -247,28 +388,38 @@ export async function stageProfessionEval(opts: StageProfessionOptions): Promise
         await soapCommand(soapUrl, soapUser, soapPass, `.additem ${character} ${bagId} 1`);
       }
       // Give the world thread a brief tick to deliver all .additem rows before logging out.
-      await Bun.sleep(500);
+      await sleep(500);
     } finally {
       await client.logout().catch(() => {});
-      client.close();
     }
-    // Outside an inn, AzerothCore's logout countdown takes 20s+; if still online after 1.5s,
-    // `.kick` triggers immediate `LogoutPlayer(save=true)` so inventory saves cleanly right away.
-    await Bun.sleep(1_500);
-    const stillOnline = await execMysql(
-      dbContainer,
-      dbPass,
-      `SELECT online FROM acore_characters.characters WHERE name='${character}' LIMIT 1;`,
-    );
-    if (stillOnline.trim() !== "0") {
-      await soapCommand(soapUrl, soapUser, soapPass, `.kick ${character}`).catch(() => {});
-    }
-    await waitUntilOffline(dbContainer, dbPass, character);
-    await execMysql(dbContainer, dbPass, buildKharanosEquipSql(character));
-  } else {
-    log("[stage] warning: WrathBench SDK/secret unavailable — skipped SOAP starter gear grant");
+  } finally {
+    client.close();
   }
 
-  log(`[stage] ready: ${character} (${account}) staged for ${KHARANOS_SMITHING_EVAL_ID} in Kharanos`);
-  return { account, character };
+  // Outside an inn, AzerothCore's logout countdown takes 20s+; if still online after 1.5s,
+  // `.kick` triggers immediate `LogoutPlayer(save=true)` so inventory saves cleanly right away.
+  await sleep(1_500);
+  const stillOnline = await execMysql(
+    dbContainer,
+    dbPass,
+    `SELECT online FROM acore_characters.characters WHERE guid = ${guid} LIMIT 1;`,
+  );
+  if (stillOnline.trim() !== "0") {
+    await soapCommand(soapUrl, soapUser, soapPass, `.kick ${character}`).catch(() => {});
+  }
+  await waitUntilOffline(execMysql, sleep, dbContainer, dbPass, guid);
+
+  // ── Phase 3: Transactional offline equip bound to verified GUID/account ──
+  await execMysql(dbContainer, dbPass, buildKharanosEquipSql(target));
+
+  // ── Phase 4: Post-stage verification of exact 8 gear slots + 2 pouches + spellbook ──
+  const invRows = await execMysql(
+    dbContainer,
+    dbPass,
+    `SELECT ci.bag, ci.slot, ii.itemEntry FROM acore_characters.character_inventory ci JOIN acore_characters.item_instance ii ON ii.guid = ci.item WHERE ci.guid = ${guid} ORDER BY ci.bag, ci.slot;`,
+  );
+  verifyStagedInventoryRows(invRows);
+
+  log(`[stage] ready: ${character} (guid=${guid}, ${account}) staged for ${KHARANOS_SMITHING_EVAL_ID} in Kharanos`);
+  return { account, character, guid };
 }

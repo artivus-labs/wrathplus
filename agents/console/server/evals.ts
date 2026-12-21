@@ -130,6 +130,14 @@ export interface EvalDefinition {
     targetItems: readonly CraftedItemSpec[];
     bonusZoneId?: number;
     bonusZoneName?: string;
+    /** Expected starting copper for standard staged runs. */
+    startCopper?: number;
+    /** Expected equipped starter gear (0-indexed equipment slots) for standard staged runs. */
+    startEquip?: readonly { readonly itemId: number; readonly name: string; readonly equipSlot: number }[];
+    /** Expected equipped bag container item IDs in bag slots 1..N (0-indexed DB slots 19..22). */
+    startBagItemIds?: readonly number[];
+    /** Item IDs allowed in backpack/bags at start (e.g. Hearthstone 6948). */
+    allowedStartBagItemIds?: readonly number[];
   };
   maxDurationMs: number;
   idleMs: number;

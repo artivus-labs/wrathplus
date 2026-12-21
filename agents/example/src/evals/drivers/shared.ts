@@ -77,7 +77,7 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
       `Status check (${remMin.toFixed(1)} min remaining) — ${ctx.evalDef.title}:`,
       `- Level ${s.metrics.level} (${s.metrics.xpGained} XP gained), deaths: ${s.metrics.deaths}`,
       `- Professions: ${skillText}`,
-      `- Armor set crafted: ${s.coreQuestsDone}/${s.coreQuestsTotal}${missing.length ? ` (missing: ${missing.join(", ")})` : ""}`,
+      `- Armor set held: ${s.coreQuestsDone}/${s.coreQuestsTotal}${missing.length ? ` (missing: ${missing.join(", ")})` : ""}`,
       `Continue gathering ore/stone, leveling skills, and crafting the remaining armor pieces. ${actionRule}`,
     ].join("\n");
   }

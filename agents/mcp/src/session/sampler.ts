@@ -559,6 +559,12 @@ export class SessionSampler {
           ? { members: [snap.guid, ...partyGuids], foreign: 0, count: 1 + partyGuids.length }
           : null;
 
+      const asTupleList = (val: unknown): number[][] | null => {
+        if (Array.isArray(val)) return val as number[][];
+        if (val !== null && typeof val === "object" && Object.keys(val).length === 0) return [];
+        return null;
+      };
+
       const sample: SessionSample = {
         ts: sampleTs,
         character: snap?.guid
@@ -591,10 +597,10 @@ export class SessionSampler {
         },
         sheet: {
           money: snap?.money ?? null,
-          quests: Array.isArray(snap?.quests) ? snap.quests : null,
-          equip: Array.isArray(snap?.equip) ? snap.equip : null,
-          inv: Array.isArray(snap?.inv) ? snap.inv : null,
-          skills: Array.isArray(snap?.skills) ? snap.skills : null,
+          quests: asTupleList(snap?.quests),
+          equip: asTupleList(snap?.equip),
+          inv: asTupleList(snap?.inv),
+          skills: asTupleList(snap?.skills),
         },
         group,
         ...(qdone.length > 0 ? { qdone } : {}),
