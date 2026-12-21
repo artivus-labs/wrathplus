@@ -43,6 +43,16 @@ export interface RecordedKill {
   shared?: boolean;
 }
 
+export interface RecordedArenaState {
+  map: number;
+  teamFaction: number | null;
+  winnerFaction: number | null;
+  enemyEliminations: number;
+  teamDeaths: number;
+  damageDone: number;
+  healingDone: number;
+}
+
 /** Position + state + sheet snapshot observed from the WrathPlus client. */
 export interface SessionSample {
   ts: number;
@@ -61,6 +71,8 @@ export interface SessionSample {
   qdone?: number[];
   /** Credited creature kills observed since the previous observation. */
   kills?: RecordedKill[];
+  /** Aggregate Arena match scoreboard & winner state (no foreign player identities). */
+  arena?: RecordedArenaState | null;
   /** Lines the character itself said since the previous observation. */
   chat?: [TraceChatKind, string][];
   /** Event stream stats for live.json. */
@@ -193,6 +205,7 @@ export class SessionWriter {
   #pos: { map: number; x: number; y: number; z: number; o: number } | null = null;
   #observedTs: number | null = null;
   #lastStream: LiveFile["stream"] = null;
+  #lastArenaKey: string | null = null;
   #openCalls = new Map<number, CallOpenRow>();
   #lastCallId = 0;
   #closed = false;
@@ -405,7 +418,7 @@ export class SessionWriter {
 
     // 4. Derive milestone rows for `events`.
     if (sample.group !== undefined) this.#eventsState.group = this.#sanitizeGroup(sample.group);
-    this.#emitEvents(ts, prevState, nextState, sample.qdone, sample.kills);
+    this.#emitEvents(ts, prevState, nextState, sample.qdone, sample.kills, sample.arena);
 
     this.#observedTs = ts;
     if (sample.stream !== undefined) this.#lastStream = sample.stream;
@@ -527,7 +540,14 @@ export class SessionWriter {
     return manifest;
   }
 
-  #emitEvents(ts: number, prev: TraceState, next: TraceState, qdone?: number[], kills?: RecordedKill[]): void {
+  #emitEvents(
+    ts: number,
+    prev: TraceState,
+    next: TraceState,
+    qdone?: number[],
+    kills?: RecordedKill[],
+    arena?: RecordedArenaState | null,
+  ): void {
     if (next.zone !== null && next.zone !== this.#eventsState.zone) {
       const from = this.#eventsState.zone;
       this.#eventsState.zone = next.zone;
@@ -598,6 +618,23 @@ export class SessionWriter {
     }
     if (kills) {
       for (const k of kills) this.#writeKill(k, ts);
+    }
+    if (arena) {
+      const key = `${arena.map}|${arena.teamFaction}|${arena.winnerFaction}|${arena.enemyEliminations}|${arena.teamDeaths}|${arena.damageDone}|${arena.healingDone}`;
+      if (key !== this.#lastArenaKey) {
+        this.#lastArenaKey = key;
+        this.#events.write({
+          ts,
+          kind: "arena",
+          map: arena.map,
+          ...(arena.teamFaction !== null ? { teamFaction: arena.teamFaction } : {}),
+          ...(arena.winnerFaction !== null ? { winnerFaction: arena.winnerFaction } : {}),
+          enemyEliminations: arena.enemyEliminations,
+          teamDeaths: arena.teamDeaths,
+          damageDone: arena.damageDone,
+          healingDone: arena.healingDone,
+        });
+      }
     }
   }
 

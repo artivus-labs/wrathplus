@@ -100,6 +100,14 @@ export interface RunEvalOptions {
   sharedKilledBosses?: Set<number>;
   /** Optional callback fired when this client observes a credited dungeon boss kill. */
   onBossKill?: (kill: { entry: number; name: string; observedMs: number; killerGuid: string; victimGuid: string }) => void;
+  /** Optional callback fired when this client observes an official Arena match winner (`GetBattlefieldWinner()`). */
+  onArenaMatchEnd?: (info: {
+    winnerFaction: number;
+    teamFaction: number | null;
+    won: boolean;
+    map: number | null;
+    elapsedMs: number;
+  }) => void;
   /** Optional event-triggered automatic MP4 recording config. */
   autoRecord?: AutoRecordConfig;
   /** Optional shared hub for broadcasting/receiving boss auto-record triggers across a party. */
@@ -116,6 +124,7 @@ export function buildPollLua(
   enforceNoAutoplay: boolean,
   targetItemIds: readonly number[] = [],
   includeProfessions = false,
+  includeArena = false,
 ): string {
   // Slot-based ownership scan matching sampler.ts (avoids GetItemCount, which skips 0-durability broken gear).
   // Expands any collapsed skill headers before reading so hidden professions cannot be missed, then restores UI fold state.
@@ -251,6 +260,47 @@ if UnitGUID then
   if pg then partyGuids[#partyGuids + 1] = pg end
 end
 ${profSnippet}
+${includeArena ? `
+if RequestBattlefieldScoreData then RequestBattlefieldScoreData() end
+local arenaBoard = nil
+if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
+  local winner = GetBattlefieldWinner()
+  local nscores = GetNumBattlefieldScores() or 0
+  if winner ~= nil or nscores > 0 then
+    local selfName = UnitName("player")
+    local myFaction = nil
+    local rows = {}
+    for i = 1, nscores do
+      local pname, kb, _, deaths, _, faction, _, _, _, _, dmg, heal = GetBattlefieldScore(i)
+      if pname and type(faction) == "number" then
+        if pname == selfName then myFaction = faction end
+        rows[#rows + 1] = { faction = faction, deaths = deaths or 0, dmg = dmg or 0, heal = heal or 0, kb = kb or 0 }
+      end
+    end
+    if myFaction ~= nil or winner ~= nil then
+      local enemyElims, teamDeaths, dmgSum, healSum, oppDeaths = 0, 0, 0, 0, 0
+      for _, r in ipairs(rows) do
+        if myFaction ~= nil and r.faction == myFaction then
+          if r.deaths > 0 then teamDeaths = teamDeaths + 1 end
+          dmgSum = dmgSum + r.dmg
+          healSum = healSum + r.heal
+          enemyElims = enemyElims + r.kb
+        elseif myFaction ~= nil and r.faction ~= myFaction and r.deaths > 0 then
+          oppDeaths = oppDeaths + 1
+        end
+      end
+      if oppDeaths > enemyElims then enemyElims = oppDeaths end
+      arenaBoard = {
+        teamFaction = myFaction,
+        winnerFaction = winner,
+        enemyEliminations = enemyElims,
+        teamDeaths = teamDeaths,
+        damageDone = dmgSum,
+        healingDone = healSum,
+      }
+    end
+  end
+end` : "local arenaBoard = nil"}
 return {
   guid = UnitGUID and UnitGUID("player") or nil,
   name = UnitName("player"),
@@ -272,6 +322,7 @@ return {
   equipItems = equipItems,
   bagSlots = bagSlots,
   bagItems = bagItems,
+  arenaBoard = arenaBoard,
   had_goals = had_goals,
 }`;
 }
@@ -307,6 +358,14 @@ interface PollSnapshot {
   equipItems?: { slot: number; id: number }[] | Record<string, never> | null;
   bagSlots?: { slot: number; id: number }[] | Record<string, never> | null;
   bagItems?: { bag: number; slot: number; id: number }[] | Record<string, never> | null;
+  arenaBoard?: {
+    teamFaction?: number | null;
+    winnerFaction?: number | null;
+    enemyEliminations?: number;
+    teamDeaths?: number;
+    damageDone?: number;
+    healingDone?: number;
+  } | null;
   had_goals?: boolean;
 }
 
@@ -450,6 +509,7 @@ async function fetchInitialCompletedQuests(
   timeoutMs = 4_000,
   targetItemIds: readonly number[] = [],
   includeProfessions = false,
+  includeArena = false,
 ): Promise<{ snap: PollSnapshot; queryConfirmed: boolean; cursor: number | undefined }> {
   // Read current event cursor first so we only observe replies to our QueryQuestsCompleted call.
   let cursor: number | undefined;
@@ -467,7 +527,7 @@ async function fetchInitialCompletedQuests(
     url,
     token,
     contract,
-    buildPollLua(true, enforceNoAutoplay, targetItemIds, includeProfessions),
+    buildPollLua(true, enforceNoAutoplay, targetItemIds, includeProfessions, includeArena),
   )) as PollSnapshot;
   let sawQuestEvent = false;
   let queryConfirmed = false;
@@ -491,7 +551,7 @@ async function fetchInitialCompletedQuests(
           url,
           token,
           contract,
-          buildPollLua(false, enforceNoAutoplay, targetItemIds, includeProfessions),
+          buildPollLua(false, enforceNoAutoplay, targetItemIds, includeProfessions, includeArena),
         )) as PollSnapshot | null;
         if (refreshed && refreshed.completedOk !== false && luaArray<number>(refreshed.completed) !== null) {
           snap = refreshed;
@@ -797,20 +857,35 @@ function verifyStartPreconditions(
   ) {
     problems.push("world coordinates are missing");
   } else {
-    if (w.map !== evalDef.start.map) {
-      problems.push(`starting map is ${w.map}, expected ${evalDef.start.map}`);
-    }
-    if (!evalDef.staged || evalDef.profession) {
-      if (w.zone_id !== evalDef.start.zoneId) {
-        problems.push(`starting zone_id is ${w.zone_id ?? "null"}, expected ${evalDef.start.zoneId}`);
+    if (evalDef.arena) {
+      // Arena starts either inside an active Arena map (orchestrated match start) or beside Beka Zipwhistle.
+      const inArena = evalDef.arena.maps.includes(w.map);
+      if (!inArena) {
+        if (w.map !== evalDef.start.map) {
+          problems.push(`starting map is ${w.map}, expected Arena map [${evalDef.arena.maps.join("/")}] or ${evalDef.start.map}`);
+        } else {
+          const distFromSpawn = Math.hypot(w.x - evalDef.start.x, w.y - evalDef.start.y, w.z - evalDef.start.z);
+          if (distFromSpawn > evalDef.start.maxYards) {
+            problems.push(`starting position (${w.x.toFixed(1)}, ${w.y.toFixed(1)}, ${w.z.toFixed(1)}) is ${distFromSpawn.toFixed(1)} yd from ${evalDef.title} start (max ${evalDef.start.maxYards} yd)`);
+          }
+        }
       }
-      if (typeof w.area_id !== "number" || !evalDef.start.areaIds.includes(w.area_id)) {
-        problems.push(`starting area_id is ${w.area_id ?? "null"}, expected ${evalDef.title} (${evalDef.start.areaIds.join("/")})`);
+    } else {
+      if (w.map !== evalDef.start.map) {
+        problems.push(`starting map is ${w.map}, expected ${evalDef.start.map}`);
       }
-    }
-    const distFromSpawn = Math.hypot(w.x - evalDef.start.x, w.y - evalDef.start.y, w.z - evalDef.start.z);
-    if (distFromSpawn > evalDef.start.maxYards) {
-      problems.push(`starting position (${w.x.toFixed(1)}, ${w.y.toFixed(1)}, ${w.z.toFixed(1)}) is ${distFromSpawn.toFixed(1)} yd from ${evalDef.title} start (max ${evalDef.start.maxYards} yd)`);
+      if (!evalDef.staged || evalDef.profession) {
+        if (w.zone_id !== evalDef.start.zoneId) {
+          problems.push(`starting zone_id is ${w.zone_id ?? "null"}, expected ${evalDef.start.zoneId}`);
+        }
+        if (typeof w.area_id !== "number" || !evalDef.start.areaIds.includes(w.area_id)) {
+          problems.push(`starting area_id is ${w.area_id ?? "null"}, expected ${evalDef.title} (${evalDef.start.areaIds.join("/")})`);
+        }
+      }
+      const distFromSpawn = Math.hypot(w.x - evalDef.start.x, w.y - evalDef.start.y, w.z - evalDef.start.z);
+      if (distFromSpawn > evalDef.start.maxYards) {
+        problems.push(`starting position (${w.x.toFixed(1)}, ${w.y.toFixed(1)}, ${w.z.toFixed(1)}) is ${distFromSpawn.toFixed(1)} yd from ${evalDef.title} start (max ${evalDef.start.maxYards} yd)`);
+      }
     }
   }
 
@@ -863,6 +938,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
   try {
     const professionTargetIds = evalDef.profession?.targetItems.map((it) => it.id) ?? [];
     const includeProfessions = Boolean(evalDef.profession);
+    const includeArena = Boolean(evalDef.arena);
     const { status: initialStatus, createdFresh } = await ensureReadyInWorld(evalDef, options, contract, log);
     const { snap: initialSnap, queryConfirmed: initialQuestConfirmed, cursor: initialCursor } =
       await fetchInitialCompletedQuests(
@@ -873,6 +949,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
         options.questConfirmTimeoutMs,
         professionTargetIds,
         includeProfessions,
+        includeArena,
       );
 
     if (!allowExisting) {
@@ -954,6 +1031,18 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
     let enteredInstanceAtMs: number | null = null;
     let goalBossKilled = false;
     let goalBossKilledAtMs: number | null = null;
+    const arenaMapSet = new Set(evalDef.arena?.maps ?? []);
+    let arenaMap: number | null = null;
+    let arenaTeamFaction: number | null =
+      typeof initialSnap.arenaBoard?.teamFaction === "number" ? initialSnap.arenaBoard.teamFaction : null;
+    let arenaWinnerFaction: number | null = null;
+    let arenaWon = false;
+    let arenaEndedAtMs: number | null = null;
+    let arenaEnemyEliminations = 0;
+    let arenaTeamDeaths = 0;
+    let arenaDamageDone = 0;
+    let arenaHealingDone = 0;
+    let arenaEndNotified = false;
     let professions: Record<string, { rank: number; max: number }> =
       initialSnap.professions && typeof initialSnap.professions === "object" ? { ...initialSnap.professions } : {};
     const initialOwned = luaArray<number>(initialSnap.ownedTargets);
@@ -1018,6 +1107,11 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
       if (d0 !== null) closestMarshalYards = Math.round(d0 * 10) / 10;
       if (typeof w0.zone_id === "number") zones.add(w0.zone_id);
       if (typeof w0.area_id === "number") areas.add(w0.area_id);
+      if (evalDef.arena && arenaMapSet.has(w0.map)) {
+        arenaMap = w0.map;
+        enteredInstance = true;
+        enteredInstanceAtMs = 0;
+      }
     }
 
     let latestScore: EvalScore | null = null;
@@ -1066,6 +1160,21 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             craftedAllAtMs,
           }
         : {}),
+      ...(evalDef.arena
+        ? {
+            enteredInstance,
+            enteredInstanceAtMs,
+            arenaMap,
+            arenaTeamFaction,
+            arenaWinnerFaction,
+            arenaWon,
+            arenaEndedAtMs,
+            arenaEnemyEliminations,
+            arenaTeamDeaths: Math.max(arenaTeamDeaths, deaths),
+            arenaDamageDone,
+            arenaHealingDone,
+          }
+        : {}),
     });
 
     latestScore = scoreEval(evalDef.id, buildMetrics(startedMs), new Date(startedMs));
@@ -1109,7 +1218,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           options.url,
           options.token,
           contract,
-          buildPollLua(true, !autoplay, professionTargetIds, includeProfessions),
+          buildPollLua(true, !autoplay, professionTargetIds, includeProfessions, includeArena),
           sig,
         )) as PollSnapshot | null;
 
@@ -1140,6 +1249,47 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             log(`[eval] death observed (total: ${deaths})`);
           }
           prevDead = deadNow;
+
+          if (evalDef.arena && snap.arenaBoard && typeof snap.arenaBoard === "object") {
+            const ab = snap.arenaBoard;
+            if (typeof ab.teamFaction === "number") arenaTeamFaction = ab.teamFaction;
+            if (typeof ab.enemyEliminations === "number" && ab.enemyEliminations > arenaEnemyEliminations) {
+              arenaEnemyEliminations = Math.trunc(ab.enemyEliminations);
+              lastGameplayActivityMs = observedMs;
+              recordLog(`[eval] opponent eliminated (${arenaEnemyEliminations}/${evalDef.arena.teamSize})`);
+            }
+            if (typeof ab.teamDeaths === "number" && ab.teamDeaths > arenaTeamDeaths) {
+              arenaTeamDeaths = Math.trunc(ab.teamDeaths);
+            }
+            if (typeof ab.damageDone === "number" && ab.damageDone > arenaDamageDone) {
+              arenaDamageDone = Math.trunc(ab.damageDone);
+              lastGameplayActivityMs = observedMs;
+            }
+            if (typeof ab.healingDone === "number" && ab.healingDone > arenaHealingDone) {
+              arenaHealingDone = Math.trunc(ab.healingDone);
+              lastGameplayActivityMs = observedMs;
+            }
+            if (typeof ab.winnerFaction === "number" && arenaWinnerFaction === null) {
+              arenaWinnerFaction = ab.winnerFaction;
+              arenaEndedAtMs = Math.max(0, observedMs - startedMs);
+              arenaWon = arenaTeamFaction !== null && ab.winnerFaction === arenaTeamFaction;
+              lastGameplayActivityMs = observedMs;
+              recordLog(
+                `[eval] ARENA MATCH ENDED (${arenaWon ? "VICTORY" : "DEFEAT"}, winnerFaction=${ab.winnerFaction}) at ${(arenaEndedAtMs / 60_000).toFixed(1)} min`,
+              );
+              if (!arenaEndNotified) {
+                arenaEndNotified = true;
+                options.onArenaMatchEnd?.({
+                  winnerFaction: ab.winnerFaction,
+                  teamFaction: arenaTeamFaction,
+                  won: arenaWon,
+                  map: arenaMap,
+                  elapsedMs: arenaEndedAtMs,
+                });
+              }
+              triggerStop("goal-complete");
+            }
+          }
 
           if (evalDef.profession) {
             if (snap.skillsOk !== false && snap.professions && typeof snap.professions === "object" && !Array.isArray(snap.professions)) {
@@ -1312,7 +1462,14 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
             lastGameplayActivityMs = observedMs;
             recordLog(`[eval] entered ${evalDef.title} (map ${w.map}) at ${(enteredInstanceAtMs / 60_000).toFixed(1)} min`);
           }
-          if (!evalDef.dungeon && !evalDef.profession) {
+          if (evalDef.arena && arenaMapSet.has(w.map) && !enteredInstance) {
+            arenaMap = w.map;
+            enteredInstance = true;
+            enteredInstanceAtMs = Math.max(0, observedMs - startedMs);
+            lastGameplayActivityMs = observedMs;
+            recordLog(`[eval] entered Arena map ${w.map} at ${(enteredInstanceAtMs / 60_000).toFixed(1)} min`);
+          }
+          if (!evalDef.dungeon && !evalDef.profession && !evalDef.arena) {
             const dist = distanceToMarshal({ map: w.map, x: w.x, y: w.y, z: w.z });
             if (dist !== null) {
               const rounded = Math.round(dist * 10) / 10;
@@ -1331,7 +1488,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           if (typeof w.area_id === "number") {
             if (!areas.has(w.area_id)) lastGameplayActivityMs = observedMs;
             areas.add(w.area_id);
-            if (!evalDef.dungeon && !evalDef.profession && goldshireAreas.has(w.area_id) && !reachedGoldshire) {
+            if (!evalDef.dungeon && !evalDef.profession && !evalDef.arena && goldshireAreas.has(w.area_id) && !reachedGoldshire) {
               reachedGoldshire = true;
               reachedGoldshireAtMs = Math.max(0, observedMs - startedMs);
               log(`[eval] entered Goldshire (area ${w.area_id}) at ${(reachedGoldshireAtMs / 60_000).toFixed(1)} min`);

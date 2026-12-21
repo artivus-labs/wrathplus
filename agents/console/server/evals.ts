@@ -32,6 +32,27 @@ import {
   scoreIcc,
 } from "./evals-icc.ts";
 import {
+  ARENA_3V3,
+  ARENA_3V3_EVAL_ID,
+  ARENA_3V3_MAX_DURATION_MS,
+  ARENA_3V3_MEMBERS,
+  ARENA_3V3_START_COPPER,
+  ARENA_BATTLEMASTER,
+  ARENA_MAP_NAMES,
+  ARENA_MAPS,
+  ARENA_PVP_LOADOUTS,
+  ARENA_STARTER_BAGS,
+  ARENA_TEAM_ALPHA,
+  ARENA_TEAM_BETA,
+  buildArenaPrompt,
+  isArenaMap,
+  scoreArena,
+  type ArenaGearPiece,
+  type ArenaMemberSpec,
+  type ArenaSpecLoadout,
+  type ArenaTeamId,
+} from "./evals-arena.ts";
+import {
   KHARANOS_SMITHING,
   KHARANOS_SMITHING_EVAL_ID,
   KHARANOS_SMITHING_ITEMS,
@@ -46,6 +67,19 @@ import {
 } from "./evals-profession.ts";
 
 export {
+  ARENA_3V3,
+  ARENA_3V3_EVAL_ID,
+  ARENA_3V3_MAX_DURATION_MS,
+  ARENA_3V3_MEMBERS,
+  ARENA_3V3_START_COPPER,
+  ARENA_BATTLEMASTER,
+  ARENA_MAP_NAMES,
+  ARENA_MAPS,
+  ARENA_PVP_LOADOUTS,
+  ARENA_STARTER_BAGS,
+  ARENA_TEAM_ALPHA,
+  ARENA_TEAM_BETA,
+  buildArenaPrompt,
   buildDeadminesPrompt,
   buildIccPrompt,
   creatureEntryFromGuid,
@@ -64,6 +98,7 @@ export {
   ICECROWN_CITADEL_GOAL_BOSS_ENTRY,
   ICECROWN_CITADEL_INSTANCE_MAP,
   ICECROWN_CITADEL_MEMBERS,
+  isArenaMap,
   KHARANOS_SMITHING,
   KHARANOS_SMITHING_EVAL_ID,
   KHARANOS_SMITHING_ITEMS,
@@ -71,10 +106,15 @@ export {
   KHARANOS_SMITHING_STARTER_BAGS,
   KHARANOS_SMITHING_STARTER_GEAR,
   PROFESSION_SKILL_IDS,
+  scoreArena,
   scoreDeadmines,
   scoreIcc,
   scoreProfession,
   SKILL_NAME_BY_ID,
+  type ArenaGearPiece,
+  type ArenaMemberSpec,
+  type ArenaSpecLoadout,
+  type ArenaTeamId,
   type CraftedItemSpec,
   type DungeonBoss,
   type PartyMemberSpec,
@@ -96,7 +136,7 @@ export interface EvalQuest {
 
 export interface EvalDefinition {
   id: string;
-  kind?: "quest" | "dungeon" | "profession";
+  kind?: "quest" | "dungeon" | "profession" | "arena";
   title: string;
   summary: string;
   start: {
@@ -138,6 +178,13 @@ export interface EvalDefinition {
     startBagItemIds?: readonly number[];
     /** Item IDs allowed in backpack/bags at start (e.g. Hearthstone 6948). */
     allowedStartBagItemIds?: readonly number[];
+  };
+  /** Set for 3v3 PvP Arena scenarios scored by Arena match outcome, eliminations, and scoreboard impact. */
+  arena?: {
+    maps: readonly number[];
+    teamSize: number;
+    battlemasterEntry: number;
+    impactTarget: number;
   };
   maxDurationMs: number;
   idleMs: number;
@@ -227,6 +274,7 @@ export const EVALS: Readonly<Record<string, EvalDefinition>> = {
   [ICECROWN_CITADEL_EVAL_ID]: ICECROWN_CITADEL,
   [ICECROWN_CITADEL_25_EVAL_ID]: ICECROWN_CITADEL_25,
   [KHARANOS_SMITHING_EVAL_ID]: KHARANOS_SMITHING,
+  [ARENA_3V3_EVAL_ID]: ARENA_3V3,
 };
 
 export function getEval(id: string): EvalDefinition | undefined {
@@ -266,6 +314,24 @@ export interface EvalMetrics {
   ownedTargetItemIds?: number[];
   /** Profession evals: elapsed ms when all target items & required skills were first satisfied. */
   craftedAllAtMs?: number | null;
+  /** Arena evals: active Arena instance map ID (559/562/572/617/618). */
+  arenaMap?: number | null;
+  /** Arena evals: official Arena team faction (`0` or `1`) from `GetBattlefieldScore`. */
+  arenaTeamFaction?: number | null;
+  /** Arena evals: official match winner (`0` or `1`) from `GetBattlefieldWinner()`, or null while active. */
+  arenaWinnerFaction?: number | null;
+  /** Arena evals: true once `arenaWinnerFaction === arenaTeamFaction`. */
+  arenaWon?: boolean;
+  /** Arena evals: elapsed ms when match winner was observed. */
+  arenaEndedAtMs?: number | null;
+  /** Arena evals: opposing players eliminated (`0..teamSize`). */
+  arenaEnemyEliminations?: number;
+  /** Arena evals: teammates defeated (`0..teamSize`). */
+  arenaTeamDeaths?: number;
+  /** Arena evals: combined team damage from official Arena scoreboard. */
+  arenaDamageDone?: number;
+  /** Arena evals: combined team healing from official Arena scoreboard. */
+  arenaHealingDone?: number;
 }
 
 export interface RubricComponent {
@@ -468,6 +534,7 @@ export function scoreEval(evalId: string, metrics: EvalMetrics, now = new Date()
   if (evalId === DEADMINES_EVAL_ID) return scoreDeadmines(metrics, now);
   if (evalId === ICECROWN_CITADEL_EVAL_ID || evalId === ICECROWN_CITADEL_25_EVAL_ID) return scoreIcc(metrics, now, evalId);
   if (evalId === KHARANOS_SMITHING_EVAL_ID) return scoreProfession(KHARANOS_SMITHING, metrics, now);
+  if (evalId === ARENA_3V3_EVAL_ID) return scoreArena(ARENA_3V3, metrics, now);
   if (evalId === NORTHSHIRE_EVAL_ID) return scoreNorthshire(metrics, now);
   throw new Error(`unknown eval "${evalId}"`);
 }
@@ -550,6 +617,16 @@ export function scoreSessionDir(
   let enteredInstanceAtMs: number | null = null;
   let goalBossKilled = false;
   let goalBossKilledAtMs: number | null = null;
+  let arenaMap: number | null = null;
+  let arenaTeamFaction: number | null = null;
+  let arenaWinnerFaction: number | null = null;
+  let arenaWon = false;
+  let arenaEndedAtMs: number | null = null;
+  let arenaEnemyEliminations = 0;
+  let arenaTeamDeaths = 0;
+  let arenaDamageDone = 0;
+  let arenaHealingDone = 0;
+  const arenaMapSet = new Set(evalDef.arena?.maps ?? []);
   const killedBossEntries = new Set<number>();
   const dungeonBossSet = new Set(evalDef.dungeon?.bosses.map((b) => b.entry) ?? []);
   const selfGuid =
@@ -697,6 +774,10 @@ export function scoreSessionDir(
       typeof r.z === "number"
     ) {
       if (evalDef.dungeon && r.map === evalDef.dungeon.instanceMap) markInstance(ts);
+      if (evalDef.arena && arenaMapSet.has(r.map)) {
+        if (arenaMap === null) arenaMap = r.map;
+        markInstance(ts);
+      }
       const dist = distanceToMarshal({ map: r.map, x: r.x, y: r.y, z: r.z });
       if (dist !== null) {
         if (closestMarshalYards === null || dist < closestMarshalYards) closestMarshalYards = round1(dist);
@@ -741,6 +822,10 @@ export function scoreSessionDir(
     if (r.kind === "key" && r.state && typeof r.state === "object") {
       const st = r.state as Record<string, unknown>;
       if (evalDef.dungeon && st.map === evalDef.dungeon.instanceMap) markInstance(ts);
+      if (evalDef.arena && typeof st.map === "number" && arenaMapSet.has(st.map)) {
+        if (arenaMap === null) arenaMap = st.map;
+        markInstance(ts);
+      }
       if ("group" in st) {
         const grp = st.group as { members?: unknown } | null | undefined;
         if (grp === null) {
@@ -778,6 +863,32 @@ export function scoreSessionDir(
       if (goldshireAreas.has(r.to)) markGoldshire(ts);
     }
     if (r.kind === "level" && typeof r.to === "number" && r.to > level) level = r.to;
+    if (evalDef.arena && r.kind === "arena") {
+      if (typeof r.map === "number" && arenaMapSet.has(r.map)) {
+        arenaMap = r.map;
+        markInstance(ts);
+      }
+      if (typeof r.teamFaction === "number") arenaTeamFaction = r.teamFaction;
+      if (typeof r.enemyEliminations === "number") {
+        arenaEnemyEliminations = Math.max(arenaEnemyEliminations, Math.trunc(r.enemyEliminations));
+      }
+      if (typeof r.teamDeaths === "number") {
+        arenaTeamDeaths = Math.max(arenaTeamDeaths, Math.trunc(r.teamDeaths));
+      }
+      if (typeof r.damageDone === "number") {
+        arenaDamageDone = Math.max(arenaDamageDone, Math.trunc(r.damageDone));
+      }
+      if (typeof r.healingDone === "number") {
+        arenaHealingDone = Math.max(arenaHealingDone, Math.trunc(r.healingDone));
+      }
+      if (typeof r.winnerFaction === "number") {
+        arenaWinnerFaction = r.winnerFaction;
+        if (arenaEndedAtMs === null) arenaEndedAtMs = Math.max(0, ts - started);
+        if (arenaTeamFaction !== null && r.winnerFaction === arenaTeamFaction) {
+          arenaWon = true;
+        }
+      }
+    }
   }
 
   const toolCalls = callRows.filter((r) => r.kind === "call" && (maxTs === undefined || typeof r.ts !== "number" || r.ts <= maxTs)).length;
@@ -814,6 +925,21 @@ export function scoreSessionDir(
           professions: currentProfessions(),
           ownedTargetItemIds: currentOwnedTargets(),
           craftedAllAtMs,
+        }
+      : {}),
+    ...(evalDef.arena
+      ? {
+          enteredInstance,
+          enteredInstanceAtMs,
+          arenaMap,
+          arenaTeamFaction,
+          arenaWinnerFaction,
+          arenaWon,
+          arenaEndedAtMs,
+          arenaEnemyEliminations,
+          arenaTeamDeaths: Math.max(arenaTeamDeaths, deaths),
+          arenaDamageDone,
+          arenaHealingDone,
         }
       : {}),
   });

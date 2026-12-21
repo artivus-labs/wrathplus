@@ -6,7 +6,9 @@ import { existsSync, readFileSync } from "node:fs";
 import type { SamplePort } from "../scorecard.ts";
 import type { TraceChatKind, TraceTarget } from "./format.ts";
 import { PLAYER_CHAT_EVENTS } from "./gate.ts";
-import type { RecordedKill, SessionSample, SessionWriter } from "./writer.ts";
+import type { RecordedArenaState, RecordedKill, SessionSample, SessionWriter } from "./writer.ts";
+
+const ARENA_MAP_IDS = new Set([559, 562, 572, 617, 618]);
 
 /** Extract 24-bit creature/vehicle entry ID from a WoW 3.3.5a 64-bit hex GUID (`0xF130...`/`0xF150...`). */
 function creatureEntryFromGuid(guid: unknown): number | null {
@@ -29,10 +31,11 @@ const COMBATLOG_AFFILIATION_GROUP = 0x01 | 0x02 | 0x04;
 
 /** Stock-API Lua read: character identity, unit state, quest log and server-confirmed completed
  *  quests (`GetQuestsCompleted`). Triggers `QueryQuestsCompleted` when asked. */
-export function buildSampleLua(queryQuests: boolean): string {
+export function buildSampleLua(queryQuests: boolean, requestArenaScore = false): string {
   return `
 local ok_q = GetQuestsCompleted ~= nil
 if ${queryQuests ? "true" : "false"} and QueryQuestsCompleted then QueryQuestsCompleted() end
+if ${requestArenaScore ? "true" : "false"} and RequestBattlefieldScoreData then RequestBattlefieldScoreData() end
 local completed = nil
 if ok_q then
   local raw = GetQuestsCompleted()
@@ -182,6 +185,45 @@ if GetNumSkillLines and GetSkillLineInfo then
     end
   end
 end
+local arenaBoard = nil
+if GetBattlefieldWinner and GetNumBattlefieldScores and GetBattlefieldScore then
+  local winner = GetBattlefieldWinner()
+  local nscores = GetNumBattlefieldScores() or 0
+  if winner ~= nil or nscores > 0 then
+    local selfName = UnitName("player")
+    local myFaction = nil
+    local rows = {}
+    for i = 1, nscores do
+      local pname, kb, _, deaths, _, faction, _, _, _, _, dmg, heal = GetBattlefieldScore(i)
+      if pname and type(faction) == "number" then
+        if pname == selfName then myFaction = faction end
+        rows[#rows + 1] = { faction = faction, deaths = deaths or 0, dmg = dmg or 0, heal = heal or 0, kb = kb or 0 }
+      end
+    end
+    if myFaction ~= nil or winner ~= nil then
+      local enemyElims, teamDeaths, dmgSum, healSum, oppDeaths = 0, 0, 0, 0, 0
+      for _, r in ipairs(rows) do
+        if myFaction ~= nil and r.faction == myFaction then
+          if r.deaths > 0 then teamDeaths = teamDeaths + 1 end
+          dmgSum = dmgSum + r.dmg
+          healSum = healSum + r.heal
+          enemyElims = enemyElims + r.kb
+        elseif myFaction ~= nil and r.faction ~= myFaction and r.deaths > 0 then
+          oppDeaths = oppDeaths + 1
+        end
+      end
+      if oppDeaths > enemyElims then enemyElims = oppDeaths end
+      arenaBoard = {
+        teamFaction = myFaction,
+        winnerFaction = winner,
+        enemyEliminations = enemyElims,
+        teamDeaths = teamDeaths,
+        damageDone = dmgSum,
+        healingDone = healSum,
+      }
+    end
+  end
+end
 return {
   guid = UnitGUID and UnitGUID("player") or nil,
   name = UnitName("player"),
@@ -211,6 +253,7 @@ return {
   nearbyPlayers = nearbyPlayers,
   partyGuids = partyGuids,
   petGuids = petGuids,
+  arenaBoard = arenaBoard,
 }`;
 }
 
@@ -268,6 +311,14 @@ interface LuaSnapshot {
   nearbyPlayers?: { guid?: string | null; name?: string | null }[];
   partyGuids?: string[];
   petGuids?: string[];
+  arenaBoard?: {
+    teamFaction?: number | null;
+    winnerFaction?: number | null;
+    enemyEliminations?: number;
+    teamDeaths?: number;
+    damageDone?: number;
+    healingDone?: number;
+  } | null;
 }
 
 interface EventEntry {
@@ -503,7 +554,8 @@ export class SessionSampler {
       const doQuery = this.#needQuestQuery || sawQuestEvent || this.#tickCount % this.#questQueryEvery === 0;
       this.#needQuestQuery = false;
 
-      const luaResp = (await this.#port.lua(buildSampleLua(doQuery))) as { ok?: boolean; values?: unknown[] } | null;
+      const inArenaMap = typeof status.world?.map === "number" && ARENA_MAP_IDS.has(status.world.map);
+      const luaResp = (await this.#port.lua(buildSampleLua(doQuery, inArenaMap))) as { ok?: boolean; values?: unknown[] } | null;
       const snap = (luaResp?.ok && Array.isArray(luaResp.values) ? luaResp.values[0] : null) as LuaSnapshot | null;
 
       // Never fold character-dependent /status fallbacks when /lua failed or returned no GUID.
@@ -606,6 +658,20 @@ export class SessionSampler {
       const inv = asTupleList(snap?.inv);
       const skills = asTupleList(snap?.skills);
 
+      const arena: RecordedArenaState | null =
+        inArenaMap && snap?.arenaBoard && typeof snap.arenaBoard === "object"
+          ? {
+              map: status.world!.map!,
+              teamFaction: typeof snap.arenaBoard.teamFaction === "number" ? snap.arenaBoard.teamFaction : null,
+              winnerFaction: typeof snap.arenaBoard.winnerFaction === "number" ? snap.arenaBoard.winnerFaction : null,
+              enemyEliminations:
+                typeof snap.arenaBoard.enemyEliminations === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.enemyEliminations)) : 0,
+              teamDeaths: typeof snap.arenaBoard.teamDeaths === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.teamDeaths)) : 0,
+              damageDone: typeof snap.arenaBoard.damageDone === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.damageDone)) : 0,
+              healingDone: typeof snap.arenaBoard.healingDone === "number" ? Math.max(0, Math.trunc(snap.arenaBoard.healingDone)) : 0,
+            }
+          : null;
+
       const sample: SessionSample = {
         ts: sampleTs,
         character: snap?.guid
@@ -647,6 +713,7 @@ export class SessionSampler {
         group,
         ...(qdone.length > 0 ? { qdone } : {}),
         ...(kills.length > 0 ? { kills } : {}),
+        ...(arena ? { arena } : {}),
         ...(chat.length > 0 ? { chat } : {}),
         stream: { connected: true, events: this.#eventsCount, seq: this.#cursor ?? 0 },
       };
