@@ -222,6 +222,26 @@ export function verifyStagedInventoryRows(rawRows: string): void {
   }
 }
 
+/** Verify the final `character_spell` rows match the exact deterministic Lv6 Paladin spellbook. */
+export function verifyStagedSpellRows(rawRows: string): void {
+  const actual = new Set<number>();
+  for (const line of rawRows.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const id = Number(trimmed);
+    if (Number.isInteger(id) && id > 0) actual.add(id);
+  }
+  const expected = new Set<number>(KHARANOS_PALADIN_SPELLS);
+  const missing = [...expected].filter((id) => !actual.has(id));
+  const extra = [...actual].filter((id) => !expected.has(id));
+  if (missing.length > 0 || extra.length > 0) {
+    const parts: string[] = [];
+    if (missing.length > 0) parts.push(`missing spells [${missing.join(", ")}]`);
+    if (extra.length > 0) parts.push(`unexpected spells [${extra.join(", ")}]`);
+    throw new Error(`post-stage spellbook verification failed: ${parts.join("; ")}`);
+  }
+}
+
 async function defaultExecMysql(dbContainer: string, dbPassword: string, sql: string): Promise<string> {
   const proc = Bun.spawn(["docker", "exec", "-e", `MYSQL_PWD=${dbPassword}`, dbContainer, "mysql", "-uroot", "-N", "-e", sql], {
     stdout: "pipe",
@@ -419,6 +439,13 @@ export async function stageProfessionEval(
     `SELECT ci.bag, ci.slot, ii.itemEntry FROM acore_characters.character_inventory ci JOIN acore_characters.item_instance ii ON ii.guid = ci.item WHERE ci.guid = ${guid} ORDER BY ci.bag, ci.slot;`,
   );
   verifyStagedInventoryRows(invRows);
+
+  const spellRows = await execMysql(
+    dbContainer,
+    dbPass,
+    `SELECT spell FROM acore_characters.character_spell WHERE guid = ${guid} ORDER BY spell;`,
+  );
+  verifyStagedSpellRows(spellRows);
 
   log(`[stage] ready: ${character} (guid=${guid}, ${account}) staged for ${KHARANOS_SMITHING_EVAL_ID} in Kharanos`);
   return { account, character, guid };

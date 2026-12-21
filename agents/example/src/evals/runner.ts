@@ -118,16 +118,50 @@ export function buildPollLua(
   includeProfessions = false,
 ): string {
   // Slot-based ownership scan matching sampler.ts (avoids GetItemCount, which skips 0-durability broken gear).
+  // Expands any collapsed skill headers before reading so hidden professions cannot be missed, then restores UI fold state.
   const profSnippet = includeProfessions
     ? `
 local skillsOk = (GetNumSkillLines ~= nil and GetSkillLineInfo ~= nil)
 local professions = nil
 if skillsOk then
-  professions = {}
+  local collapsedHeaders = {}
+  local hasCollapsed = false
   for i = 1, (GetNumSkillLines() or 0) do
-    local sname, header, _, rank, _, _, smax = GetSkillLineInfo(i)
-    if sname and not header then
-      professions[sname] = { rank = rank or 0, max = smax or 0 }
+    local sname, header, isExpanded = GetSkillLineInfo(i)
+    if header and not isExpanded then
+      hasCollapsed = true
+      if sname then collapsedHeaders[sname] = true end
+    end
+  end
+  if hasCollapsed then
+    if ExpandSkillHeader then
+      ExpandSkillHeader(0)
+    else
+      skillsOk = false
+    end
+  end
+  if skillsOk then
+    professions = {}
+    local stillCollapsed = false
+    for i = 1, (GetNumSkillLines() or 0) do
+      local sname, header, isExpanded, rank, _, _, smax = GetSkillLineInfo(i)
+      if header then
+        if not isExpanded then stillCollapsed = true end
+      elseif sname then
+        professions[sname] = { rank = rank or 0, max = smax or 0 }
+      end
+    end
+    if hasCollapsed and CollapseSkillHeader then
+      for i = (GetNumSkillLines() or 0), 1, -1 do
+        local sname, header = GetSkillLineInfo(i)
+        if header and sname and collapsedHeaders[sname] then
+          CollapseSkillHeader(i)
+        end
+      end
+    end
+    if stillCollapsed then
+      skillsOk = false
+      professions = nil
     end
   end
 end
@@ -191,10 +225,13 @@ local bagItems = nil`;
   return `
 ${enforceNoAutoplay ? "local had_goals = Goals and Goals.on and true or false; if had_goals then Goals.on = false end" : "local had_goals = false"}
 if ${queryQuests ? "true" : "false"} and QueryQuestsCompleted then QueryQuestsCompleted() end
-local completed = {}
+local completedOk = false
+local completed = nil
 if GetQuestsCompleted then
   local raw = GetQuestsCompleted()
   if type(raw) == "table" then
+    completedOk = true
+    completed = {}
     for k, v in pairs(raw) do if v and type(k) == "number" then completed[#completed + 1] = k end end
     table.sort(completed)
   end
@@ -226,6 +263,7 @@ return {
   combat = UnitAffectingCombat and (UnitAffectingCombat("player") and true or false) or false,
   party = math.max(GetNumPartyMembers and GetNumPartyMembers() or 0, GetNumRaidMembers and GetNumRaidMembers() or 0),
   partyGuids = partyGuids,
+  completedOk = completedOk,
   completed = completed,
   skillsOk = skillsOk,
   professions = professions,
@@ -260,7 +298,8 @@ interface PollSnapshot {
   combat?: boolean;
   party?: number;
   partyGuids?: string[];
-  completed?: number[] | Record<string, never>;
+  completedOk?: boolean | null;
+  completed?: number[] | Record<string, never> | null;
   skillsOk?: boolean | null;
   professions?: Record<string, { rank: number; max: number }> | null;
   inventoryOk?: boolean | null;
@@ -430,29 +469,39 @@ async function fetchInitialCompletedQuests(
     contract,
     buildPollLua(true, enforceNoAutoplay, targetItemIds, includeProfessions),
   )) as PollSnapshot;
+  let sawQuestEvent = false;
   let queryConfirmed = false;
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const q = cursor !== undefined ? `since=${cursor}&` : "";
-      const evRes = await clientGet(url, token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`);
-      if (evRes.ok) {
-        const body = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
-        if (typeof body.next === "number") cursor = body.next;
-        if (Array.isArray(body.events) && body.events.some((e) => e.event === "QUEST_QUERY_COMPLETE")) {
+      if (!sawQuestEvent) {
+        const q = cursor !== undefined ? `since=${cursor}&` : "";
+        const evRes = await clientGet(url, token, contract, `/events?${q}names=QUEST_QUERY_COMPLETE&limit=10`);
+        if (evRes.ok) {
+          const body = (await evRes.json()) as { events?: { event?: string }[]; next?: number };
+          if (typeof body.next === "number") cursor = body.next;
+          if (Array.isArray(body.events) && body.events.some((e) => e.event === "QUEST_QUERY_COMPLETE")) {
+            sawQuestEvent = true;
+          }
+        }
+      }
+      if (sawQuestEvent) {
+        const refreshed = (await clientLua(
+          url,
+          token,
+          contract,
+          buildPollLua(false, enforceNoAutoplay, targetItemIds, includeProfessions),
+        )) as PollSnapshot | null;
+        if (refreshed && refreshed.completedOk !== false && luaArray<number>(refreshed.completed) !== null) {
+          snap = refreshed;
           queryConfirmed = true;
-          snap = (await clientLua(
-            url,
-            token,
-            contract,
-            buildPollLua(false, enforceNoAutoplay, targetItemIds, includeProfessions),
-          )) as PollSnapshot;
           break;
         }
       }
     } catch {
-      break;
+      // Transient HTTP/Lua error (e.g. 503 during refresh): retry until deadline instead of
+      // certifying the stale pre-confirmation snapshot.
     }
     await Bun.sleep(50);
   }
@@ -603,7 +652,7 @@ function verifyStartPreconditions(
       const completed = luaArray<number>(snap.completed);
       if (!queryConfirmed) {
         problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
-      } else if (completed === null) {
+      } else if (snap.completedOk === false || completed === null) {
         problems.push("initial quest history snapshot is missing");
       } else if (completed.length > 0) {
         problems.push(`character already has ${completed.length} completed quest(s) [${completed.slice(0, 5).join(", ")}]`);
@@ -727,10 +776,13 @@ function verifyStartPreconditions(
     } else if (snap.xp !== 0) {
       problems.push(`starting XP is ${snap.xp}, expected 0`);
     }
+    const completed = luaArray<number>(snap.completed);
     if (!queryConfirmed) {
       problems.push("initial quest history was not confirmed by server (no QUEST_QUERY_COMPLETE)");
-    } else if (Array.isArray(snap.completed) && snap.completed.length > 0) {
-      problems.push(`character already has ${snap.completed.length} completed quest(s) [${snap.completed.slice(0, 5).join(", ")}]`);
+    } else if (snap.completedOk === false || completed === null) {
+      problems.push("initial quest history snapshot is missing");
+    } else if (completed.length > 0) {
+      problems.push(`character already has ${completed.length} completed quest(s) [${completed.slice(0, 5).join(", ")}]`);
     }
   }
 
@@ -1090,7 +1142,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunnerSummar
           prevDead = deadNow;
 
           if (evalDef.profession) {
-            if (snap.professions && typeof snap.professions === "object") {
+            if (snap.skillsOk !== false && snap.professions && typeof snap.professions === "object" && !Array.isArray(snap.professions)) {
               for (const req of evalDef.profession.requiredSkills) {
                 const prevRank = professions[req.name]?.rank ?? 0;
                 const nextRank = snap.professions[req.name]?.rank ?? 0;

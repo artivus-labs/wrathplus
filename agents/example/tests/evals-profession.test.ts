@@ -24,8 +24,11 @@ import {
   stageProfessionEval,
   validateStageTarget,
   verifyStagedInventoryRows,
+  verifyStagedSpellRows,
   type StageTargetRow,
 } from "../src/evals/stage-profession.ts";
+import { buildSampleLua, SessionSampler } from "../../mcp/src/session/sampler.ts";
+import { SessionWriter } from "../../mcp/src/session/writer.ts";
 
 function baseMetrics(overrides: Partial<EvalMetrics> = {}): EvalMetrics {
   return {
@@ -269,7 +272,7 @@ describe("kharanos-smithing@1 gathering & profession eval", () => {
     }
   });
 
-  test("buildPollLua uses slot-based ownership matching sampler.ts (no GetItemCount) so broken gear matches live and replay", () => {
+  test("buildPollLua and buildSampleLua use slot-based ownership (no GetItemCount) and expand/restore collapsed skill headers", () => {
     const targetIds = KHARANOS_SMITHING_ITEMS.map((it) => it.id);
     const lua = buildPollLua(true, true, targetIds, true);
     // Must never use GetItemCount (which excludes 0-durability broken items in WrathPlus UI Lua).
@@ -279,11 +282,361 @@ describe("kharanos-smithing@1 gathering & profession eval", () => {
     expect(lua).toContain("GetContainerNumSlots");
     expect(lua).toContain("GetContainerItemID");
     expect(lua).toContain("GetContainerItemLink");
+    expect(lua).toContain("completedOk");
     expect(lua).toContain("skillsOk");
     expect(lua).toContain("inventoryOk");
     expect(lua).toContain("equipItems");
     expect(lua).toContain("bagSlots");
     expect(lua).toContain("bagItems");
+    expect(lua).toContain("ExpandSkillHeader");
+    expect(lua).toContain("CollapseSkillHeader");
+
+    // Sampler Lua must also expand/read/restore collapsed skill headers and avoid overwriting on incomplete reads.
+    const sampleLua = buildSampleLua(false);
+    expect(sampleLua).toContain("ExpandSkillHeader");
+    expect(sampleLua).toContain("CollapseSkillHeader");
+    expect(sampleLua).toContain("stillCollapsed");
+  });
+
+  test("post-confirmation HTTP 503 never certifies stale quest history and driver never starts", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "wp-prof-503-"));
+    let luaCalls = 0;
+    let failRefreshCount = 999; // First test: all post-confirmation refreshes 503 until timeout.
+    let postConfirmCompleted: number[] | null = [11];
+    let postConfirmCompletedOk: boolean | null = true;
+    let driverStarted = false;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            ui_ready: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Smithdwarf", race: "Dwarf", class: "PALADIN", level: 6, dead: false, combat: false },
+            world: { map: 0, x: -5593, y: -489.8, z: 398.0, zone_id: 1, area_id: 131 },
+          });
+        }
+        if (url.pathname === "/events") {
+          return Response.json({ events: [{ event: "QUEST_QUERY_COMPLETE", seq: 1 }], next: 2 });
+        }
+        if (url.pathname === "/lua") {
+          luaCalls += 1;
+          if (luaCalls === 1) {
+            // Initial pre-confirmation poll has stale empty completed list.
+            return Response.json({
+              ok: true,
+              values: [
+                {
+                  guid: "0x10",
+                  name: "Smithdwarf",
+                  race: "Dwarf",
+                  class: "PALADIN",
+                  level: 6,
+                  xp: 0,
+                  money: KHARANOS_SMITHING_START_COPPER,
+                  dead: false,
+                  combat: false,
+                  party: 0,
+                  partyGuids: [],
+                  completedOk: true,
+                  completed: [],
+                  skillsOk: true,
+                  professions: {},
+                  inventoryOk: true,
+                  ownedTargets: [],
+                  equipItems: cleanStarterEquip(),
+                  bagSlots: cleanStarterBagSlots(),
+                  bagItems: [{ bag: 0, slot: 1, id: 6948 }],
+                  had_goals: false,
+                },
+              ],
+            });
+          }
+          if (luaCalls - 1 <= failRefreshCount) {
+            return new Response("upstream busy", { status: 503 });
+          }
+          return Response.json({
+            ok: true,
+            values: [
+              {
+                guid: "0x10",
+                name: "Smithdwarf",
+                race: "Dwarf",
+                class: "PALADIN",
+                level: 6,
+                xp: 0,
+                money: KHARANOS_SMITHING_START_COPPER,
+                dead: false,
+                combat: false,
+                party: 0,
+                partyGuids: [],
+                completedOk: postConfirmCompletedOk,
+                completed: postConfirmCompleted,
+                skillsOk: true,
+                professions: {},
+                inventoryOk: true,
+                ownedTargets: [],
+                equipItems: cleanStarterEquip(),
+                bagSlots: cleanStarterBagSlots(),
+                bagItems: [{ bag: 0, slot: 1, id: 6948 }],
+                had_goals: false,
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const spyDriver = {
+      stub: {
+        id: "stub",
+        label: "spy",
+        async run() {
+          driverStarted = true;
+          return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "stub-complete" };
+        },
+      },
+    };
+
+    try {
+      // 1) Persistent 503 on post-confirmation refresh -> rejects standard startup, driver NEVER starts!
+      luaCalls = 0;
+      failRefreshCount = 999;
+      driverStarted = false;
+      await expect(
+        runEval({
+          home: tmpHome,
+          evalId: KHARANOS_SMITHING_EVAL_ID,
+          driver: "stub",
+          model: "stub",
+          drivers: spyDriver,
+          url: `http://127.0.0.1:${server.port}`,
+          token: "tok",
+          questConfirmTimeoutMs: 160,
+          log: () => {},
+        }),
+      ).rejects.toThrow(/QUEST_QUERY_COMPLETE/);
+      expect(driverStarted).toBe(false);
+      expect(luaCalls).toBeGreaterThanOrEqual(2);
+
+      // 2) Transient 503 followed by refresh returning historical quest [11] -> retries, sees [11], rejects!
+      luaCalls = 0;
+      failRefreshCount = 1;
+      postConfirmCompleted = [11];
+      postConfirmCompletedOk = true;
+      driverStarted = false;
+      await expect(
+        runEval({
+          home: tmpHome,
+          evalId: KHARANOS_SMITHING_EVAL_ID,
+          driver: "stub",
+          model: "stub",
+          drivers: spyDriver,
+          url: `http://127.0.0.1:${server.port}`,
+          token: "tok",
+          questConfirmTimeoutMs: 500,
+          log: () => {},
+        }),
+      ).rejects.toThrow(/already has 1 completed quest\(s\) \[11\]/);
+      expect(driverStarted).toBe(false);
+      expect(luaCalls).toBeGreaterThanOrEqual(3);
+
+      // 3) Unavailable/invalid GetQuestsCompleted (`completedOk: false, completed: null`) -> never synthesized as empty!
+      luaCalls = 0;
+      failRefreshCount = 0;
+      postConfirmCompleted = null;
+      postConfirmCompletedOk = false;
+      driverStarted = false;
+      await expect(
+        runEval({
+          home: tmpHome,
+          evalId: KHARANOS_SMITHING_EVAL_ID,
+          driver: "stub",
+          model: "stub",
+          drivers: spyDriver,
+          url: `http://127.0.0.1:${server.port}`,
+          token: "tok",
+          questConfirmTimeoutMs: 160,
+          log: () => {},
+        }),
+      ).rejects.toThrow(/QUEST_QUERY_COMPLETE|initial quest history/);
+      expect(driverStarted).toBe(false);
+    } finally {
+      server.stop(true);
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("collapsed Professions header mid-run never erases earned skills in live scoring or wrath-session/1 replay", async () => {
+    // 1) Replay path via SessionSampler + SessionWriter: tick 1 records Mining 50 / BS 40,
+    //    tick 2 has skills=null (simulating an unreadable collapsed header) -> ranks must persist in replay!
+    const sessionDir = mkdtempSync(join(tmpdir(), "wp-collapsed-replay-"));
+    try {
+      let tick = 0;
+      const writer = new SessionWriter({ dir: sessionDir });
+      const sampler = new SessionSampler({
+        writer,
+        now: () => 1_700_000_000_000 + tick * 60_000,
+        port: {
+          async status() {
+            return {
+              in_world: true,
+              player: { name: "Smithdwarf", race: "Dwarf", class: "PALADIN", level: 6, health: 250, health_max: 250 },
+              world: { map: 0, x: -5593, y: -489.8, z: 398, facing: 0, zone_id: 1, area_id: 131 },
+            };
+          },
+          async events() {
+            return { events: [], next: 1 };
+          },
+          async lua() {
+            tick += 1;
+            return {
+              ok: true,
+              values: [
+                {
+                  guid: "0x10",
+                  name: "Smithdwarf",
+                  race: "Dwarf",
+                  class: "PALADIN",
+                  level: 6,
+                  xp: 0,
+                  money: 1000,
+                  completed: [],
+                  equip: [[9, 3472]],
+                  inv: [
+                    [255, 23, 2853],
+                    [255, 24, 10421],
+                    [255, 25, 2852],
+                    [255, 26, 3469],
+                    [255, 27, 2851],
+                  ],
+                  // Tick 1: expanded full skill list; Tick 2: collapsed header couldn't be expanded -> nil (must NOT tombstone!).
+                  skills: tick === 1 ? [[186, 50, 75], [164, 40, 75]] : null,
+                },
+              ],
+            };
+          },
+        },
+      });
+
+      expect(await sampler.tick()).toBe(true);
+      expect(await sampler.tick()).toBe(true);
+      writer.close();
+
+      const scored = scoreSessionDir(sessionDir, { evalId: KHARANOS_SMITHING_EVAL_ID });
+      expect(scored.score.passed).toBe(true);
+      expect(scored.score.metrics.professions?.Mining?.rank).toBe(50);
+      expect(scored.score.metrics.professions?.Blacksmithing?.rank).toBe(40);
+    } finally {
+      rmSync(sessionDir, { recursive: true, force: true });
+    }
+
+    // 2) Live runEval path: mid-run poll with skillsOk=false (unreadable folded header) must NOT erase learned ranks!
+    const tmpHome = mkdtempSync(join(tmpdir(), "wp-collapsed-live-"));
+    let liveSkillsOk = true;
+    let liveProfs: Record<string, { rank: number; max: number }> | null = {};
+    let liveOwned: number[] = [];
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/status") {
+          return Response.json({
+            state: "InWorld",
+            in_world: true,
+            ui_ready: true,
+            cinematic: false,
+            contract: { name: "wrathbench" },
+            player: { name: "Smithdwarf", race: "Dwarf", class: "PALADIN", level: 6, dead: false, combat: false },
+            world: { map: 0, x: -5593, y: -489.8, z: 398.0, zone_id: 1, area_id: 131 },
+          });
+        }
+        if (url.pathname === "/events") {
+          return Response.json({ events: [{ event: "QUEST_QUERY_COMPLETE", seq: 1 }], next: 2 });
+        }
+        if (url.pathname === "/lua") {
+          return Response.json({
+            ok: true,
+            values: [
+              {
+                guid: "0x10",
+                name: "Smithdwarf",
+                race: "Dwarf",
+                class: "PALADIN",
+                level: 6,
+                xp: 0,
+                money: KHARANOS_SMITHING_START_COPPER,
+                dead: false,
+                combat: false,
+                party: 0,
+                partyGuids: [],
+                completedOk: true,
+                completed: [],
+                skillsOk: liveSkillsOk,
+                professions: liveProfs,
+                inventoryOk: true,
+                ownedTargets: liveOwned,
+                equipItems: cleanStarterEquip(),
+                bagSlots: cleanStarterBagSlots(),
+                bagItems: [{ bag: 0, slot: 1, id: 6948 }],
+                had_goals: false,
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const summary = await runEval({
+        home: tmpHome,
+        evalId: KHARANOS_SMITHING_EVAL_ID,
+        driver: "stub",
+        model: "stub",
+        url: `http://127.0.0.1:${server.port}`,
+        token: "tok",
+        pollMs: 20,
+        maxDurationMs: 5_000,
+        log: () => {},
+        drivers: {
+          stub: {
+            id: "stub",
+            label: "mid-run fold driver",
+            async run(ctx) {
+              // Step 1: earn Mining 50 & Blacksmithing 40.
+              liveProfs = { Mining: { rank: 50, max: 75 }, Blacksmithing: { rank: 40, max: 75 } };
+              await Bun.sleep(60);
+              expect(ctx.latestScore()?.metrics.professions?.Blacksmithing?.rank).toBe(40);
+              // Step 2: fold Professions header without expand -> incomplete snapshot must keep earned ranks!
+              liveSkillsOk = false;
+              liveProfs = null;
+              await Bun.sleep(60);
+              expect(ctx.latestScore()?.metrics.professions?.Mining?.rank).toBe(50);
+              expect(ctx.latestScore()?.metrics.professions?.Blacksmithing?.rank).toBe(40);
+              // Step 3: acquire all 6 pieces while header is still folded -> still passes because ranks were preserved!
+              liveOwned = KHARANOS_SMITHING_ITEMS.map((it) => it.id);
+              await new Promise<void>((r) => {
+                if (ctx.signal.aborted) return r();
+                ctx.signal.addEventListener("abort", () => r(), { once: true });
+              });
+              return { turns: 1, toolCalls: 0, costUsd: 0, tokens: null, endReason: "completed" };
+            },
+          },
+        },
+      });
+      expect(summary.score.passed).toBe(true);
+      expect(summary.score.metrics.professions?.Mining?.rank).toBe(50);
+      expect(summary.score.metrics.professions?.Blacksmithing?.rank).toBe(40);
+    } finally {
+      server.stop(true);
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 
   test("runEval rejects nonstandard starts, fails closed on missing evidence, allows --allow-existing, and passes on broken equipped 6th item", async () => {
@@ -598,6 +951,15 @@ describe("kharanos-smithing@1 gathering & profession eval", () => {
     expect(() => verifyStagedInventoryRows(stagedInventoryRowsSqlOutput({ extraBagItem: 2840 }))).toThrow(
       /unexpected non-hearthstone item 2840/,
     );
+
+    // verifyStagedSpellRows accepts exact 7 Lv6 Paladin spells and rejects leftover profession/recipe spells.
+    expect(() => verifyStagedSpellRows(KHARANOS_PALADIN_SPELLS.join("\n"))).not.toThrow();
+    expect(() => verifyStagedSpellRows([...KHARANOS_PALADIN_SPELLS, 2018].join("\n"))).toThrow(
+      /unexpected spells \[2018\]/,
+    );
+    expect(() => verifyStagedSpellRows(KHARANOS_PALADIN_SPELLS.slice(1).join("\n"))).toThrow(
+      /missing spells \[465\]/,
+    );
   });
 
   test("stageProfessionEval preflights all dependencies with zero DB writes, fails on partial grant & changed/online target, and restages trained characters cleanly", async () => {
@@ -775,6 +1137,9 @@ describe("kharanos-smithing@1 gathering & profession eval", () => {
             executedSql.push(sql);
             if (sql.includes("FROM acore_characters.characters c JOIN")) return "51\t3\t3\t2\t0\tEVAL01";
             if (sql.includes("SELECT ci.bag, ci.slot, ii.itemEntry")) return stagedInventoryRowsSqlOutput();
+            if (sql.includes("SELECT spell FROM acore_characters.character_spell")) {
+              return KHARANOS_PALADIN_SPELLS.join("\n");
+            }
             return "0";
           },
           soapCommand: async (_u, _usr, _pw, cmd) => {

@@ -136,13 +136,49 @@ local skillMap = {
   ["Engineering"] = 202, ["Enchanting"] = 333, ["Fishing"] = 356, ["Skinning"] = 393,
   ["Jewelcrafting"] = 755, ["Inscription"] = 773,
 }
-local skills = {}
+local skills = nil
 if GetNumSkillLines and GetSkillLineInfo then
+  local collapsedHeaders = {}
+  local hasCollapsed = false
   for i = 1, (GetNumSkillLines() or 0) do
-    local sname, header, _, rank, _, _, smax = GetSkillLineInfo(i)
-    local sid = (not header and sname) and skillMap[sname] or nil
-    if sid then
-      skills[#skills + 1] = { sid, rank or 0, smax or 0 }
+    local sname, header, isExpanded = GetSkillLineInfo(i)
+    if header and not isExpanded then
+      hasCollapsed = true
+      if sname then collapsedHeaders[sname] = true end
+    end
+  end
+  local canReadAll = true
+  if hasCollapsed then
+    if ExpandSkillHeader then
+      ExpandSkillHeader(0)
+    else
+      canReadAll = false
+    end
+  end
+  if canReadAll then
+    local rows = {}
+    local stillCollapsed = false
+    for i = 1, (GetNumSkillLines() or 0) do
+      local sname, header, isExpanded, rank, _, _, smax = GetSkillLineInfo(i)
+      if header then
+        if not isExpanded then stillCollapsed = true end
+      else
+        local sid = sname and skillMap[sname] or nil
+        if sid then
+          rows[#rows + 1] = { sid, rank or 0, smax or 0 }
+        end
+      end
+    end
+    if hasCollapsed and CollapseSkillHeader then
+      for i = (GetNumSkillLines() or 0), 1, -1 do
+        local sname, header = GetSkillLineInfo(i)
+        if header and sname and collapsedHeaders[sname] then
+          CollapseSkillHeader(i)
+        end
+      end
+    end
+    if not stillCollapsed then
+      skills = rows
     end
   end
 end
@@ -565,6 +601,11 @@ export class SessionSampler {
         return null;
       };
 
+      const quests = asTupleList(snap?.quests);
+      const equip = asTupleList(snap?.equip);
+      const inv = asTupleList(snap?.inv);
+      const skills = asTupleList(snap?.skills);
+
       const sample: SessionSample = {
         ts: sampleTs,
         character: snap?.guid
@@ -597,10 +638,11 @@ export class SessionSampler {
         },
         sheet: {
           money: snap?.money ?? null,
-          quests: asTupleList(snap?.quests),
-          equip: asTupleList(snap?.equip),
-          inv: asTupleList(snap?.inv),
-          skills: asTupleList(snap?.skills),
+          // Omit null sheet lists (e.g. unreadable collapsed skill headers) so SessionWriter preserves prior known rows instead of clearing them.
+          ...(quests !== null ? { quests } : {}),
+          ...(equip !== null ? { equip } : {}),
+          ...(inv !== null ? { inv } : {}),
+          ...(skills !== null ? { skills } : {}),
         },
         group,
         ...(qdone.length > 0 ? { qdone } : {}),
