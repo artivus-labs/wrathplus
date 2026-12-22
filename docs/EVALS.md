@@ -68,6 +68,45 @@ bun run agent eval run --eval kharanos-smithing@1 --driver claude --model sonnet
 
 ---
 
+## Multi-agent 3v3 PvP benchmark: `arena-3v3@1`
+
+Two symmetric **untalented** level-80 3-player Alliance teams (**Team Alpha** on `EVAL01`–`EVAL03`: `Alphawar` Human Warrior, `Alphamage` Human Mage, `Alphapriest` Dwarf Priest; **Team Beta** on `EVAL04`–`EVAL06`: `Betawar`, `Betamage`, `Betapriest` with full class trainer spells, 0 spent talent points, identical Furious Gladiator PvP gear, and `Medallion of the Alliance`) stage pre-grouped beside **Beka Zipwhistle** (`#19911`) in Stormwind Keep, queue automatically into a 3v3 Arena Skirmish (`Nagrand Arena`, `Blade's Edge Arena`, `Ruins of Lordaeron`, `Dalaran Sewers`, or `The Ring of Valor`), concurrently verify all 6 combatants share the exact same Arena instance and reciprocal 3v3 rosters, and battle until AzerothCore declares a winner (`GetBattlefieldWinner()`).
+
+Supports both mirror self-play (`--driver claude --model sonnet`) and **head-to-head Model A vs Model B** matches (`--driver-a claude --model-a sonnet --driver-b codex --model-b gpt-5.4`). Standard runs verify exact race, class, level 80, 0 spent talent points, and exact equipped PvP gear on all 6 seats even without `--stage` (pass `--allow-existing` for non-standard debug runs).
+
+### Deterministic 0–100 per-team rubric
+
+| Category | Max | How it is scored |
+|---|---:|---|
+| **Match Victory** | **50** | `10` pts entering the 3v3 Arena instance + `40` pts official Arena match victory (`GetBattlefieldWinner() === teamFaction`, `passed = true`) |
+| **Eliminations** | **25** | Proportional across the 3 opposing players eliminated (`8.3` / `16.7` / `25` pts) |
+| **Combat Impact** | **10** | Combined team damage + healing from the official Arena scoreboard (full credit at 60,000) |
+| **Survival** | **10** | `10` for a 3–0 clean sweep; `-3.3` per distinct teammate death (`max(distinctObservedTeamDeaths, opposingKillingBlows, lost ? 3 : 0)` because 3.3.5a Arena `SMSG_PVP_LOG_DATA` omits per-player `deaths`) |
+| **Match Speed** | **5** | Awarded on victory: `5` if <= 3 min, linear ramp down to `1` at 15 min |
+
+Match results are reconciled into one coherent team snapshot per team independently of callback order (`outcome`: `alpha-win`, `beta-win`, `draw`, `timeout`, `incomplete`, or `invalid`). Invalid, contradictory, or crashed matches write diagnostic `match.json` and exit nonzero. When `--max-cost-usd` is set, a shared budget allocator hands out disjoint leases across all 6 concurrent seats so authorized spend never exceeds the cap.
+
+### Staging and running `arena-3v3@1`
+
+```sh
+cd agents/example
+
+# 1) Stage both 3-player level-80 Furious Gladiator teams (auto-creates characters if missing)
+bun run agent eval stage --eval arena-3v3@1
+
+# 2) Run a 3v3 mirror match (all 6 clients headless, recording alphawar & betawar POVs)
+WOW_DATA="/path/to/Data" \
+WOW_NAV_MMAPS="/path/to/mmaps" \
+bun run agent eval arena --driver claude --model sonnet --plus --record-on-start
+
+# 3) Or run a head-to-head Model A vs Model B showdown!
+WOW_DATA="/path/to/Data" \
+WOW_NAV_MMAPS="/path/to/mmaps" \
+bun run agent eval arena --driver-a claude --model-a sonnet --driver-b codex --model-b gpt-5.4 --stage --plus --record-on-start
+```
+
+---
+
 ## Multi-agent dungeon benchmark: `deadmines@1`
 
 Five staged level-20 Alliance agents (`PARTY1`–`PARTY5`: Human Warrior tank, Dwarf Priest healer, Human Mage, Human Rogue, Dwarf Retribution Paladin) spawn pre-grouped outside the Deadmines portal in Moonbrook (`moonbrook-mine`, matching WrathBench's `stage-party.ts` and `deadmines.json`). Coordinating purely through in-game party chat and unit frames, the party enters map 36 and clears through **Edwin VanCleef** (`#639`).

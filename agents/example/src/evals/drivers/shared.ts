@@ -67,6 +67,14 @@ export function formatNudge(ctx: DriverContext, elapsedMs: number): string {
       `Continue working toward defeating ${goalBoss}. ${actionRule}`,
     ].join("\n");
   }
+  if (ctx.evalDef.arena) {
+    return [
+      `Status check (${remMin.toFixed(1)} min remaining) — ${ctx.evalDef.title}:`,
+      `- Opponents eliminated: ${s.metrics.arenaEnemyEliminations ?? 0}/${ctx.evalDef.arena.teamSize}, team deaths: ${s.metrics.arenaTeamDeaths ?? s.metrics.deaths}`,
+      `- Team output: ${(s.metrics.arenaDamageDone ?? 0).toLocaleString()} dmg · ${(s.metrics.arenaHealingDone ?? 0).toLocaleString()} heal`,
+      `Stay coordinated with your teammates in party chat and eliminate the remaining opponents (\`arena1\`-\`arena3\`) to win the match. ${actionRule}`,
+    ].join("\n");
+  }
   if (ctx.evalDef.profession) {
     const owned = new Set(s.metrics.ownedTargetItemIds ?? []);
     const missing = ctx.evalDef.profession.targetItems.filter((it) => !owned.has(it.id)).map((it) => it.name);
@@ -128,6 +136,10 @@ export function scoreProgressFingerprint(score: EvalScore | null): string {
     m.killedBossEntries?.length ?? 0,
     m.ownedTargetItemIds?.length ?? 0,
     profSum,
+    m.arenaEnemyEliminations ?? 0,
+    m.arenaDamageDone ?? 0,
+    m.arenaHealingDone ?? 0,
+    m.arenaWon ? 1 : 0,
   ].join("|");
 }
 

@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  ARENA_3V3_EVAL_ID,
   DEADMINES_EVAL_ID,
   getEval,
   ICECROWN_CITADEL_25_EVAL_ID,
@@ -16,17 +17,20 @@ import {
 } from "../../../console/server/evals.ts";
 import { targets, tokenFor } from "../dashboard.ts";
 import { stateHome, urlOf } from "../manager.ts";
+import { ArenaMatchError, formatArenaSummary, runArenaEval } from "./arena.ts";
 import { parseAutoRecordCli } from "./auto-record.ts";
 import { DEFAULT_CODEX_MODEL } from "./drivers/codex.ts";
 import { formatPartySummary, runPartyEval } from "./party.ts";
 import { EVAL_DRIVERS, runEval } from "./runner.ts";
+import { stageArenaEval } from "./stage-arena.ts";
 import { stageProfessionEval } from "./stage-profession.ts";
 
 const EVAL_USAGE = `Usage:
   bun run agent eval list
-  bun run agent eval score <wrath-session-dir> [--eval ${NORTHSHIRE_EVAL_ID}|${KHARANOS_SMITHING_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}]
+  bun run agent eval score <wrath-session-dir> [--eval ${NORTHSHIRE_EVAL_ID}|${KHARANOS_SMITHING_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}|${ARENA_3V3_EVAL_ID}]
   bun run agent eval stage --eval ${KHARANOS_SMITHING_EVAL_ID} --account <EVAL01|SMOKE1|...> --character <Name> [--wrathbench-dir <path>]
-  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${KHARANOS_SMITHING_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
+  bun run agent eval stage --eval ${ARENA_3V3_EVAL_ID} [--wrathbench-dir <path>]
+  bun run agent eval run [--eval ${NORTHSHIRE_EVAL_ID}|${KHARANOS_SMITHING_EVAL_ID}|${DEADMINES_EVAL_ID}|${ICECROWN_CITADEL_EVAL_ID}|${ICECROWN_CITADEL_25_EVAL_ID}|${ARENA_3V3_EVAL_ID}] [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
                          [--agent <name> | --url <http://127.0.0.1:PORT> --token-file <path>]
                          [--character <name>] [--fresh] [--minutes 90] [--max-turns <n>] [--max-cost-usd <n>]
                          [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
@@ -39,7 +43,13 @@ const EVAL_USAGE = `Usage:
                            [--record-on-start] [--record-on-instance] [--record-on-area <id,...>]
                            [--record-on-boss <entry|name|any,...>] [--record-on-boss-kill <entry|name|any,...>]
                            [--record-members tank,healer|all] [--record-seconds <n>] [--record-scale <0.1..1>]
-                           [--stage] [--wrathbench-dir <path>] [--minutes 240] [--max-turns <n>] [--max-cost-usd <n>] [--effort low|medium|high|max]`;
+                           [--stage] [--wrathbench-dir <path>] [--minutes 240] [--max-turns <n>] [--max-cost-usd <n>] [--effort low|medium|high|max]
+  bun run agent eval arena [--driver claude|codex|stub] [--model sonnet|${DEFAULT_CODEX_MODEL}|<id>]
+                           [--driver-a claude|codex|stub] [--model-a <id>] [--driver-b claude|codex|stub] [--model-b <id>]
+                           [--server 127.0.0.1:3724] [--realm WrathBench] [--binary <path>] [--data <path>] [--mmaps <path>]
+                           [--headed alphawar,betawar] [--plus] [--base-port 17991] [--stage] [--wrathbench-dir <path>]
+                           [--record-on-start] [--record-members alphawar,betawar|all] [--record-seconds <n>] [--record-scale <0.1..1>]
+                           [--minutes 15] [--max-turns <n>] [--max-cost-usd <n>] [--effort low|medium|high|max]`;
 
 function formatScoreTable(score: EvalScore): string {
   const r = score.rubric;
@@ -109,11 +119,21 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       allowPositionals: false,
     });
     const evalId = values.eval ?? KHARANOS_SMITHING_EVAL_ID;
+    const repoRoot = resolve(import.meta.dir, "..", "..", "..", "..");
+    const wbDirRaw = values["wrathbench-dir"] ?? process.env.WRATHBENCH_DIR ?? join(repoRoot, "..", "WrathBench");
+    if (evalId === ARENA_3V3_EVAL_ID) {
+      await stageArenaEval({
+        evalId,
+        wrathbenchDir: resolve(wbDirRaw),
+        ...(values["db-container"] ? { dbContainer: values["db-container"] } : {}),
+        ...(values["soap-url"] ? { soapUrl: values["soap-url"] } : {}),
+        ...(values["module-url"] ? { moduleUrl: values["module-url"] } : {}),
+      });
+      return;
+    }
     if (!values.account || !values.character) {
       throw new Error("pass --account <ACC> and --character <Name>");
     }
-    const repoRoot = resolve(import.meta.dir, "..", "..", "..", "..");
-    const wbDirRaw = values["wrathbench-dir"] ?? process.env.WRATHBENCH_DIR ?? join(repoRoot, "..", "WrathBench");
     await stageProfessionEval({
       evalId,
       account: values.account,
@@ -124,6 +144,121 @@ export async function evalCommand(argv: string[], home = stateHome()): Promise<v
       ...(values["module-url"] ? { moduleUrl: values["module-url"] } : {}),
     });
     return;
+  }
+
+  if (sub === "arena") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        driver: { type: "string" },
+        model: { type: "string" },
+        "driver-a": { type: "string" },
+        "model-a": { type: "string" },
+        "driver-b": { type: "string" },
+        "model-b": { type: "string" },
+        effort: { type: "string" },
+        server: { type: "string" },
+        realm: { type: "string" },
+        binary: { type: "string" },
+        data: { type: "string" },
+        mmaps: { type: "string" },
+        headed: { type: "string" },
+        plus: { type: "boolean" },
+        "base-port": { type: "string" },
+        stage: { type: "boolean" },
+        "wrathbench-dir": { type: "string" },
+        minutes: { type: "string" },
+        "idle-minutes": { type: "string" },
+        "max-turns": { type: "string" },
+        "max-cost-usd": { type: "string" },
+        "allow-autoplay": { type: "boolean" },
+        "allow-existing": { type: "boolean" },
+        "no-contract": { type: "boolean" },
+        "record-on-start": { type: "boolean" },
+        "record-members": { type: "string" },
+        "record-seconds": { type: "string" },
+        "record-scale": { type: "string" },
+      },
+      allowPositionals: false,
+    });
+
+    const driverA = values["driver-a"] ?? values.driver ?? "claude";
+    const driverB = values["driver-b"] ?? values.driver ?? driverA;
+    for (const d of [driverA, driverB]) {
+      if (!EVAL_DRIVERS[d]) {
+        throw new Error(`unknown driver "${d}" (available: ${Object.keys(EVAL_DRIVERS).join(", ")})`);
+      }
+    }
+    const defaultModelFor = (d: string) => (d === "stub" ? "stub" : d === "codex" ? DEFAULT_CODEX_MODEL : "sonnet");
+    const modelA = values["model-a"] ?? values.model ?? defaultModelFor(driverA);
+    const modelB = values["model-b"] ?? values.model ?? defaultModelFor(driverB);
+
+    const repoRoot = resolve(import.meta.dir, "..", "..", "..", "..");
+    const defaultBinCandidates = [
+      join(repoRoot, "target", "manager", "bin", "wrathplus"),
+      join(repoRoot, "target", "play", "wrathplus"),
+    ];
+    const binary = resolve(values.binary ?? defaultBinCandidates.find((p) => existsSync(p)) ?? defaultBinCandidates[0]!);
+    const dataRaw = values.data ?? process.env.WOW_DATA;
+    if (!dataRaw) throw new Error("pass --data <path/to/Data> or set WOW_DATA");
+    const dataDir = resolve(dataRaw);
+    const mmapsRaw = values.mmaps ?? process.env.WOW_NAV_MMAPS;
+    const mmapsDir = mmapsRaw && existsSync(mmapsRaw) ? resolve(mmapsRaw) : undefined;
+    const wbDirRaw = values["wrathbench-dir"] ?? process.env.WRATHBENCH_DIR ?? join(repoRoot, "..", "WrathBench");
+
+    const basePort = values["base-port"] ? Number(values["base-port"]) : undefined;
+    if (basePort !== undefined && !(basePort > 0 && basePort < 65500)) throw new Error("--base-port must be 1..65499");
+    const minutes = values.minutes ? Number(values.minutes) : undefined;
+    if (minutes !== undefined && !(minutes > 0)) throw new Error("--minutes must be > 0");
+    const idleMinutes = values["idle-minutes"] ? Number(values["idle-minutes"]) : undefined;
+    const maxTurns = values["max-turns"] ? Number(values["max-turns"]) : undefined;
+    const maxCostUsd = values["max-cost-usd"] ? Number(values["max-cost-usd"]) : undefined;
+    if (maxCostUsd !== undefined && !(Number.isFinite(maxCostUsd) && maxCostUsd > 0)) {
+      throw new Error("--max-cost-usd must be > 0");
+    }
+    const effort = values.effort as "low" | "medium" | "high" | "max" | undefined;
+    const headedMembers = values.headed ? values.headed.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const { autoRecord, recordMembers } = parseAutoRecordCli(values, getEval(ARENA_3V3_EVAL_ID));
+
+    try {
+      const summary = await runArenaEval({
+        home,
+        teamA: { driver: driverA, model: modelA, effort },
+        teamB: { driver: driverB, model: modelB, effort },
+        server: values.server ?? "127.0.0.1:3724",
+        realm: values.realm ?? "WrathBench",
+        binary,
+        dataDir,
+        mmapsDir,
+        basePort,
+        headedMembers,
+        plus: Boolean(values.plus),
+        stage: Boolean(values.stage),
+        wrathbenchDir: resolve(wbDirRaw),
+        contract: values["no-contract"] ? null : "wrathbench",
+        autoplay: Boolean(values["allow-autoplay"]),
+        allowExisting: Boolean(values["allow-existing"]),
+        ...(autoRecord ? { autoRecord } : {}),
+        ...(recordMembers ? { recordMembers } : {}),
+        ...(minutes !== undefined ? { maxDurationMs: minutes * 60_000 } : {}),
+        ...(idleMinutes !== undefined ? { idleMs: idleMinutes * 60_000 } : {}),
+        ...(maxTurns !== undefined ? { maxTurns } : {}),
+        ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+      });
+
+      console.log("");
+      console.log(formatArenaSummary(summary));
+      if (summary.outcome === "incomplete") {
+        throw new Error(`Arena match ${summary.matchId} ended incomplete`);
+      }
+      return;
+    } catch (err) {
+      if (err instanceof ArenaMatchError) {
+        console.log("");
+        console.log(formatArenaSummary(err.summary));
+      }
+      throw err;
+    }
   }
 
   if (sub === "party") {
