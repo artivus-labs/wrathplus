@@ -519,15 +519,32 @@ export async function verifyAllInSameArenaInstance(
   const sharedInstanceId = active[0]!.instanceId!;
 
   // 3) Exact teammate roster verification per seat.
+  // Right after map transfer, AzerothCore rebuilds the Arena battlefield group (`SMSG_GROUP_LIST` +
+  // `SMSG_NAME_QUERY_RESPONSE`), so `party1..2` may momentarily be missing or `"Unknown"` for a tick.
+  // Fail fast on unexpected/wrong-team names, and wait while valid teammates are still populating.
+  let waitingForPartySync = false;
   for (const s of active) {
     const expectedTeam = s.client.member.team === "alpha" ? expectedAlphaNames : expectedBetaNames;
-    const partySet = new Set(s.party);
-    if (partySet.size !== expectedTeam.size || [...expectedTeam].some((n) => !partySet.has(n))) {
-      return {
-        status: "mismatch",
-        reason: `party roster mismatch inside Arena for ${s.client.member.character} (expected ${expectedTeam.size} exact teammates)`,
-      };
+    const resolvedNames = new Set<string>();
+    for (const n of s.party) {
+      if (n === "unknown") {
+        waitingForPartySync = true;
+        continue;
+      }
+      if (!expectedTeam.has(n)) {
+        return {
+          status: "mismatch",
+          reason: `unexpected party member inside Arena for ${s.client.member.character} (expected ${expectedTeam.size} exact teammates)`,
+        };
+      }
+      resolvedNames.add(n);
     }
+    if (resolvedNames.size < expectedTeam.size) {
+      waitingForPartySync = true;
+    }
+  }
+  if (waitingForPartySync) {
+    return { status: "waiting" };
   }
 
   // 4) Check opposing Arena team factions (`GetBattlefieldArenaFaction`) and synchronized instance runtime.

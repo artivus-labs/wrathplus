@@ -767,6 +767,18 @@ describe("arena-3v3@1 symmetric 3v3 PvP eval", () => {
       const droppedRes = await verifyAllInSameArenaInstance(clients, "wrathbench");
       expect(droppedRes.status).toBe("waiting");
 
+      // 4b) Transient post-port party sync (`party1..2` missing or "Unknown") waits; unexpected foreign party member fails fast!
+      resetClean(559, 42);
+      stateByMember.get("alphawar")!.party = ["Alphawar", "Unknown"];
+      expect((await verifyAllInSameArenaInstance(clients, "wrathbench")).status).toBe("waiting");
+      stateByMember.get("alphawar")!.party = ["Alphawar", "Alphamage", "Betawar"];
+      const wrongMateRes = await verifyAllInSameArenaInstance(clients, "wrathbench");
+      expect(wrongMateRes.status).toBe("mismatch");
+      if (wrongMateRes.status === "mismatch") {
+        expect(wrongMateRes.reason).toContain("unexpected party member");
+        expect(wrongMateRes.reason).not.toContain("Betawar");
+      }
+
       // 5) Clean shared instanceId > 0 + exact parties -> non-provisional verified!
       resetClean(559, 42, false);
       const okInst = await verifyAllInSameArenaInstance(clients, "wrathbench");
