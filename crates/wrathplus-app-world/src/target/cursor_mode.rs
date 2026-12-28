@@ -201,8 +201,10 @@ const GO_TYPE_GUARDPOST: i32 = 21;
 /// Whether the type factory gives this type its `default:` strategy (`0x5f76a0`): a static
 /// placeholder (vtable `0x80b188`) whose `+0x14` (`0x5f36f0`) and `+0xc` both answer false, so the
 /// object shows nothing. No 1.12 data sends such a type; the flag predicate alone would pass it.
+/// 12340's table (`0x714998`) runs to 35 and gives GUILD_BANK (34) the shared gate (`0x7112a0`).
 fn strategy_is_default(type_id: i32) -> bool {
-    type_id == GO_TYPE_GUARDPOST || !(0..=GO_TYPE_MAX).contains(&type_id)
+    type_id == GO_TYPE_GUARDPOST
+        || (type_id != GO_TYPE_GUILD_BANK && !(0..=GO_TYPE_MAX).contains(&type_id))
 }
 /// `GAMEOBJECT_TYPE_TEXT` (9), a readable book or plaque: the Inspect magnifier (`0x5f5890`).
 pub const GO_TYPE_TEXT: i32 = 9;
@@ -459,12 +461,13 @@ fn go_lock_cursor(
     cursor_kind_from_lock_name(name)
 }
 
-/// A highlightable GameObject's cursor (`GetCursorMode 0x5f8760`): TEXT and the Mail types by
-/// type, any other its lock's data-named cursor or the gear.
+/// A highlightable GameObject's cursor (`GetCursorMode 0x5f8760`): TEXT, the Mail types and the
+/// guild vault (Buy, 12340 `0x70b910`) by type, any other its lock's data-named cursor or the gear.
 fn go_cursor_kind(type_id: i32, lock_cursor: Option<CursorKind>) -> CursorKind {
     match type_id {
         GO_TYPE_TEXT => CursorKind::Inspect,
         GO_TYPE_RITUAL | GO_TYPE_MAILBOX | GO_TYPE_28 => CursorKind::Mail,
+        GO_TYPE_GUILD_BANK => CursorKind::Buy,
         _ => lock_cursor.unwrap_or(CursorKind::Interact),
     }
 }
@@ -1357,6 +1360,7 @@ mod tests {
         assert_eq!(go_cursor_kind(18, None), CursorKind::Mail);
         assert_eq!(go_cursor_kind(28, Some(CursorKind::Mine)), CursorKind::Mail);
         assert_eq!(go_cursor_kind(9, None), CursorKind::Inspect); // TEXT
+        assert_eq!(go_cursor_kind(34, None), CursorKind::Buy); // GUILD_BANK
         for t in [0, 1, 3, 10, 6, 24] {
             assert_eq!(go_cursor_kind(t, None), CursorKind::Interact);
         }

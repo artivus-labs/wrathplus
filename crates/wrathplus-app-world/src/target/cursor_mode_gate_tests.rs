@@ -186,3 +186,20 @@ fn a_trap_without_a_lock_row_is_never_hovered_or_used() {
         "a lock id with no row"
     );
 }
+
+/// 12340's type factory runs to 35 (`0x7143d9`): GUILD_BANK (34) takes the shared gate `0x7112a0`
+/// in both slots, as a chest does, while 31 and 35 are constant false.
+#[test]
+fn the_guild_vault_takes_the_shared_gate() {
+    let slots = |t, flags| {
+        [
+            highlightable_flags(t, flags, 0, None, GoOverrides::default()),
+            mouseover_eligible(t, flags, 0, None, None, GoOverrides::default()),
+        ]
+    };
+    assert_eq!(slots(GO_TYPE_GUILD_BANK, 0), [true; 2]);
+    assert_eq!(slots(GO_TYPE_GUILD_BANK, 0x10), [false; 2], "NO_INTERACT");
+    for t in [31, 35] {
+        assert_eq!(slots(t, 0), [false; 2], "type {t}");
+    }
+}

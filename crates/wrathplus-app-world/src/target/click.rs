@@ -2347,6 +2347,26 @@ mod tests {
         }
     }
 
+    /// The guild vault, GUILD_BANK (34), through the classifier: highlightable as 12340's own
+    /// strategy for it is (vtable `0xa34588`), so the click hands its guid to the bank feed and
+    /// puts no `CMSG_GAMEOBJ_USE` on the wire.
+    #[test]
+    fn an_interaction_opens_the_guild_vault_in_reach() {
+        for (x, opened) in [(2.0, true), (30.0, false)] {
+            let (mut world, _vendor, rx) = walking_world(Vec3::ZERO, false);
+            let vault = spawn_object(&mut world, 34, Vec3::new(x, 0.0, 0.0));
+            interact_with(&mut world, vault);
+            let bank = world.resource::<crate::app_core::interaction::GuildBankOpen>();
+            assert_eq!(
+                (bank.banker(), bank.pending),
+                (opened.then_some(CHEST), opened),
+                "{x} yd"
+            );
+            let sent: Vec<ClientCommand> = rx.try_iter().collect();
+            assert!(sent.is_empty(), "{x} yd: {sent:?}");
+        }
+    }
+
     const WOLF: u64 = 0xF130_0000_0000_0299;
 
     /// Our body hostile to nobody in particular and a wolf three yards off, the attack cursor on
