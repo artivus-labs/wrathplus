@@ -57,8 +57,11 @@ pub(super) fn event_line(notice: &GuildEventNotice, announce_signon: bool) -> Op
         // nothing, and neither does a refused sign-on.
         guild_event::MOTD | guild_event::UPDATE_RANK_NAME | guild_event::UPDATE_ROSTER => None,
         guild_event::SIGNED_ON | guild_event::SIGNED_OFF => None,
-        // `0x09` and every id past `0x0d` share the default arm, which prints `0x69`,
-        // `ERR_GUILD_INTERNAL`, through the shared tail (`0x5e745a`).
+        // The guild bank's arms in 12340's handler (`0x6d92d0`, `0x6d96cf` to `0x6d9853`) update
+        // the bank and return before the message tail.
+        0x0e..=guild_event::BANK_TEXT_CHANGED => None,
+        // `0x09` and every id past `0x13` share the default arm (`0x6d988b`), which prints `0x72`,
+        // `ERR_GUILD_INTERNAL`, through the shared tail (`0x6d9890`).
         _ => shared("ERR_GUILD_INTERNAL"),
     }
 }
@@ -207,10 +210,25 @@ mod tests {
                 "{event:#04x}"
             );
         }
-        // `0x09` and every id past `0x0d` share the default arm, which pushes `0x69`.
-        for event in [guild_event::TABARD_CHANGE, 0x0e, 0x77, 0xff] {
+        // `0x09` and every id past `0x13` share the default arm, which pushes `0x72`.
+        for event in [guild_event::TABARD_CHANGE, 0x14, 0x77, 0xff] {
             let e = event_line(&notice(event, &["x"]), false).expect("the default arm prints");
             assert_eq!(e.key, "ERR_GUILD_INTERNAL", "{event:#04x}");
+        }
+    }
+
+    /// The guild bank's six arms (`0x6d96cf` to `0x6d9853`) return without a line: AzerothCore
+    /// broadcasts `0x11` to the guild on every bank deposit and withdrawal.
+    #[test]
+    fn the_guild_bank_events_print_nothing() {
+        for event in 0x0e..=0x13 {
+            for params in [&[][..], &["00000000000F4240"][..]] {
+                assert_eq!(
+                    event_line(&notice(event, params), true),
+                    None,
+                    "{event:#04x}"
+                );
+            }
         }
     }
 
