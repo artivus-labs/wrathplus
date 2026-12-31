@@ -33,7 +33,11 @@ fn the_showlist_row_carries_a_required_count_and_the_query_ends_with_the_type() 
         query.extend(w(word));
     }
     query.extend(0u16.to_le_bytes());
-    for word in [0, 0, 0, 0, 0] {
+    for word in [0, 0, 0] {
+        query.extend(w(word));
+    }
+    query.extend([0u8; 10]);
+    for word in [0, 0] {
         query.extend(w(word));
     }
     let SessionEvent::PetitionQueryResponse(q) = decode(0x1c7, &query).unwrap() else {
@@ -50,6 +54,36 @@ fn the_showlist_row_carries_a_required_count_and_the_query_ends_with_the_type() 
         "the type word is required"
     );
     assert!(decode(0x1c7, &[query.clone(), vec![0]].concat()).is_err());
+}
+
+/// The record's ten strings are on the wire whatever the count word says (12340's reader
+/// `0x98d090` loops ten times): AzerothCore's `SendPetitionQueryOpcode` sends a count of 0.
+#[test]
+fn the_query_carries_ten_strings_whatever_its_count_says() {
+    let record = |count: u32, options: [&str; 10], kind: u32| {
+        let mut body = w(42);
+        body.extend(0x99u64.to_le_bytes());
+        body.extend(b"Stormguard\0\0");
+        body.extend([9u32, 9, 0, 0, 0, 0, 0].into_iter().flat_map(w));
+        body.extend(0u16.to_le_bytes());
+        body.extend([0, 0, count].into_iter().flat_map(w));
+        for option in options {
+            push_cstr(&mut body, option);
+        }
+        body.extend([1, kind].into_iter().flat_map(w));
+        match decode(0x1c7, &body) {
+            Ok(SessionEvent::PetitionQueryResponse(q)) => q,
+            other => panic!("count {count}, type {kind}: {other:?}"),
+        }
+    };
+    for (kind, flags) in [(0, 1), (1, 2)] {
+        let q = record(0, [""; 10], kind);
+        assert_eq!((q.name.as_str(), q.flags), ("Stormguard", flags));
+        assert_eq!((q.choices.len(), q.default_choice), (0, 1));
+    }
+    let options = ["Yes", "No", "", "", "", "", "", "", "", ""];
+    assert_eq!(record(2, options, 0).choices, ["Yes", "No"]);
+    assert_eq!(record(u32::MAX, options, 0).choices.len(), 10);
 }
 
 #[test]

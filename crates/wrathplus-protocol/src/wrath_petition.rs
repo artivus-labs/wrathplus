@@ -108,16 +108,13 @@ pub fn decode(opcode: u16, body: &[u8]) -> io::Result<SessionEvent> {
             let allowed_min_level = u32_(r)?;
             let allowed_max_level = u32_(r)?;
             let count = u32_(r)?;
-            if u64::from(count) > (body.len() - r.position() as usize) as u64 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "petition choices",
-                ));
-            }
+            // Ten strings follow whatever the count (12340's reader `0x98d090`; AC sends 0 and ten
+            // empty ones); the count says how many of them are options.
             let mut choices = Vec::new();
-            for _ in 0..count {
+            for _ in 0..10 {
                 choices.push(cstr(r)?);
             }
+            choices.truncate(count as usize);
             let default_choice = u32_(r)?;
             // AC's last word: 0 a guild charter, 1 an arena-team charter. It rides the shared
             // `flags`, bit 0 the 1.12 charter bit and bit 1 the arena team (our mapping).
